@@ -1,66 +1,74 @@
-// AGY Scout 右侧栏面板样式表：零外部依赖、原生适配 Orca 亮/暗双主题、对齐 Magpie 清爽卡片层次。
+// AGY Scout 右侧栏面板样式表：Option A Quiet Graphite、零外部依赖、原生适配 Orca 亮/暗双主题。
 
 export const PANEL_CSS = `
 :root {
-  --aq-bg: var(--orca-background, #f5f7fb);
-  --aq-fg: var(--orca-foreground, #0f172a);
-  --aq-muted-fg: var(--orca-muted-foreground, #64748b);
-  --aq-secondary-fg: #475569;
-  --aq-card: var(--orca-card, #ffffff);
-  --aq-surface: var(--orca-muted, #f1f5f9);
-  --aq-track: #e2e8f0;
-  --aq-border: var(--orca-border, #e5e8f0);
-  --aq-border-strong: #cbd5e1;
-  --aq-accent: #2563eb;
-  --aq-accent-hover: #1d4ed8;
-  --aq-accent-soft: rgba(37, 99, 235, 0.11);
-  --aq-self-bg: linear-gradient(135deg, rgba(37, 99, 235, 0.07) 0%, rgba(37, 99, 235, 0.03) 100%);
-  --aq-self-border: rgba(37, 99, 235, 0.24);
-  --aq-claude: #7c3aed;
-  --aq-claude-soft: rgba(124, 58, 237, 0.12);
-  --aq-ok: #10b981;
-  --aq-ok-text: #047857;
-  --aq-ok-soft: rgba(16, 185, 129, 0.13);
-  --aq-warn: #f59e0b;
-  --aq-warn-text: #b45309;
-  --aq-warn-soft: rgba(245, 158, 11, 0.15);
-  --aq-err: #ef4444;
-  --aq-err-text: #b91c1c;
-  --aq-err-soft: rgba(239, 68, 68, 0.13);
-  --aq-bench: #334155;
-  --aq-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 3px 10px rgba(15, 23, 42, 0.03);
+  --aq-bg: var(--orca-background, #F7F8FA);
+  --aq-fg: var(--orca-foreground, #141518);
+  --aq-muted-fg: var(--orca-muted-foreground, #525866);
+  --aq-secondary-fg: #525866;
+  --aq-card: var(--orca-card, #FFFFFF);
+  --aq-surface: var(--orca-muted, #F0F2F5);
+  --aq-track: rgba(15, 23, 42, 0.08);
+  --aq-border: var(--orca-border, rgba(15, 23, 42, 0.08));
+  --aq-border-strong: rgba(15, 23, 42, 0.16);
+  --aq-accent: #141518;
+  --aq-accent-hover: #262930;
+  --aq-accent-soft: rgba(15, 23, 42, 0.06);
+  --aq-btn-bg: #141518;
+  --aq-btn-fg: #FFFFFF;
+  --aq-btn-hover: #262930;
+  --aq-self-bg: var(--orca-card, #FFFFFF);
+  --aq-self-border: rgba(15, 23, 42, 0.18);
+  --aq-gemini: #2E855F;
+  --aq-claude: #9E661B;
+  --aq-claude-soft: rgba(158, 102, 27, 0.11);
+  --aq-ok: #2E855F;
+  --aq-ok-text: #256B4C;
+  --aq-ok-soft: rgba(46, 133, 95, 0.10);
+  --aq-warn: #9E661B;
+  --aq-warn-text: #7D5014;
+  --aq-warn-soft: rgba(158, 102, 27, 0.11);
+  --aq-err: #BE4545;
+  --aq-err-text: #993434;
+  --aq-err-soft: rgba(190, 69, 69, 0.10);
+  --aq-bench: #525866;
+  --aq-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
   --aq-font: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
   --aq-mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
 }
 
 html.dark {
-  --aq-bg: var(--orca-background, #0f172a);
-  --aq-fg: var(--orca-foreground, #f1f5f9);
-  --aq-muted-fg: var(--orca-muted-foreground, #94a3b8);
-  --aq-secondary-fg: #cbd5e1;
-  --aq-card: var(--orca-card, #162033);
-  --aq-surface: var(--orca-muted, #1e293b);
-  --aq-track: #263449;
-  --aq-border: var(--orca-border, #263449);
-  --aq-border-strong: #3b4d68;
-  --aq-accent: #60a5fa;
-  --aq-accent-hover: #3b82f6;
-  --aq-accent-soft: rgba(96, 165, 250, 0.16);
-  --aq-self-bg: linear-gradient(135deg, rgba(59, 130, 246, 0.16) 0%, rgba(59, 130, 246, 0.06) 100%);
-  --aq-self-border: rgba(96, 165, 250, 0.34);
-  --aq-claude: #a78bfa;
-  --aq-claude-soft: rgba(167, 139, 250, 0.18);
-  --aq-ok: #34d399;
-  --aq-ok-text: #6ee7b7;
-  --aq-ok-soft: rgba(52, 211, 153, 0.16);
-  --aq-warn: #fbbf24;
-  --aq-warn-text: #fcd34d;
-  --aq-warn-soft: rgba(251, 191, 36, 0.16);
-  --aq-err: #f87171;
-  --aq-err-text: #fca5a5;
-  --aq-err-soft: rgba(248, 113, 113, 0.16);
-  --aq-bench: #cbd5e1;
-  --aq-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  --aq-bg: var(--orca-background, #0B0C0E);
+  --aq-fg: var(--orca-foreground, #EDEDEF);
+  --aq-muted-fg: var(--orca-muted-foreground, #9BA1AE);
+  --aq-secondary-fg: #A1A6B0;
+  --aq-card: var(--orca-card, #121417);
+  --aq-surface: var(--orca-muted, #181A1F);
+  --aq-track: #181A1F;
+  --aq-border: var(--orca-border, rgba(255, 255, 255, 0.08));
+  --aq-border-strong: rgba(255, 255, 255, 0.15);
+  --aq-accent: #EDEDEF;
+  --aq-accent-hover: #FFFFFF;
+  --aq-accent-soft: rgba(255, 255, 255, 0.07);
+  --aq-btn-bg: #EDEDEF;
+  --aq-btn-fg: #0B0C0E;
+  --aq-btn-hover: #FFFFFF;
+  --aq-self-bg: var(--orca-card, #121417);
+  --aq-self-border: rgba(255, 255, 255, 0.18);
+  --aq-gemini: #4D9E7A;
+  --aq-claude: #C9924A;
+  --aq-claude-soft: rgba(201, 146, 74, 0.13);
+  --aq-ok: #4D9E7A;
+  --aq-ok-text: #74B99A;
+  --aq-ok-soft: rgba(77, 158, 122, 0.12);
+  --aq-warn: #C9924A;
+  --aq-warn-text: #DDB073;
+  --aq-warn-soft: rgba(201, 146, 74, 0.13);
+  --aq-err: #C95B5B;
+  --aq-err-text: #DF8686;
+  --aq-err-soft: rgba(201, 91, 91, 0.13);
+  --aq-bench: #A1A6B0;
+  --aq-shadow: none;
 }
 
 * {
@@ -99,11 +107,11 @@ button, input, select {
   container-type: inline-size;
 }
 
-/* 通用卡片 */
+/* 通用扁平发丝边框卡片 */
 .aq-card {
   background: var(--aq-card);
   border: 1px solid var(--aq-border);
-  border-radius: 11px;
+  border-radius: 10px;
   padding: 10px 12px;
   box-shadow: var(--aq-shadow);
   min-width: 0;
@@ -128,8 +136,8 @@ button, input, select {
 }
 
 .aq-brand {
-  font-size: 14px;
-  font-weight: 750;
+  font-size: 13.5px;
+  font-weight: 600;
   letter-spacing: -0.015em;
   white-space: nowrap;
   flex-shrink: 0;
@@ -149,8 +157,9 @@ button, input, select {
   gap: 5px;
   padding: 2px 8px;
   border-radius: 999px;
+  border: 1px solid var(--aq-border);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -175,26 +184,31 @@ button, input, select {
 .aq-pill.tone-ok {
   color: var(--aq-ok-text);
   background: var(--aq-ok-soft);
+  border-color: transparent;
 }
 
 .aq-pill.tone-warn {
   color: var(--aq-warn-text);
   background: var(--aq-warn-soft);
+  border-color: transparent;
 }
 
 .aq-pill.tone-err {
   color: var(--aq-err-text);
   background: var(--aq-err-soft);
+  border-color: transparent;
 }
 
 .aq-pill.tone-info {
-  color: var(--aq-accent);
-  background: var(--aq-accent-soft);
+  color: var(--aq-secondary-fg);
+  background: var(--aq-surface);
+  border-color: var(--aq-border);
 }
 
 .aq-pill.tone-muted {
   color: var(--aq-muted-fg);
   background: var(--aq-surface);
+  border-color: var(--aq-border);
 }
 
 /* 顶栏紧凑按钮 */
@@ -203,39 +217,39 @@ button, input, select {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 27px;
+  height: 26px;
   padding: 0 8px;
   border: 1px solid var(--aq-border);
-  border-radius: 8px;
-  background: var(--aq-card);
-  color: var(--aq-fg);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--aq-secondary-fg);
   font-size: 11.5px;
-  font-weight: 550;
+  font-weight: 500;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
   white-space: nowrap;
-  box-shadow: 0 1px 1px rgba(15, 23, 42, 0.03);
 }
 
 .aq-btn-icon:hover:not(:disabled) {
   border-color: var(--aq-border-strong);
   background: var(--aq-surface);
+  color: var(--aq-fg);
 }
 
 .aq-btn-icon.is-active {
-  border-color: var(--aq-accent);
-  color: var(--aq-accent);
-  background: var(--aq-accent-soft);
+  border-color: var(--aq-border-strong);
+  color: var(--aq-fg);
+  background: var(--aq-surface);
 }
 
 .aq-btn-icon:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: default;
 }
 
 .aq-btn-icon svg {
-  width: 13px;
-  height: 13px;
+  width: 12.5px;
+  height: 12.5px;
   flex-shrink: 0;
 }
 
@@ -254,24 +268,25 @@ button, input, select {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 32px;
+  height: 31px;
   padding: 0 14px;
-  border: none;
-  border-radius: 8px;
-  background: var(--aq-accent);
-  color: #ffffff;
+  border: 1px solid var(--aq-btn-bg);
+  border-radius: 7px;
+  background: var(--aq-btn-bg);
+  color: var(--aq-btn-fg);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
-  transition: background 0.14s ease, opacity 0.14s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 }
 
 .aq-btn-primary:hover:not(:disabled) {
-  background: var(--aq-accent-hover);
+  background: var(--aq-btn-hover);
+  border-color: var(--aq-btn-hover);
 }
 
 .aq-btn-primary:disabled {
-  opacity: 0.6;
+  opacity: 0.55;
   cursor: default;
 }
 
@@ -285,25 +300,26 @@ button, input, select {
   border: 1px solid var(--aq-border);
   border-radius: 7px;
   background: transparent;
-  color: var(--aq-fg);
+  color: var(--aq-secondary-fg);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .aq-btn-ghost:hover:not(:disabled) {
   background: var(--aq-surface);
   border-color: var(--aq-border-strong);
+  color: var(--aq-fg);
 }
 
 .aq-btn-ghost:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: default;
 }
 
 .aq-btn-xs {
-  height: 23px;
+  height: 22px;
   padding: 0 8px;
   font-size: 11px;
   border-radius: 6px;
@@ -311,28 +327,30 @@ button, input, select {
   flex-shrink: 0;
 }
 
-/* 顶部异常/告警条（仅异常、暂停或账号不匹配时浮出，正常态零噪音） */
+/* 顶部异常/告警条 */
 .aq-alert-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: 6px 10px;
-  border-radius: 9px;
+  border-radius: 7px;
   font-size: 11.5px;
-  font-weight: 550;
-  border: 1px solid transparent;
+  font-weight: 500;
+  border: 1px solid var(--aq-border);
   min-width: 0;
 }
 
 .aq-alert-strip.tone-warn {
   background: var(--aq-warn-soft);
   color: var(--aq-warn-text);
+  border-color: transparent;
 }
 
 .aq-alert-strip.tone-err {
   background: var(--aq-err-soft);
   color: var(--aq-err-text);
+  border-color: transparent;
 }
 
 .aq-alert-strip-text {
@@ -344,7 +362,7 @@ button, input, select {
 
 .aq-alert-err {
   padding: 7px 9px;
-  border-radius: 8px;
+  border-radius: 7px;
   background: var(--aq-err-soft);
   color: var(--aq-err-text);
   font-size: 11.5px;
@@ -353,7 +371,7 @@ button, input, select {
 
 .aq-notice {
   padding: 7px 10px;
-  border-radius: 8px;
+  border-radius: 7px;
   font-size: 12px;
   font-weight: 500;
 }
@@ -374,7 +392,7 @@ button, input, select {
   flex-direction: column;
   gap: 6px;
   padding: 8px 10px;
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--aq-surface);
   border: 1px solid var(--aq-border);
   margin-bottom: 10px;
@@ -405,7 +423,7 @@ button, input, select {
 
 .aq-carpool-name {
   font-size: 12.5px;
-  font-weight: 650;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -423,7 +441,7 @@ button, input, select {
   display: flex;
   align-items: center;
   padding: 4px 8px;
-  border-radius: 7px;
+  border-radius: 6px;
   font-size: 11px;
   min-width: 0;
 }
@@ -444,7 +462,7 @@ button, input, select {
 }
 
 .aq-match-text {
-  font-weight: 600;
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -474,7 +492,7 @@ button, input, select {
   justify-content: space-between;
   gap: 8px;
   font-size: 12.5px;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .aq-field {
@@ -486,8 +504,8 @@ button, input, select {
 
 .aq-field label {
   font-size: 11.5px;
-  font-weight: 600;
-  color: var(--aq-fg);
+  font-weight: 500;
+  color: var(--aq-secondary-fg);
 }
 
 .aq-field-hint {
@@ -497,11 +515,11 @@ button, input, select {
 
 .aq-input {
   width: 100%;
-  height: 31px;
+  height: 30px;
   padding: 0 9px;
   border: 1px solid var(--aq-border);
   border-radius: 7px;
-  background: var(--aq-bg);
+  background: var(--aq-surface);
   color: var(--aq-fg);
   font-size: 12.5px;
   outline: none;
@@ -509,7 +527,7 @@ button, input, select {
 }
 
 .aq-input:focus {
-  border-color: var(--aq-accent);
+  border-color: var(--aq-border-strong);
   box-shadow: 0 0 0 2px var(--aq-accent-soft);
 }
 
@@ -536,7 +554,7 @@ button, input, select {
 }
 
 .aq-check-label input[type="checkbox"] {
-  accent-color: var(--aq-accent);
+  accent-color: var(--aq-fg);
   margin: 0;
 }
 
@@ -549,7 +567,7 @@ button, input, select {
   flex-direction: column;
   gap: 4px;
   padding: 7px 9px;
-  border-radius: 8px;
+  border-radius: 7px;
   background: var(--aq-surface);
   border: 1px solid var(--aq-border);
 }
@@ -593,10 +611,10 @@ button, input, select {
   color: var(--aq-muted-fg);
   line-height: 1.4;
   padding-top: 4px;
-  border-top: 1px dashed var(--aq-border);
+  border-top: 1px solid var(--aq-border);
 }
 
-/* 单排筛选条（时间窗 + 配额池 + 剩余/已用模式同一排，窄宽时优雅折行） */
+/* 单排筛选条 */
 .aq-filters {
   display: flex;
   flex-wrap: wrap;
@@ -619,22 +637,22 @@ button, input, select {
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: 9px;
-  background: var(--aq-card);
+  border-radius: 7px;
+  background: var(--aq-surface);
   border: 1px solid var(--aq-border);
   max-width: 100%;
   min-width: 0;
 }
 
 .aq-seg-btn {
-  height: 24px;
+  height: 23px;
   padding: 0 8px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 5px;
   background: transparent;
   color: var(--aq-muted-fg);
   font-size: 11.5px;
-  font-weight: 550;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
@@ -643,20 +661,19 @@ button, input, select {
 }
 
 .aq-seg-btn:hover:not(.is-active) {
-  color: var(--aq-fg);
-  background: var(--aq-surface);
+  color: var(--aq-secondary-fg);
 }
 
 .aq-seg-btn:focus-visible {
-  outline: 2px solid var(--aq-accent);
-  outline-offset: 2px;
+  outline: 2px solid var(--aq-border-strong);
+  outline-offset: 1px;
 }
 
 .aq-seg-btn.is-active {
-  background: var(--aq-accent-soft);
-  color: var(--aq-accent);
-  border-color: rgba(37, 99, 235, 0.2);
-  font-weight: 650;
+  background: var(--aq-card);
+  color: var(--aq-fg);
+  border-color: var(--aq-border-strong);
+  font-weight: 600;
 }
 
 @media (max-width: 419px) {
@@ -694,7 +711,7 @@ button, input, select {
   }
 }
 
-/* 第一视觉主体：共享池真实水位主卡 */
+/* 共享池真实水位主卡 */
 .aq-hero-card {
   display: flex;
   flex-direction: column;
@@ -718,19 +735,19 @@ button, input, select {
 }
 
 .aq-pool-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
 }
 
-.aq-pool-dot.tone-gemini { background: var(--aq-accent); }
+.aq-pool-dot.tone-gemini { background: var(--aq-gemini); }
 .aq-pool-dot.tone-claude { background: var(--aq-claude); }
 
 .aq-hero-title {
   font-size: 12.5px;
-  font-weight: 700;
-  color: var(--aq-fg);
+  font-weight: 600;
+  color: var(--aq-secondary-fg);
   white-space: nowrap;
 }
 
@@ -739,14 +756,16 @@ button, input, select {
   align-items: center;
   padding: 1px 6px;
   border-radius: 999px;
+  border: 1px solid var(--aq-border);
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
 }
 
 .aq-mini-pill.tone-ok {
   background: var(--aq-ok-soft);
   color: var(--aq-ok-text);
+  border-color: transparent;
 }
 
 .aq-mini-pill.tone-muted {
@@ -778,11 +797,12 @@ button, input, select {
 }
 
 .aq-hero-big {
-  font-size: 25px;
-  font-weight: 800;
+  font-size: 26px;
+  font-weight: 600;
   line-height: 1.08;
   letter-spacing: -0.025em;
   font-family: var(--aq-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .aq-hero-big.tone-ok { color: var(--aq-fg); }
@@ -791,7 +811,7 @@ button, input, select {
 
 .aq-hero-big-label {
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--aq-muted-fg);
   white-space: nowrap;
 }
@@ -817,9 +837,10 @@ button, input, select {
 }
 
 .aq-hero-cap-val {
-  font-size: 12.5px;
-  font-weight: 700;
+  font-size: 12px;
+  font-weight: 600;
   font-family: var(--aq-mono);
+  font-variant-numeric: tabular-nums;
   color: var(--aq-fg);
   line-height: 1.25;
 }
@@ -831,6 +852,7 @@ button, input, select {
   gap: 8px;
   font-size: 11px;
   color: var(--aq-muted-fg);
+  font-family: var(--aq-mono);
   min-width: 0;
 }
 
@@ -857,7 +879,7 @@ button, input, select {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--aq-secondary-fg);
   white-space: nowrap;
   flex-shrink: 0;
@@ -870,24 +892,25 @@ button, input, select {
 
 .aq-subpool-val {
   font-family: var(--aq-mono);
+  font-variant-numeric: tabular-nums;
   color: var(--aq-muted-fg);
   font-size: 10.5px;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
-/* 进度条通用 */
+/* 极细发丝进度条 (3px–4px) */
 .aq-bar-track {
   position: relative;
   width: 100%;
-  height: 7px;
+  height: 4px;
   border-radius: 999px;
   background: var(--aq-track);
   overflow: hidden;
 }
 
 .aq-bar-track.aq-bar-thin {
-  height: 5px;
+  height: 3px;
 }
 
 .aq-bar-track.has-benchmark {
@@ -903,27 +926,27 @@ button, input, select {
 .aq-bar-fill.tone-ok { background: var(--aq-ok); }
 .aq-bar-fill.tone-warn { background: var(--aq-warn); }
 .aq-bar-fill.tone-over { background: var(--aq-err); }
-.aq-bar-fill.tone-accent { background: var(--aq-accent); }
+.aq-bar-fill.tone-accent { background: var(--aq-secondary-fg); }
 .aq-bar-fill.tone-claude { background: var(--aq-claude); }
 
 .aq-benchmark {
   position: absolute;
   top: -2px;
   bottom: -2px;
-  width: 2px;
+  width: 1.5px;
   border-radius: 1px;
   background: var(--aq-bench);
   pointer-events: none;
 }
 
-/* 我的本周配额聚焦高亮条 */
+/* 我的本周配额聚焦卡（无刺眼蓝色渐变，仅发丝强边框区分） */
 .aq-self-focus {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   padding: 9px 12px;
-  border-radius: 11px;
+  border-radius: 10px;
   background: var(--aq-self-bg);
   border: 1px solid var(--aq-self-border);
   box-shadow: var(--aq-shadow);
@@ -946,8 +969,8 @@ button, input, select {
 
 .aq-self-kicker {
   font-size: 11px;
-  font-weight: 700;
-  color: var(--aq-accent);
+  font-weight: 600;
+  color: var(--aq-fg);
   white-space: nowrap;
 }
 
@@ -967,9 +990,10 @@ button, input, select {
 }
 
 .aq-self-cost {
-  font-size: 16px;
-  font-weight: 800;
+  font-size: 15.5px;
+  font-weight: 600;
   font-family: var(--aq-mono);
+  font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
   color: var(--aq-fg);
 }
@@ -978,6 +1002,7 @@ button, input, select {
   font-size: 11px;
   color: var(--aq-muted-fg);
   font-family: var(--aq-mono);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -996,16 +1021,17 @@ button, input, select {
 }
 
 .aq-self-pct {
-  font-size: 16px;
-  font-weight: 800;
+  font-size: 15.5px;
+  font-weight: 600;
   font-family: var(--aq-mono);
+  font-variant-numeric: tabular-nums;
   line-height: 1.1;
 }
 
 .aq-self-pct.tone-ok { color: var(--aq-ok-text); }
 .aq-self-pct.tone-warn { color: var(--aq-warn-text); }
 .aq-self-pct.tone-over { color: var(--aq-err-text); }
-.aq-self-pct.tone-accent { color: var(--aq-accent); }
+.aq-self-pct.tone-accent { color: var(--aq-fg); }
 
 .aq-self-pct-label {
   font-size: 10px;
@@ -1015,12 +1041,11 @@ button, input, select {
 
 .aq-self-sep {
   width: 1px;
-  height: 26px;
+  height: 24px;
   background: var(--aq-border-strong);
-  opacity: 0.6;
 }
 
-/* 第二视觉主体：2x2 双列成员卡片 */
+/* 成员卡片列表 */
 .aq-section-head {
   display: flex;
   align-items: center;
@@ -1030,9 +1055,10 @@ button, input, select {
 }
 
 .aq-section-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--aq-secondary-fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--aq-muted-fg);
 }
 
 .aq-member-list {
@@ -1058,7 +1084,7 @@ button, input, select {
 .aq-member-card {
   background: var(--aq-card);
   border: 1px solid var(--aq-border);
-  border-radius: 11px;
+  border-radius: 10px;
   padding: 9px 11px;
   box-shadow: var(--aq-shadow);
   min-width: 0;
@@ -1068,8 +1094,7 @@ button, input, select {
 }
 
 .aq-member-card.is-self {
-  border-color: var(--aq-accent);
-  box-shadow: 0 0 0 1px var(--aq-accent-soft), var(--aq-shadow);
+  border-color: var(--aq-border-strong);
 }
 
 .aq-member-top {
@@ -1090,7 +1115,7 @@ button, input, select {
 
 .aq-member-name {
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1098,8 +1123,9 @@ button, input, select {
 
 .aq-member-cost {
   font-family: var(--aq-mono);
-  font-weight: 750;
-  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  font-size: 13px;
   color: var(--aq-fg);
   white-space: nowrap;
   flex-shrink: 0;
@@ -1108,27 +1134,29 @@ button, input, select {
 .aq-tag {
   display: inline-flex;
   align-items: center;
-  padding: 1px 5px;
-  border-radius: 5px;
+  padding: 0 5px;
+  border-radius: 4px;
   font-size: 10px;
-  font-weight: 700;
+  font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
+  border: 1px solid var(--aq-border);
 }
 
 .aq-tag-self {
-  background: var(--aq-accent-soft);
-  color: var(--aq-accent);
+  background: var(--aq-surface);
+  color: var(--aq-fg);
+  border-color: var(--aq-border-strong);
 }
 
 .aq-tag-captain {
-  background: var(--aq-warn-soft);
-  color: var(--aq-warn-text);
+  background: var(--aq-surface);
+  color: var(--aq-secondary-fg);
 }
 
 .aq-hb-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
 }
@@ -1156,7 +1184,8 @@ button, input, select {
 
 .aq-ratio-val {
   font-family: var(--aq-mono);
-  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
   font-size: 11.5px;
   white-space: nowrap;
 }
@@ -1164,7 +1193,7 @@ button, input, select {
 .aq-ratio-val.tone-ok { color: var(--aq-ok-text); }
 .aq-ratio-val.tone-warn { color: var(--aq-warn-text); }
 .aq-ratio-val.tone-over { color: var(--aq-err-text); }
-.aq-ratio-val.tone-accent { color: var(--aq-accent); }
+.aq-ratio-val.tone-accent { color: var(--aq-secondary-fg); }
 
 .aq-member-foot {
   display: flex;
@@ -1183,6 +1212,33 @@ button, input, select {
   text-overflow: ellipsis;
 }
 
+.aq-member-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--aq-border);
+}
+
+.aq-member-rule-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px;
+  align-items: center;
+  font-size: 10.5px;
+  color: var(--aq-muted-fg);
+}
+
+.aq-member-rule-row .aq-bar-track {
+  grid-column: 1 / -1;
+}
+
+.aq-member-rule-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 空态 */
 .aq-empty {
   text-align: center;
@@ -1198,25 +1254,25 @@ button, input, select {
   justify-content: center;
   gap: 6px;
   width: 100%;
-  height: 33px;
+  height: 31px;
   border: 1px solid var(--aq-border);
-  border-radius: 10px;
-  background: var(--aq-card);
-  color: var(--aq-accent);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--aq-secondary-fg);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
-  box-shadow: var(--aq-shadow);
-  transition: background 0.14s ease, border-color 0.14s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .aq-footer-link:hover {
-  background: var(--aq-accent-soft);
-  border-color: var(--aq-accent);
+  background: var(--aq-surface);
+  border-color: var(--aq-border-strong);
+  color: var(--aq-fg);
 }
 
 .aq-footer-link svg {
-  width: 13px;
-  height: 13px;
+  width: 12.5px;
+  height: 12.5px;
 }
 `

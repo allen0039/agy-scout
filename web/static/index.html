@@ -9,9 +9,16 @@
 <body>
   <div id="app">
     <section id="login-view" class="login-wrapper">
+      <button type="button" id="btn-login-theme-toggle" class="btn ghost sm theme-corner-btn" aria-label="切换主题">自动</button>
       <div class="login-card">
         <div class="brand">
-          <span class="brand-badge">AS</span>
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
+              <path d="M12 2.5L21.5 12L12 21.5L2.5 12L12 2.5Z"/>
+              <path d="M12 7.5L16.5 12L12 16.5L7.5 12L12 7.5Z"/>
+              <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/>
+            </svg>
+          </span>
           <div>
             <h1>agy-scout</h1>
             <p class="subtitle">多车队 AGY 配额监控 · 风控护栏 · Telegram 告警</p>
@@ -34,14 +41,21 @@
     <section id="main-view" class="hidden">
       <header class="topbar">
         <div class="topbar-left">
-          <span class="brand-badge sm">AS</span>
-          <strong>agy-scout</strong>
+          <span class="brand-mark sm" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+              <path d="M12 2.5L21.5 12L12 21.5L2.5 12L12 2.5Z"/>
+              <path d="M12 7.5L16.5 12L12 16.5L7.5 12L12 7.5Z"/>
+              <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/>
+            </svg>
+          </span>
+          <strong class="brand-name">agy-scout</strong>
           <span id="carpool-badge" class="pill"></span>
           <select id="carpool-switcher" class="hidden" aria-label="切换车队"></select>
         </div>
         <div class="topbar-right">
           <button type="button" id="btn-manual-official" class="btn ghost sm">录入官方余量</button>
           <button type="button" id="btn-refresh" class="btn ghost sm">刷新</button>
+          <button type="button" id="btn-theme-toggle" class="btn ghost sm" aria-label="切换主题">自动</button>
           <button type="button" id="btn-logout" class="btn ghost sm">退出</button>
         </div>
       </header>

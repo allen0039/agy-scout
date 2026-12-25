@@ -198,6 +198,17 @@ test('PANEL_CSS 包含 Orca 双主题变量、极简顶栏、共享池主卡、�
   assert.ok(PANEL_CSS.includes('.aq-seg-2'))
   assert.ok(!PANEL_CSS.includes('.aq-mode-pill'))
   assert.ok(!PANEL_CSS.includes('.aq-mode-btn'))
+  assert.ok(PANEL_CSS.includes('.aq-bar-track.aq-bar-thin'))
+  assert.ok(PANEL_CSS.includes('.aq-member-rules'))
+})
+
+test('Orca 规则进度条使用已定义的 tone-* 与 aq-bar-thin 样式类', () => {
+  const panelSrc = fs.readFileSync(new URL('./panel.ts', import.meta.url), 'utf8')
+  assert.ok(panelSrc.includes("'tone-over' : (status === 'warn' ? 'tone-warn' : 'tone-ok')"))
+  assert.ok(!panelSrc.includes("'is-danger'"))
+  assert.ok(!panelSrc.includes("'is-warn'"))
+  assert.ok(!panelSrc.includes("'is-ok'"))
+  assert.ok(panelSrc.includes('aq-bar-track aq-bar-thin'))
 })
 
 test('formatOfficialQuotaSummary 正确格式化官方余量提示', () => {

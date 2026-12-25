@@ -947,6 +947,22 @@ test('page/boot.js 与 page/app.js 经典脚本执行、桥接跳转决策与主
   assert.equal(appliedProps.get('--bg'), '#10141f');
   assert.equal(appliedProps.get('--surface'), '#182030');
   assert.equal(appliedProps.get('--primary'), '#3b82f6');
+  // 对比度不达标时回退至默认 Quiet Graphite 单色按钮 pair，不强行覆盖 --btn-primary-bg
+  const safePrimary = Buffer.from(JSON.stringify({ surface: '#121417', primary: '#1d4ed8' })).toString('base64url');
+  const safeProps = new Map();
+  appHelpers.applyHostTheme(`?theme=dark&tokens=${safePrimary}`, {
+    documentElement: { dataset: {}, lang: '', style: { colorScheme: '', setProperty(k, v) { safeProps.set(k, v); } } },
+  });
+  assert.equal(safeProps.get('--btn-primary-bg'), '#1d4ed8');
+  assert.equal(safeProps.get('--btn-primary-fg'), '#FFFFFF');
+  assert.ok(safeProps.get('--btn-primary-hover'));
+
+  const lowContrastPrimary = Buffer.from(JSON.stringify({ surface: '#121417', primary: '#1a1d22' })).toString('base64url');
+  const badProps = new Map();
+  appHelpers.applyHostTheme(`?theme=dark&tokens=${lowContrastPrimary}`, {
+    documentElement: { dataset: {}, lang: '', style: { colorScheme: '', setProperty(k, v) { badProps.set(k, v); } } },
+  });
+  assert.equal(badProps.has('--btn-primary-bg'), false);
   assert.equal(appHelpers.readAuthToken(fakeDoc), 'abc123token');
   assert.equal(appHelpers.buildSameOriginApiUrl('/api/status?window=7d'), './api/status?window=7d');
   assert.equal(appHelpers.resolveInitialTab(true), 'dashboard');

@@ -174,7 +174,7 @@ async function handleRebindWithGrant(): Promise<void> {
   try {
     const snap = (await window.orca.plugin.request('quota.rebindWithGrant', {
       enrollToken: grantToken
-    })) as unknown as PluginSnapshot
+    })) as unknown as WorkerStatusSnapshot
     applySnapshot(snap)
     showNotice('已使用一次性授权码完成重新绑定', 'ok')
   } catch (err) {
@@ -889,11 +889,11 @@ function renderMemberCard(member: MemberCard, displayMode: DisplayMode): string 
           ${((member as unknown as Record<string, unknown>).rule_statuses as Array<Record<string, unknown>>).map((rs) => {
             const pct = Math.max(0, Math.min(100, Number(rs.used_pct ?? 0)))
             const status = String(rs.status ?? 'ok')
-            const tone = status === 'critical' ? 'is-danger' : (status === 'warn' ? 'is-warn' : 'is-ok')
+            const tone = status === 'critical' ? 'tone-over' : (status === 'warn' ? 'tone-warn' : 'tone-ok')
             return `<div class="aq-member-rule-row">
               <span class="aq-member-rule-name">${esc(String(rs.name ?? ''))}</span>
               <span class="aq-num">${esc(formatPercent(Number(rs.used_pct ?? 0)))} / ${esc(formatPercent(Number(rs.limit_pct ?? 0)))}</span>
-              <div class="aq-bar-track"><div class="aq-bar-fill ${tone}" style="width: ${pct}%"></div></div>
+              <div class="aq-bar-track aq-bar-thin"><div class="aq-bar-fill ${tone}" style="width: ${pct}%"></div></div>
             </div>`
           }).join('')}
         </div>`

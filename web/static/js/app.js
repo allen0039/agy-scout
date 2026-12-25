@@ -11,6 +11,7 @@
     windowKey: "7d",
     displayMode: "remaining",
     poolFilter: "all",
+    themeMode: "auto",
     members: [],
     pricing: [],
     rules: [],
@@ -34,7 +35,47 @@
     $("modal-backdrop").classList.add("hidden");
   }
 
+  const THEME_STORAGE_KEY = "agy_scout_theme";
+  const THEME_ORDER = ["auto", "dark", "light"];
+  const THEME_LABELS = { auto: "自动", dark: "深色", light: "浅色" };
+
+  function loadThemePreference() {
+    try {
+      const v = window.localStorage.getItem(THEME_STORAGE_KEY);
+      return THEME_ORDER.includes(v) ? v : "auto";
+    } catch (_) {
+      return "auto";
+    }
+  }
+
+  function applyTheme(mode) {
+    const m = THEME_ORDER.includes(mode) ? mode : "auto";
+    if (m === "auto") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", m);
+    }
+    const label = THEME_LABELS[m];
+    for (const id of ["btn-theme-toggle", "btn-login-theme-toggle"]) {
+      const btn = $(id);
+      if (btn) {
+        btn.textContent = label;
+        btn.setAttribute("title", "主题模式：" + label + "（点击切换）");
+      }
+    }
+  }
+
+  function cycleTheme() {
+    const cur = THEME_ORDER.includes(state.themeMode) ? state.themeMode : "auto";
+    const next = THEME_ORDER[(THEME_ORDER.indexOf(cur) + 1) % THEME_ORDER.length];
+    state.themeMode = next;
+    try { window.localStorage.setItem(THEME_STORAGE_KEY, next); } catch (_) {}
+    applyTheme(next);
+  }
+
   async function init() {
+    state.themeMode = loadThemePreference();
+    applyTheme(state.themeMode);
     bindEvents();
     try {
       const me = await U.api("/api/auth/me");
@@ -203,6 +244,10 @@
 
     $("btn-refresh").addEventListener("click", () => refreshActiveTab());
     $("btn-manual-official").addEventListener("click", openManualOfficialModal);
+    for (const id of ["btn-theme-toggle", "btn-login-theme-toggle"]) {
+      const btn = $(id);
+      if (btn) btn.addEventListener("click", cycleTheme);
+    }
 
     document.querySelectorAll("#window-tabs .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -340,22 +385,34 @@
     for (const p of (data.pools || [])) {
       const pct = state.displayMode === "remaining" ? p.remaining_pct : p.used_pct;
       const barPct = Math.max(0, Math.min(100, p.used_pct || 0));
-      const cls = barPct >= 90 ? "critical" : (barPct >= 75 ? "warn" : "");
-      poolBox.appendChild(U.el("div", { class: "card" }, [
+      const poolTone = p.pool === "claude_gpt" ? "claude_gpt" : "gemini";
+      const barCls = barPct >= 90 ? "critical" : (barPct >= 75 ? "warn" : poolTone);
+      const dotCls = barPct >= 90 ? "critical" : poolTone;
+      const metaParts = [
+        "已用 " + U.fmtUSD(p.spent_usd),
+        "参考 " + U.fmtUSD(p.reference_cap_usd),
+        "有效 " + U.fmtUSD(p.effective_cap_usd),
+        p.has_official_snapshot
+          ? ("官方剩余 " + U.fmtPct(p.official_remaining_pct) + " (" + (p.official_source || "未知") + ")")
+          : "尚无官方快照",
+      ];
+      if (p.reset_time) {
+        metaParts.push("重置 " + U.fmtCountdown(p.reset_time));
+      }
+      poolBox.appendChild(U.el("div", { class: "card pool-card" }, [
         U.el("div", { class: "card-head" }, [
-          U.el("h3", { text: U.poolLabel(p.pool) + " · " + p.window_key }),
-          U.el("span", { class: "pill", text: p.cap_source === "calibrated" ? "官方反推校准" : "参考容量" }),
+          U.el("div", { class: "pool-head-left" }, [
+            U.el("span", { class: "status-dot " + dotCls }),
+            U.el("span", { class: "pool-title", text: U.poolLabel(p.pool) + " · " + p.window_key }),
+          ]),
+          U.el("span", { class: "pill", text: p.cap_source === "calibrated" ? "官方校准" : "参考容量" }),
         ]),
-        U.el("div", { class: "big-num", text: (state.displayMode === "remaining" ? "剩余 " : "已用 ") + U.fmtPct(pct) }),
-        U.el("div", { class: "progress" }, [U.el("div", { class: "progress-fill " + cls, style: "width:" + barPct + "%" })]),
-        U.el("div", { class: "meta-row" }, [
-          U.el("span", { text: "已用 " + U.fmtUSD(p.spent_usd) + " / 有效 " + U.fmtUSD(p.effective_cap_usd) }),
-          U.el("span", { text: "参考 " + U.fmtUSD(p.reference_cap_usd) }),
+        U.el("div", { class: "pool-hero-row" }, [
+          U.el("span", { class: "pool-hero-num", text: U.fmtPct(pct) }),
+          U.el("span", { class: "pool-hero-label", text: state.displayMode === "remaining" ? "剩余" : "已用" }),
         ]),
-        U.el("div", { class: "meta-row" }, [
-          U.el("span", { text: p.has_official_snapshot ? ("官方剩余 " + U.fmtPct(p.official_remaining_pct) + " (" + p.official_source + ")") : "尚无官方快照" }),
-          U.el("span", { text: p.reset_time ? ("重置: " + U.fmtCountdown(p.reset_time)) : "" }),
-        ]),
+        U.el("div", { class: "progress pool-bar" }, [U.el("div", { class: "progress-fill " + barCls, style: "width:" + barPct + "%" })]),
+        U.el("div", { class: "pool-meta-mono", text: metaParts.join(" · ") }),
       ]));
     }
 
@@ -368,51 +425,59 @@
       ]));
       return;
     }
+    const list = U.el("div", { class: "member-list" });
     for (const me of members) {
       const m = me.member;
-      const children = [
-        U.el("div", { class: "card-head" }, [
-          U.el("div", {}, [
-            U.el("span", { class: "status-dot" + (me.online ? " online" : "") }),
-            U.el("strong", { text: m.name }),
-            U.el("span", { class: "hint", text: " (" + m.email + ")" }),
-          ]),
-          U.el("span", { class: "pill", text: "设备 " + m.device_count }),
-        ]),
-        U.el("div", { class: "meta-row" }, [
-          U.el("span", { text: "当前窗口消费: " + U.fmtUSD(me.total_spent_usd) }),
-          U.el("span", { text: "G " + U.fmtUSD(me.gemini_spent_usd) + " · 3P " + U.fmtUSD(me.claude_spent_usd) }),
-        ]),
-      ];
-
+      const stripItems = [];
       for (const q of (me.quotas || [])) {
         if (state.windowKey !== "today" && q.window_key !== state.windowKey) continue;
         if (state.poolFilter !== "all" && q.pool !== state.poolFilter) continue;
         const val = state.displayMode === "remaining" ? Math.max(0, 100 - q.used_pct) : q.used_pct;
-        children.push(U.el("div", { class: "rule-item" }, [
+        const qCls = q.status === "ok" ? (q.pool === "claude_gpt" ? "claude_gpt" : "gemini") : q.status;
+        stripItems.push(U.el("div", { class: "rule-item" }, [
           U.el("div", { class: "meta-row" }, [
             U.el("span", { text: U.poolLabel(q.pool) + " " + q.window_key + " (份额 " + U.fmtPct(q.quota_pct) + ")" }),
-            U.el("span", { text: (state.displayMode === "remaining" ? "剩 " : "用 ") + U.fmtPct(val) + " · " + U.fmtUSD(q.spent_usd) + "/" + U.fmtUSD(q.cap_usd) }),
+            U.el("span", { class: "mono", text: (state.displayMode === "remaining" ? "剩 " : "用 ") + U.fmtPct(val) + " · " + U.fmtUSD(q.spent_usd) + "/" + U.fmtUSD(q.cap_usd) }),
           ]),
           U.el("div", { class: "progress" }, [
-            U.el("div", { class: "progress-fill " + (q.status === "ok" ? "" : q.status), style: "width:" + Math.min(100, q.used_pct) + "%" }),
+            U.el("div", { class: "progress-fill " + qCls, style: "width:" + Math.min(100, q.used_pct) + "%" }),
           ]),
         ]));
       }
-
       for (const rs of (me.rule_statuses || [])) {
-        children.push(U.el("div", { class: "rule-item" }, [
+        const rCls = rs.status === "ok" ? "ok" : rs.status;
+        stripItems.push(U.el("div", { class: "rule-item" }, [
           U.el("div", { class: "meta-row" }, [
-            U.el("span", { text: "规则: " + rs.name }),
-            U.el("span", { text: U.fmtPct(rs.used_pct) + " / 上限 " + U.fmtPct(rs.limit_pct) }),
+            U.el("span", { text: rs.name }),
+            U.el("span", { class: "mono", text: U.fmtPct(rs.used_pct) + " / " + U.fmtPct(rs.limit_pct) }),
           ]),
           U.el("div", { class: "progress" }, [
-            U.el("div", { class: "progress-fill " + (rs.status === "ok" ? "" : rs.status), style: "width:" + Math.min(100, rs.used_pct) + "%" }),
+            U.el("div", { class: "progress-fill " + rCls, style: "width:" + Math.min(100, rs.used_pct) + "%" }),
           ]),
         ]));
       }
-      memBox.appendChild(U.el("div", { class: "card" }, children));
+      const rowChildren = [
+        U.el("div", { class: "member-row-top" }, [
+          U.el("div", { class: "member-row-ident" }, [
+            U.el("span", { class: "status-dot" + (me.online ? " online" : "") }),
+            U.el("span", { class: "member-row-name", text: m.name }),
+            U.el("span", { class: "member-row-email", text: m.email }),
+          ]),
+          U.el("div", { class: "member-row-metrics" }, [
+            U.el("span", { text: U.fmtUSD(me.total_spent_usd) }),
+            U.el("span", { text: "G " + U.fmtUSD(me.gemini_spent_usd) }),
+            U.el("span", { text: "3P " + U.fmtUSD(me.claude_spent_usd) }),
+            U.el("span", { class: "pill", text: "设备 " + m.device_count }),
+          ]),
+        ]),
+      ];
+      if (stripItems.length > 0) {
+        rowChildren.push(U.el("div", { class: "member-rules-strip" }, stripItems));
+      }
+      list.appendChild(U.el("div", { class: "member-row" }, rowChildren));
     }
+    memBox.classList.remove("grid-2");
+    memBox.appendChild(list);
   }
 
   function openManualOfficialModal() {

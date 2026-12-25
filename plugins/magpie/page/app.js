@@ -180,6 +180,93 @@
     return { theme, lang, tokens };
   }
 
+  function parseRgbColor(value) {
+    const raw = String(value || '').trim();
+    const hex3 = /^#([0-9a-f]{3})$/i.exec(raw);
+    if (hex3) {
+      const h = hex3[1];
+      return {
+        r: parseInt(h[0] + h[0], 16),
+        g: parseInt(h[1] + h[1], 16),
+        b: parseInt(h[2] + h[2], 16),
+      };
+    }
+    const hex6 = /^#([0-9a-f]{6})$/i.exec(raw);
+    if (hex6) {
+      const h = hex6[1];
+      return {
+        r: parseInt(h.slice(0, 2), 16),
+        g: parseInt(h.slice(2, 4), 16),
+        b: parseInt(h.slice(4, 6), 16),
+      };
+    }
+    const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(raw);
+    if (rgb) {
+      const r = Number(rgb[1]);
+      const g = Number(rgb[2]);
+      const b = Number(rgb[3]);
+      const a = rgb[4] === undefined ? 1 : Number(rgb[4]);
+      if (r <= 255 && g <= 255 && b <= 255 && a >= 0.9) {
+        return { r, g, b };
+      }
+    }
+    return null;
+  }
+
+  function relativeLuminance(rgb) {
+    const toLin = (c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * toLin(rgb.r) + 0.7152 * toLin(rgb.g) + 0.0722 * toLin(rgb.b);
+  }
+
+  function contrastRatio(rgbA, rgbB) {
+    const l1 = relativeLuminance(rgbA);
+    const l2 = relativeLuminance(rgbB);
+    const hi = Math.max(l1, l2);
+    const lo = Math.min(l1, l2);
+    return (hi + 0.05) / (lo + 0.05);
+  }
+
+  function rgbToHex(rgb) {
+    const clamp = (n) => Math.max(0, Math.min(255, Math.round(n)));
+    return '#' + [rgb.r, rgb.g, rgb.b].map((n) => clamp(n).toString(16).padStart(2, '0')).join('');
+  }
+
+  function mixRgb(rgb, target, amount) {
+    return {
+      r: rgb.r + (target.r - rgb.r) * amount,
+      g: rgb.g + (target.g - rgb.g) * amount,
+      b: rgb.b + (target.b - rgb.b) * amount,
+    };
+  }
+
+  function resolveHostButtonColors(primaryVal, surfaceVal, themeHint) {
+    const bg = parseRgbColor(primaryVal);
+    if (!bg) return null;
+    const defaultSurface = themeHint === 'light' ? { r: 255, g: 255, b: 255 } : { r: 18, g: 20, b: 23 };
+    const surface = parseRgbColor(surfaceVal) || defaultSurface;
+    if (contrastRatio(bg, surface) < 1.8) return null;
+
+    const white = { r: 255, g: 255, b: 255 };
+    const ink = { r: 11, g: 12, b: 14 };
+    const cWhite = contrastRatio(bg, white);
+    const cInk = contrastRatio(bg, ink);
+    const useLightFg = cWhite >= cInk;
+    const bestContrast = useLightFg ? cWhite : cInk;
+    if (bestContrast < 4.5) return null;
+
+    const fgRgb = useLightFg ? white : ink;
+    const hoverBase = useLightFg ? mixRgb(bg, ink, 0.14) : mixRgb(bg, white, 0.14);
+    const hoverRgb = contrastRatio(hoverBase, fgRgb) >= 4.5 ? hoverBase : bg;
+    return {
+      bg: rgbToHex(bg),
+      fg: useLightFg ? '#FFFFFF' : '#0B0C0E',
+      hover: rgbToHex(hoverRgb),
+    };
+  }
+
   function applyHostTheme(searchStr, doc = typeof document !== 'undefined' ? document : null) {
     const parsed = parseHostThemeParams(searchStr);
     if (!doc || !doc.documentElement) return parsed;
@@ -196,6 +283,8 @@
     }
 
     if (root.style && typeof root.style.setProperty === 'function') {
+      let hostPrimaryVal = '';
+      let hostSurfaceVal = '';
       for (const [key, val] of Object.entries(parsed.tokens)) {
         if (key.startsWith('--')) {
           root.style.setProperty(key, val);
@@ -203,13 +292,25 @@
           const mapped = TOKEN_CSS_VAR_MAP[stripped];
           if (mapped) {
             root.style.setProperty(mapped, val);
+            if (mapped === '--primary') hostPrimaryVal = val;
+            if (mapped === '--surface') hostSurfaceVal = val;
           }
         } else {
           root.style.setProperty(`--magpie-${key}`, val);
           const mapped = TOKEN_CSS_VAR_MAP[key];
           if (mapped) {
             root.style.setProperty(mapped, val);
+            if (mapped === '--primary') hostPrimaryVal = val;
+            if (mapped === '--surface') hostSurfaceVal = val;
           }
+        }
+      }
+      if (hostPrimaryVal) {
+        const pair = resolveHostButtonColors(hostPrimaryVal, hostSurfaceVal, parsed.theme);
+        if (pair) {
+          root.style.setProperty('--btn-primary-bg', pair.bg);
+          root.style.setProperty('--btn-primary-fg', pair.fg);
+          root.style.setProperty('--btn-primary-hover', pair.hover);
         }
       }
     }
@@ -1518,6 +1619,7 @@
     loadDisplayMode,
     saveDisplayMode,
     parseHostThemeParams,
+    resolveHostButtonColors,
     applyHostTheme,
     readAuthToken,
     buildSameOriginApiUrl,
