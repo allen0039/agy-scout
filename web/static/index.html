@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agy-scout · AGY 拼车额度监控与风控控制台</title>
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+  <div id="app">
+    <section id="login-view" class="login-wrapper">
+      <div class="login-card">
+        <div class="brand">
+          <span class="brand-badge">AS</span>
+          <div>
+            <h1>agy-scout</h1>
+            <p class="subtitle">多车队 AGY 配额监控 · 风控护栏 · Telegram 告警</p>
+          </div>
+        </div>
+        <div class="seg-tabs" id="login-mode-tabs">
+          <button type="button" class="seg-btn active" data-mode="viewer">队友查看（拼车码）</button>
+          <button type="button" class="seg-btn" data-mode="owner">站长主控台</button>
+        </div>
+        <form id="login-form" class="stack">
+          <label id="login-label" for="login-secret">拼车码</label>
+          <input id="login-secret" type="password" placeholder="AGYS-XXXX-XXXX-XXXX" autocomplete="off" required />
+          <p class="hint" id="login-hint">只读查看双池水位、成员进度与规则状态；如需绑定成员设备，请在 Go / Orca / Magpie 客户端填入拼车码与邮箱。</p>
+          <button type="submit" class="btn primary">进入控制台</button>
+          <div id="login-error" class="error-text" role="alert"></div>
+        </form>
+      </div>
+    </section>
+
+    <section id="main-view" class="hidden">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="brand-badge sm">AS</span>
+          <strong>agy-scout</strong>
+          <span id="carpool-badge" class="pill"></span>
+          <select id="carpool-switcher" class="hidden" aria-label="切换车队"></select>
+        </div>
+        <div class="topbar-right">
+          <button type="button" id="btn-manual-official" class="btn ghost sm">录入官方余量</button>
+          <button type="button" id="btn-refresh" class="btn ghost sm">刷新</button>
+          <button type="button" id="btn-logout" class="btn ghost sm">退出</button>
+        </div>
+      </header>
+
+      <nav id="owner-tabs" class="primary-tabs hidden" aria-label="主控台导航">
+        <button type="button" class="tab-btn active" data-tab="dashboard">配额看板</button>
+        <button type="button" class="tab-btn" data-tab="members">成员与设备</button>
+        <button type="button" class="tab-btn" data-tab="rules">额度与规则</button>
+        <button type="button" class="tab-btn" data-tab="pricing">模型与定价</button>
+        <button type="button" class="tab-btn" data-tab="telegram">通知与告警</button>
+      </nav>
+
+      <main class="container">
+        <div id="toast" class="toast hidden" role="status"></div>
+
+        <!-- Tab 1: 配额看板 -->
+        <section id="tab-dashboard" class="tab-panel">
+          <div class="toolbar">
+            <div class="seg-tabs" id="window-tabs">
+              <button type="button" class="seg-btn" data-window="5h">5h</button>
+              <button type="button" class="seg-btn active" data-window="7d">7d</button>
+              <button type="button" class="seg-btn" data-window="30d">30d</button>
+              <button type="button" class="seg-btn" data-window="today">今日</button>
+            </div>
+            <div class="seg-tabs" id="display-mode-tabs">
+              <button type="button" class="seg-btn active" data-display="remaining">剩余</button>
+              <button type="button" class="seg-btn" data-display="used">已用</button>
+            </div>
+            <select id="pool-filter" aria-label="池子过滤">
+              <option value="all">全部池子</option>
+              <option value="gemini">Gemini 池</option>
+              <option value="claude_gpt">Claude &amp; GPT 池</option>
+            </select>
+          </div>
+          <div id="unconfigured-banner" class="alert-banner hidden"></div>
+          <div id="pool-cards" class="grid-2"></div>
+          <h2 class="section-title">成员配额与规则进度</h2>
+          <div id="member-cards" class="grid-2"></div>
+        </section>
+
+        <!-- Tab 2: 成员与设备 (Owner) -->
+        <section id="tab-members" class="tab-panel hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2>车队管理</h2>
+              <div class="row">
+                <button type="button" id="btn-create-carpool" class="btn sm primary">新建车队</button>
+                <button type="button" id="btn-rotate-code" class="btn sm ghost">轮换拼车码</button>
+                <button type="button" id="btn-toggle-lock" class="btn sm ghost">锁车/解锁</button>
+                <button type="button" id="btn-delete-carpool" class="btn sm danger">删除当前车队</button>
+              </div>
+            </div>
+            <form id="carpool-settings-form" class="form-grid">
+              <label>车队名称 <input id="cp-name" required /></label>
+              <label>人数上限 (0=不限) <input id="cp-max-seats" type="number" min="0" /></label>
+              <label class="span-2">账号过滤白名单 (逗号分隔) <input id="cp-bound-accounts" placeholder="可选" /></label>
+              <label class="checkbox"><input id="cp-strict" type="checkbox" /> 严格账号匹配</label>
+              <button type="submit" class="btn primary sm">保存车队设置</button>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>成员列表</h2>
+              <button type="button" id="btn-add-member" class="btn sm primary">添加成员</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>昵称 / 邮箱</th><th>TG ID</th><th>角色</th><th>权重 / 份额%</th><th>设备</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody id="members-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 3: 额度与规则 (Owner) -->
+        <section id="tab-rules" class="tab-panel hidden">
+          <div class="card">
+            <h2>双池参考额度与周期校准</h2>
+            <div id="pool-settings-container" class="grid-2"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>成员 × 池 × 窗口百分比覆写矩阵</h2>
+              <span class="hint">留空或填 -1 表示回退至成员池份额或权重占比</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>成员</th><th>Gemini 5h</th><th>Gemini 7d</th><th>Gemini 30d</th><th>3P 5h</th><th>3P 7d</th><th>3P 30d</th><th>保存</th></tr></thead>
+                <tbody id="matrix-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>自定义限制规则</h2>
+              <button type="button" id="btn-add-rule" class="btn sm primary">新增规则</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>规则名称</th><th>对象</th><th>池子</th><th>窗口</th><th>基准</th><th>预警/上限%</th><th>冷却(分)</th><th>启用</th><th>操作</th></tr></thead>
+                <tbody id="rules-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 4: 模型与定价 (Owner) -->
+        <section id="tab-pricing" class="tab-panel hidden">
+          <div id="pricing-unconfigured" class="alert-banner hidden"></div>
+          <div class="card">
+            <h2>匹配测试器</h2>
+            <div class="row">
+              <input id="pricing-test-input" placeholder="输入模型名如 claude-sonnet-5-5-high" />
+              <button type="button" id="btn-test-match" class="btn sm primary">测试匹配</button>
+              <span id="pricing-test-result" class="hint"></span>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>模型定价表 (USD / 1M tokens)</h2>
+              <button type="button" id="btn-add-pricing" class="btn sm primary">新增模型定价</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>模式</th><th>匹配</th><th>池子</th><th>输入</th><th>缓存读</th><th>输出</th><th>启用</th><th>操作</th></tr></thead>
+                <tbody id="pricing-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 5: 通知与告警 (Owner) -->
+        <section id="tab-telegram" class="tab-panel hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2>Telegram Bot 通知配置</h2>
+              <div class="row">
+                <button type="button" id="btn-tg-test" class="btn sm ghost">测试发送</button>
+                <button type="button" id="btn-tg-digest" class="btn sm ghost">立即发日报</button>
+              </div>
+            </div>
+            <form id="tg-form" class="form-grid">
+              <label class="checkbox span-2"><input id="tg-enabled" type="checkbox" /> 启用 Telegram 通知与指令轮询</label>
+              <label class="span-2">Bot Token <input id="tg-token" type="password" placeholder="留空或保留 *** 占位符表示不修改" /></label>
+              <label>群组 Chat ID <input id="tg-group-chat" placeholder="-100..." /></label>
+              <label>管理员 Chat ID <input id="tg-admin-chat" placeholder="个人 TG ID" /></label>
+              <label>预警目标 <select id="tg-warn-target"><option value="none">不发</option><option value="admin">管理员</option><option value="group">群组</option><option value="both">全部</option></select></label>
+              <label>触达上限目标 <select id="tg-critical-target"><option value="none">不发</option><option value="admin">管理员</option><option value="group">群组</option><option value="both">全部</option></select></label>
+              <label>日报目标 <select id="tg-digest-target"><option value="none">不发</option><option value="admin">管理员</option><option value="group">群组</option><option value="both">全部</option></select></label>
+              <label>日报小时 (0-23) <input id="tg-digest-hour" type="number" min="0" max="23" /></label>
+              <label class="checkbox"><input id="tg-digest-enabled" type="checkbox" /> 开启每日汇总日报</label>
+              <label>未上报差额阈值% <input id="tg-gap-pct" type="number" step="0.5" min="1" /></label>
+              <label>池低水位阈值(%) <input id="tg-thresholds" placeholder="50,20,10" /></label>
+              <label>静音开始时(0-23) <input id="tg-silent-start" type="number" min="0" max="23" /></label>
+              <label>静音结束时(0-23) <input id="tg-silent-end" type="number" min="0" max="23" /></label>
+              <label>静音时长快捷设置
+                <select id="tg-mute-preset">
+                  <option value="">保持当前静音截止时间</option>
+                  <option value="30m">静音 30 分钟</option>
+                  <option value="2h">静音 2 小时</option>
+                  <option value="12h">静音 12 小时</option>
+                  <option value="24h">静音 24 小时</option>
+                  <option value="off">立即解除静音</option>
+                </select>
+              </label>
+              <label>静音截止 ISO <input id="tg-muted-until" readonly placeholder="留空表示未手动静音" /></label>
+              <button type="button" id="btn-apply-mute" class="btn sm">应用静音 / 解除</button>
+              <button type="submit" class="btn primary sm">保存 TG 配置</button>
+            </form>
+          </div>
+          <div class="card">
+            <h2>最近告警流水</h2>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>时间</th><th>级别</th><th>规则</th><th>标题</th><th>详情</th></tr></thead>
+                <tbody id="alerts-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </section>
+  </div>
+
+  <!-- 通用弹窗 -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="card-head">
+        <h3 id="modal-title">操作</h3>
+        <button type="button" id="modal-close" class="btn ghost sm">关闭</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/static/js/utils.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1507 @@
+package guard
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/allen0039/agy-scout/internal/pricing"
+	"github.com/allen0039/agy-scout/internal/storage"
+)
+
+// DefaultLocation 返回服务端默认时区（Asia/Shanghai）。
+func DefaultLocation() *time.Location {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		return time.FixedZone("CST", 8*3600)
+	}
+	return loc
+}
+
+// WindowBounds 描述一个统计时间窗口的起止时间。
+type WindowBounds struct {
+	Key       string    `json:"key"`
+	Start     time.Time `json:"start"`
+	End       time.Time `json:"end"`
+	ResetTime string    `json:"reset_time,omitempty"`
+}
+
+// PoolSummary 描述某个配额池在当前窗口的容量、消耗与官方剩余状态。
+type PoolSummary struct {
+	Pool                 string  `json:"pool"`
+	WindowKey            string  `json:"window_key"`
+	ReferenceCapUSD      float64 `json:"reference_cap_usd"`
+	EffectiveCapUSD      float64 `json:"effective_cap_usd"`
+	rawEffectiveCapUSD   float64
+	CapSource            string  `json:"cap_source"` // calibrated | reference
+	SpentUSD             float64 `json:"spent_usd"`
+	UsedPct              float64 `json:"used_pct"`
+	RemainingPct         float64 `json:"remaining_pct"`
+	OfficialRemainingPct float64 `json:"official_remaining_pct"`
+	HasOfficialSnapshot  bool    `json:"has_official_snapshot"`
+	OfficialSource       string  `json:"official_source,omitempty"`
+	OfficialObservedAt   string  `json:"official_observed_at,omitempty"`
+	ResetTime            string  `json:"reset_time,omitempty"`
+	WindowStart          string  `json:"window_start"`
+	WindowEnd            string  `json:"window_end"`
+	CycleStartOverride   string  `json:"cycle_start_override,omitempty"`
+	UnreportedGapPct     float64 `json:"unreported_gap_pct"`
+}
+
+// ModelBreakdown 描述某模型在统计窗口内的消费占比。
+type ModelBreakdown struct {
+	Model    string  `json:"model"`
+	SpentUSD float64 `json:"spent_usd"`
+	SharePct float64 `json:"share_pct"`
+}
+
+// RuleStatus 描述单条自定义限制规则在某成员身上的实时评估结果。
+type RuleStatus struct {
+	RuleID          int64            `json:"rule_id"`
+	Name            string           `json:"name"`
+	Pool            string           `json:"pool"`
+	WindowType      string           `json:"window_type"`
+	WindowSeconds   int              `json:"window_seconds"`
+	Basis           string           `json:"basis"`
+	ReferenceWindow string           `json:"reference_window"`
+	SpentUSD        float64          `json:"spent_usd"`
+	BaseUSD         float64          `json:"base_usd"`
+	UsedPct         float64          `json:"used_pct"`
+	WarnPct         float64          `json:"warn_pct"`
+	LimitPct        float64          `json:"limit_pct"`
+	CooldownMinutes int              `json:"cooldown_minutes"`
+	Status          string           `json:"status"` // ok | warn | critical
+	TopModels       []ModelBreakdown `json:"top_models,omitempty"`
+}
+
+// MemberQuotaSummary 描述成员在某池子、某窗口下的个人限额与消费。
+type MemberQuotaSummary struct {
+	Pool        string  `json:"pool"`
+	WindowKey   string  `json:"window_key"`
+	QuotaPct    float64 `json:"quota_pct"`
+	QuotaSource string  `json:"quota_source"` // override | share_pct | weight
+	CapUSD      float64 `json:"cap_usd"`
+	SpentUSD    float64 `json:"spent_usd"`
+	rawSpentUSD float64
+	UsedPct     float64 `json:"used_pct"`
+	Status      string  `json:"status"` // ok | warn | critical
+}
+
+// MemberEvaluation 描述车队内单个成员的完整额度与规则评估结果。
+type MemberEvaluation struct {
+	Member       storage.Member       `json:"member"`
+	Online       bool                 `json:"online"`
+	GeminiSpent    float64              `json:"gemini_spent_usd"`
+	ClaudeSpent    float64              `json:"claude_spent_usd"`
+	TotalSpent     float64              `json:"total_spent_usd"`
+	rawGeminiSpent float64
+	rawClaudeSpent float64
+	rawTotalSpent  float64
+	Quotas       []MemberQuotaSummary `json:"quotas"`
+	RuleStatuses []RuleStatus         `json:"rule_statuses"`
+	TopModels    []ModelBreakdown     `json:"top_models"`
+}
+
+// EvaluationReport 聚合一个车队在指定时刻的完整风控与额度快照。
+type EvaluationReport struct {
+	Carpool            storage.Carpool                   `json:"carpool"`
+	EvaluatedAt        string                            `json:"evaluated_at"`
+	WindowKey          string                            `json:"window_key"`
+	Pools              []PoolSummary                     `json:"pools"`
+	AllPoolSummaries   map[string]map[string]PoolSummary `json:"-"`
+	Members            []MemberEvaluation                `json:"members"`
+	UnconfiguredModels []string                          `json:"unconfigured_models"`
+}
+
+// PendingAlert 表示评估器产出的待发送告警。
+type PendingAlert struct {
+	CarpoolID int64
+	MemberID  int64
+	RuleKey   string
+	Severity  string // info | warn | critical
+	Title     string
+	Message   string
+	Cooldown  time.Duration
+}
+
+// AlertDispatcher 是通知模块实现的告警投递接口（区分 sent / skipped / err）。
+type AlertDispatcher interface {
+	SendAlert(alert PendingAlert) (sent bool, skipped bool, err error)
+}
+
+type carpoolDispatchState struct {
+	running     bool
+	dirty       bool
+	retired     bool
+	activeCount int
+	drainedCh   chan struct{}
+}
+
+// Engine 封装多车队额度计算与 6 类风控告警评估逻辑。
+type Engine struct {
+	store      *storage.ServerStore
+	loc        *time.Location
+	nowFunc    func() time.Time
+	dispatcher AlertDispatcher
+
+	retiredMap   map[int64]bool
+	locksMu      sync.Mutex
+	carpoolLocks map[int64]*sync.Mutex
+	asyncState   map[int64]*carpoolDispatchState
+
+	// 测试钩子（生产环境为 nil）
+	asyncOnStart func(carpoolID int64)
+	asyncOnExit  func(carpoolID int64)
+}
+
+// New 创建额度与风控评估引擎。
+func New(store *storage.ServerStore, loc *time.Location, dispatcher AlertDispatcher) *Engine {
+	if loc == nil {
+		loc = DefaultLocation()
+	}
+	return &Engine{
+		store:        store,
+		loc:          loc,
+		nowFunc:      func() time.Time { return time.Now().UTC() },
+		dispatcher:   dispatcher,
+		retiredMap:   make(map[int64]bool),
+		carpoolLocks: make(map[int64]*sync.Mutex),
+		asyncState:   make(map[int64]*carpoolDispatchState),
+	}
+}
+
+func (e *Engine) isRetired(carpoolID int64) bool {
+	e.locksMu.Lock()
+	defer e.locksMu.Unlock()
+	return e.retiredMap[carpoolID]
+}
+
+// TriggerAsyncCheck 按 carpool_id 合并异步评估（同一车队最多 1 个运行中 + 1 个待重跑；已退休车队直接忽略）。
+func (e *Engine) TriggerAsyncCheck(carpoolID int64) {
+	if e == nil || carpoolID <= 0 {
+		return
+	}
+	e.locksMu.Lock()
+	if e.retiredMap[carpoolID] {
+		e.locksMu.Unlock()
+		return
+	}
+	st, ok := e.asyncState[carpoolID]
+	if !ok {
+		st = &carpoolDispatchState{}
+		e.asyncState[carpoolID] = st
+	}
+	if st.retired {
+		e.locksMu.Unlock()
+		return
+	}
+	if st.running {
+		st.dirty = true
+		e.locksMu.Unlock()
+		return
+	}
+	st.running = true
+	st.dirty = false
+	e.locksMu.Unlock()
+
+	go func() {
+		if e.asyncOnStart != nil {
+			e.asyncOnStart(carpoolID)
+		}
+		for {
+			if e.isRetired(carpoolID) {
+				e.locksMu.Lock()
+				if cur, ok := e.asyncState[carpoolID]; ok {
+					cur.running = false
+					cur.dirty = false
+					if cur.activeCount == 0 {
+						if cur.drainedCh != nil {
+							close(cur.drainedCh)
+							cur.drainedCh = nil
+						}
+						delete(e.asyncState, carpoolID)
+						delete(e.carpoolLocks, carpoolID)
+					}
+				} else {
+					delete(e.carpoolLocks, carpoolID)
+				}
+				e.locksMu.Unlock()
+				if e.asyncOnExit != nil {
+					e.asyncOnExit(carpoolID)
+				}
+				return
+			}
+			_, _ = e.CheckAndAlert(carpoolID)
+			e.locksMu.Lock()
+			cur, ok := e.asyncState[carpoolID]
+			if e.retiredMap[carpoolID] || !ok || cur.retired || !cur.dirty {
+				if e.retiredMap[carpoolID] || (ok && cur.retired) {
+					if ok {
+						cur.running = false
+						cur.dirty = false
+						if cur.activeCount == 0 {
+							if cur.drainedCh != nil {
+								close(cur.drainedCh)
+								cur.drainedCh = nil
+							}
+							delete(e.asyncState, carpoolID)
+							delete(e.carpoolLocks, carpoolID)
+						}
+					} else {
+						delete(e.carpoolLocks, carpoolID)
+					}
+				} else if ok {
+					cur.running = false
+					cur.dirty = false
+				}
+				e.locksMu.Unlock()
+				return
+			}
+			cur.dirty = false
+			e.locksMu.Unlock()
+		}
+	}()
+}
+
+// acquireActiveCarpool 原子检查退休状态、递增 activeCount 并返回车队锁；已退休则返回 (nil, false)。
+func (e *Engine) acquireActiveCarpool(carpoolID int64) (*sync.Mutex, bool) {
+	e.locksMu.Lock()
+	defer e.locksMu.Unlock()
+	if e.retiredMap[carpoolID] {
+		return nil, false
+	}
+	st, ok := e.asyncState[carpoolID]
+	if !ok {
+		st = &carpoolDispatchState{}
+		e.asyncState[carpoolID] = st
+	}
+	if st.retired {
+		return nil, false
+	}
+	st.activeCount++
+	m, ok := e.carpoolLocks[carpoolID]
+	if !ok {
+		m = &sync.Mutex{}
+		e.carpoolLocks[carpoolID] = m
+	}
+	return m, true
+}
+
+func (e *Engine) releaseActiveCarpool(carpoolID int64) {
+	e.locksMu.Lock()
+	defer e.locksMu.Unlock()
+	st, ok := e.asyncState[carpoolID]
+	if !ok {
+		return
+	}
+	if st.activeCount > 0 {
+		st.activeCount--
+	}
+	if st.retired && st.activeCount == 0 && !st.running {
+		if st.drainedCh != nil {
+			close(st.drainedCh)
+			st.drainedCh = nil
+		}
+		delete(e.asyncState, carpoolID)
+		delete(e.carpoolLocks, carpoolID)
+	}
+}
+
+// RetireCarpool 永久标记车队已退休，等待活跃 sync/async 评估排空后清理锁与状态。
+func (e *Engine) RetireCarpool(carpoolID int64) {
+	if e == nil || carpoolID <= 0 {
+		return
+	}
+	e.locksMu.Lock()
+	e.retiredMap[carpoolID] = true
+	st, ok := e.asyncState[carpoolID]
+	if !ok {
+		delete(e.carpoolLocks, carpoolID)
+		e.locksMu.Unlock()
+		return
+	}
+	st.retired = true
+	st.dirty = false
+	if !st.running && st.activeCount == 0 {
+		delete(e.asyncState, carpoolID)
+		delete(e.carpoolLocks, carpoolID)
+		e.locksMu.Unlock()
+		return
+	}
+	if st.drainedCh == nil {
+		st.drainedCh = make(chan struct{})
+	}
+	waitCh := st.drainedCh
+	e.locksMu.Unlock()
+	<-waitCh
+}
+
+func (e *Engine) lockCarpool(carpoolID int64) *sync.Mutex {
+	e.locksMu.Lock()
+	defer e.locksMu.Unlock()
+	m, ok := e.carpoolLocks[carpoolID]
+	if !ok {
+		m = &sync.Mutex{}
+		e.carpoolLocks[carpoolID] = m
+	}
+	return m
+}
+
+func (e *Engine) SetDispatcher(d AlertDispatcher) {
+	e.dispatcher = d
+}
+
+func (e *Engine) SetNowFunc(fn func() time.Time) {
+	if fn != nil {
+		e.nowFunc = fn
+	}
+}
+
+func SnapshotBucketForPoolWindow(pool, windowKey string) string {
+	switch pool {
+	case pricing.PoolGemini:
+		if windowKey == "5h" {
+			return "gemini-5h"
+		}
+		if windowKey == "7d" {
+			return "gemini-weekly"
+		}
+	case pricing.PoolClaudeGPT:
+		if windowKey == "5h" {
+			return "3p-5h"
+		}
+		if windowKey == "7d" {
+			return "3p-weekly"
+		}
+	}
+	return ""
+}
+
+// isActiveFreshSnapshot 统一校验快照未过期、时间非未来（0 <= age <= maxAge）、未跨重置周期且 reset 不超过桶周期上限。
+func isActiveFreshSnapshot(snap *storage.QuotaSnapshot, nowUTC time.Time, maxAge time.Duration) bool {
+	if snap == nil || strings.TrimSpace(snap.ObservedAt) == "" {
+		return false
+	}
+	obs, err := parseRFC3339(snap.ObservedAt)
+	if err != nil {
+		return false
+	}
+	age := nowUTC.Sub(obs)
+	if age < 0 || age > maxAge {
+		return false
+	}
+	if strings.TrimSpace(snap.ResetTime) != "" {
+		rt, err := parseRFC3339(snap.ResetTime)
+		if err != nil || !rt.After(nowUTC) {
+			return false
+		}
+		dur := 7 * 24 * time.Hour
+		if strings.HasSuffix(snap.BucketID, "-5h") {
+			dur = 5 * time.Hour
+		}
+		if rt.After(obs.Add(dur + storage.MaxSnapshotSkew)) {
+			return false
+		}
+		if obs.Before(rt.Add(-dur)) {
+			return false
+		}
+	}
+	return true
+}
+
+// isSnapshotValidForCycle 在基础活跃/新鲜校验之上，额外校验快照与所选周期 [Start, End] 对齐；
+// 无 reset_time 的手动快照走 freshness-only 分支。
+func isSnapshotValidForCycle(snap *storage.QuotaSnapshot, nowUTC time.Time, maxAge time.Duration, bounds WindowBounds, windowKey, cycleStartOverride string) bool {
+	if !isActiveFreshSnapshot(snap, nowUTC, maxAge) {
+		return false
+	}
+	if strings.TrimSpace(snap.ResetTime) == "" {
+		return true
+	}
+	obs, err := parseRFC3339(snap.ObservedAt)
+	if err != nil {
+		return false
+	}
+	if obs.Before(bounds.Start) || obs.After(bounds.End) {
+		return false
+	}
+	if windowKey == "7d" && strings.TrimSpace(cycleStartOverride) != "" {
+		rt, err := parseRFC3339(snap.ResetTime)
+		if err != nil {
+			return false
+		}
+		diff := rt.Sub(bounds.End)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 10*time.Minute {
+			return false
+		}
+	}
+	return true
+}
+
+func IsSnapshotFresh(snap *storage.QuotaSnapshot, nowUTC time.Time) bool {
+	return isActiveFreshSnapshot(snap, nowUTC, 24*time.Hour)
+}
+
+func ComputeWindowBounds(windowKey string, ps storage.PoolSetting, snap *storage.QuotaSnapshot, nowUTC time.Time, loc *time.Location) WindowBounds {
+	if loc == nil {
+		loc = DefaultLocation()
+	}
+	wk := strings.ToLower(strings.TrimSpace(windowKey))
+	switch wk {
+	case "5h":
+		if IsSnapshotFresh(snap, nowUTC) && strings.TrimSpace(snap.ResetTime) != "" {
+			if rt, err := parseRFC3339(snap.ResetTime); err == nil && rt.After(nowUTC) {
+				return WindowBounds{
+					Key:       "5h",
+					Start:     rt.Add(-5 * time.Hour),
+					End:       rt,
+					ResetTime: rt.UTC().Format(time.RFC3339),
+				}
+			}
+		}
+		return WindowBounds{Key: "5h", Start: nowUTC.Add(-5 * time.Hour), End: nowUTC}
+
+	case "7d":
+		if strings.TrimSpace(ps.CycleStartOverride) != "" {
+			if cs, err := parseRFC3339(ps.CycleStartOverride); err == nil {
+				return WindowBounds{
+					Key:       "7d",
+					Start:     cs.UTC(),
+					End:       cs.UTC().Add(7 * 24 * time.Hour),
+					ResetTime: cs.UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339),
+				}
+			}
+		}
+		if IsSnapshotFresh(snap, nowUTC) && strings.TrimSpace(snap.ResetTime) != "" {
+			if rt, err := parseRFC3339(snap.ResetTime); err == nil && rt.After(nowUTC) {
+				return WindowBounds{
+					Key:       "7d",
+					Start:     rt.Add(-7 * 24 * time.Hour),
+					End:       rt,
+					ResetTime: rt.UTC().Format(time.RFC3339),
+				}
+			}
+		}
+		return WindowBounds{Key: "7d", Start: nowUTC.Add(-7 * 24 * time.Hour), End: nowUTC}
+
+	case "30d":
+		return WindowBounds{Key: "30d", Start: nowUTC.Add(-30 * 24 * time.Hour), End: nowUTC}
+
+	case "today":
+		localNow := nowUTC.In(loc)
+		startLocal := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+		return WindowBounds{Key: "today", Start: startLocal.UTC(), End: nowUTC}
+
+	default:
+		return ComputeWindowBounds("7d", ps, snap, nowUTC, loc)
+	}
+}
+
+func clampRuleWindowSeconds(sec int) int {
+	if sec < storage.MinRuleWindowSeconds {
+		return storage.MinRuleWindowSeconds
+	}
+	if sec > storage.MaxRuleWindowSeconds {
+		return storage.MaxRuleWindowSeconds
+	}
+	return sec
+}
+
+// EvaluateCarpool 计算车队在指定窗口（5h/7d/30d/today）下的完整额度、成员占比与自定义规则状态。
+func (e *Engine) EvaluateCarpool(carpoolID int64, windowKey string) (*EvaluationReport, error) {
+	return e.EvaluateCarpoolContext(context.Background(), carpoolID, windowKey)
+}
+
+func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, windowKey string) (*EvaluationReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	nowUTC := e.nowFunc().UTC()
+	cp, err := e.store.GetCarpoolByIDContext(ctx, carpoolID)
+	if err != nil {
+		return nil, err
+	}
+	if cp == nil {
+		return nil, storage.ErrCarpoolNotFound
+	}
+	members, err := e.store.ListMembersContext(ctx, carpoolID)
+	if err != nil {
+		return nil, err
+	}
+	prices, err := e.store.ListPricingContext(ctx, carpoolID)
+	if err != nil {
+		return nil, err
+	}
+	catalog := pricing.NewCatalog(prices)
+
+	poolSettingRows, err := e.store.ListPoolSettingsContext(ctx, carpoolID)
+	if err != nil {
+		return nil, err
+	}
+	psMap := map[string]storage.PoolSetting{
+		pricing.PoolGemini: {
+			CarpoolID: carpoolID, Pool: pricing.PoolGemini,
+			Cap5hUSD: storage.DefaultGeminiCap5hUSD, Cap7dUSD: storage.DefaultGeminiCap7dUSD, Cap30dUSD: storage.DefaultGeminiCap30dUSD,
+		},
+		pricing.PoolClaudeGPT: {
+			CarpoolID: carpoolID, Pool: pricing.PoolClaudeGPT,
+			Cap5hUSD: storage.DefaultClaudeGPTCap5hUSD, Cap7dUSD: storage.DefaultClaudeGPTCap7dUSD, Cap30dUSD: storage.DefaultClaudeGPTCap30dUSD,
+		},
+	}
+	for _, ps := range poolSettingRows {
+		if ps.Cap30dUSD <= 0 && ps.Cap7dUSD > 0 {
+			ps.Cap30dUSD = ps.Cap7dUSD * 4
+		}
+		psMap[ps.Pool] = ps
+	}
+
+	snapRows, err := e.store.ListQuotaSnapshotsContext(ctx, carpoolID)
+	if err != nil {
+		return nil, err
+	}
+	snapMap := make(map[string]*storage.QuotaSnapshot, len(snapRows))
+	for i := range snapRows {
+		snapMap[snapRows[i].BucketID] = &snapRows[i]
+	}
+
+	overrides, err := e.store.ListMemberQuotaOverridesContext(ctx, carpoolID, 0)
+	if err != nil {
+		return nil, err
+	}
+	overrideMap := make(map[string]float64, len(overrides))
+	for _, o := range overrides {
+		k := fmt.Sprintf("%d|%s|%s", o.MemberID, o.Pool, o.WindowKey)
+		overrideMap[k] = o.QuotaPct
+	}
+
+	rules, err := e.store.ListLimitRulesContext(ctx, carpoolID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 查询从最早活跃窗口或启用规则起点开始的全部用量
+	maxStart := nowUTC.Add(-32 * 24 * time.Hour)
+	for _, ps := range psMap {
+		if strings.TrimSpace(ps.CycleStartOverride) != "" {
+			if cs, err := parseRFC3339(ps.CycleStartOverride); err == nil && cs.Before(maxStart) {
+				maxStart = cs.UTC()
+			}
+		}
+	}
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		if r.WindowType == "rolling" {
+			sec := clampRuleWindowSeconds(r.WindowSeconds)
+			rs := nowUTC.Add(-time.Duration(sec) * time.Second)
+			if rs.Before(maxStart) {
+				maxStart = rs
+			}
+		}
+	}
+	events, err := e.store.QueryUsageEventsContext(ctx, carpoolID, maxStart, nowUTC.Add(24*time.Hour))
+	if err != nil {
+		return nil, err
+	}
+
+	type pricedEvent struct {
+		memberID int64
+		at       time.Time
+		pool     string
+		model    string
+		costUSD  float64
+	}
+	priced := make([]pricedEvent, 0, len(events))
+	unconfiguredSet := make(map[string]struct{})
+	for _, ev := range events {
+		t, err := parseRFC3339(ev.CreatedAt)
+		if err != nil {
+			continue
+		}
+		rp := catalog.Resolve(ev.Model)
+		if rp.Unconfigured {
+			unconfiguredSet[ev.Model] = struct{}{}
+		}
+		cost := pricing.CalculateCostUSD(ev.InputTokens, ev.CacheReadTokens, ev.OutputTokens, rp)
+		if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
+			cost = 0
+		}
+		priced = append(priced, pricedEvent{
+			memberID: ev.MemberID,
+			at:       t,
+			pool:     rp.Pool,
+			model:    ev.Model,
+			costUSD:  cost,
+		})
+	}
+	unconfigured := make([]string, 0, len(unconfiguredSet))
+	for m := range unconfiguredSet {
+		unconfigured = append(unconfigured, m)
+	}
+	sort.Strings(unconfigured)
+
+	maxWeight := 0.0
+	for _, m := range members {
+		if m.Enabled && m.ShareWeight > 0 && !math.IsNaN(m.ShareWeight) && !math.IsInf(m.ShareWeight, 0) {
+			w := m.ShareWeight
+			if w > 1e6 {
+				w = 1e6
+			}
+			if w > maxWeight {
+				maxWeight = w
+			}
+		}
+	}
+	totalWeight := 0.0
+	if maxWeight > 0 {
+		for _, m := range members {
+			if m.Enabled && m.ShareWeight > 0 && !math.IsNaN(m.ShareWeight) && !math.IsInf(m.ShareWeight, 0) {
+				w := m.ShareWeight
+				if w > 1e6 {
+					w = 1e6
+				}
+				totalWeight = safeAdd(totalWeight, w/maxWeight)
+			}
+		}
+	}
+
+	poolList := []string{pricing.PoolGemini, pricing.PoolClaudeGPT}
+	windowList := []string{"5h", "7d", "30d", "today"}
+	allPoolSummaries := make(map[string]map[string]PoolSummary, 2)
+	for _, pool := range poolList {
+		allPoolSummaries[pool] = make(map[string]PoolSummary, 4)
+		ps := psMap[pool]
+		for _, wk := range windowList {
+			bucket := SnapshotBucketForPoolWindow(pool, wk)
+			var snap *storage.QuotaSnapshot
+			if bucket != "" {
+				snap = snapMap[bucket]
+			}
+			bounds := ComputeWindowBounds(wk, ps, snap, nowUTC, e.loc)
+			spent := 0.0
+			for _, pe := range priced {
+				if pe.pool != pool {
+					continue
+				}
+				if !pe.at.Before(bounds.Start) && !pe.at.After(bounds.End) {
+					spent = safeAdd(spent, pe.costUSD)
+				}
+			}
+
+			refCap := ps.Cap7dUSD
+			switch wk {
+			case "5h":
+				refCap = ps.Cap5hUSD
+			case "30d":
+				refCap = ps.Cap30dUSD
+				if refCap <= 0 {
+					refCap = ps.Cap7dUSD * 4
+				}
+			case "today":
+				refCap = ps.Cap7dUSD / 7.0
+			}
+			effCap := refCap
+			capSource := "reference"
+			hasSnap := false
+			offRemPct := 100.0
+			offSrc := ""
+			offObs := ""
+			gapPct := 0.0
+			resetStr := bounds.ResetTime
+
+			if snap != nil && isSnapshotValidForCycle(snap, nowUTC, 24*time.Hour, bounds, wk, ps.CycleStartOverride) {
+				hasSnap = true
+				offRemPct = clampPct(snap.RemainingFraction * 100.0)
+				offSrc = snap.Source
+				offObs = snap.ObservedAt
+				if strings.TrimSpace(snap.ResetTime) != "" {
+					resetStr = snap.ResetTime
+				}
+				offUsed := 1.0 - snap.RemainingFraction
+
+				// Round-2 P1-8: 校准严格要求当前时刻与观测时刻均落在所选周期 [Start, End] 内，cutoff = min(now, obs, End)
+				if (wk == "5h" || wk == "7d") && offUsed >= 0.05 && strings.TrimSpace(snap.ResetTime) != "" &&
+					!nowUTC.Before(bounds.Start) && nowUTC.Before(bounds.End) {
+					if snapRT, rErr := parseRFC3339(snap.ResetTime); rErr == nil && snapRT.After(nowUTC) {
+						if obsT, oErr := parseRFC3339(snap.ObservedAt); oErr == nil &&
+							!obsT.Before(bounds.Start) && !obsT.After(bounds.End) {
+							cutoff := nowUTC
+							if obsT.Before(cutoff) {
+								cutoff = obsT
+							}
+							if bounds.End.Before(cutoff) {
+								cutoff = bounds.End
+							}
+							calSpent := 0.0
+							for _, pe := range priced {
+								if pe.pool == pool && !pe.at.Before(bounds.Start) && !pe.at.After(cutoff) {
+									calSpent = safeAdd(calSpent, pe.costUSD)
+								}
+							}
+							if calSpent > 0 {
+								calibrated := calSpent / offUsed
+								if !math.IsNaN(calibrated) && !math.IsInf(calibrated, 0) && calibrated > 0 {
+									effCap = calibrated
+									capSource = "calibrated"
+								}
+							}
+						}
+					}
+				}
+
+				if snap.PrevRemainingFraction >= 0 && snap.PrevRemainingFraction > snap.RemainingFraction && snap.PrevObservedAt != "" && effCap > 0 {
+					if prevT, err := parseRFC3339(snap.PrevObservedAt); err == nil {
+						if curT, err2 := parseRFC3339(snap.ObservedAt); err2 == nil && curT.After(prevT) {
+							segSpent := 0.0
+							for _, pe := range priced {
+								if pe.pool == pool && !pe.at.Before(prevT) && !pe.at.After(curT) {
+									segSpent = safeAdd(segSpent, pe.costUSD)
+								}
+							}
+							offDeltaPct := (snap.PrevRemainingFraction - snap.RemainingFraction) * 100.0
+							repDeltaPct := safePct(segSpent, effCap)
+							gapPct = offDeltaPct - repDeltaPct
+						}
+					}
+				}
+			}
+
+			usedPct := safePct(spent, effCap)
+			remPct := clampPct(100.0 - usedPct)
+			if hasSnap {
+				remPct = offRemPct
+			}
+
+			allPoolSummaries[pool][wk] = PoolSummary{
+				Pool:                 pool,
+				WindowKey:            wk,
+				ReferenceCapUSD:      round2(refCap),
+				EffectiveCapUSD:      round2(effCap),
+				rawEffectiveCapUSD:   effCap,
+				CapSource:            capSource,
+				SpentUSD:             round2(spent),
+				UsedPct:              round2(usedPct),
+				RemainingPct:         round2(remPct),
+				OfficialRemainingPct: round2(offRemPct),
+				HasOfficialSnapshot:  hasSnap,
+				OfficialSource:       offSrc,
+				OfficialObservedAt:   offObs,
+				ResetTime:            resetStr,
+				WindowStart:          bounds.Start.UTC().Format(time.RFC3339),
+				WindowEnd:            bounds.End.UTC().Format(time.RFC3339),
+				CycleStartOverride:   ps.CycleStartOverride,
+				UnreportedGapPct:     round2(gapPct),
+			}
+		}
+	}
+
+	resolveMemberQuota := func(m storage.Member, pool, wk string) (pct float64, source string, capUSD float64) {
+		k := fmt.Sprintf("%d|%s|%s", m.ID, pool, wk)
+		if ov, ok := overrideMap[k]; ok {
+			pct = ov
+			source = "override"
+		} else if pool == pricing.PoolGemini && m.ShareGeminiPct >= 0 {
+			pct = m.ShareGeminiPct
+			source = "share_pct"
+		} else if pool == pricing.PoolClaudeGPT && m.Share3PPct >= 0 {
+			pct = m.Share3PPct
+			source = "share_pct"
+		} else if totalWeight > 0 && m.Enabled && m.ShareWeight > 0 {
+			pct = (m.ShareWeight / totalWeight) * 100.0
+			source = "weight"
+		} else {
+			pct = 0
+			source = "weight"
+		}
+		rawCap := allPoolSummaries[pool][wk].rawEffectiveCapUSD
+		capUSD = rawCap * (pct / 100.0)
+		if math.IsNaN(capUSD) || math.IsInf(capUSD, 0) || capUSD < 0 {
+			capUSD = 0
+		}
+		return pct, source, capUSD
+	}
+
+	selectedWK := strings.ToLower(strings.TrimSpace(windowKey))
+	if selectedWK != "5h" && selectedWK != "7d" && selectedWK != "30d" && selectedWK != "today" {
+		selectedWK = "7d"
+	}
+
+	memberEvals := make([]MemberEvaluation, 0, len(members))
+	for _, m := range members {
+		online := false
+		if strings.TrimSpace(m.LastHeartbeatAt) != "" {
+			if hb, err := parseRFC3339(m.LastHeartbeatAt); err == nil {
+				online = nowUTC.Sub(hb) <= 10*time.Minute
+			}
+		}
+
+		gemSpent := 0.0
+		claSpent := 0.0
+		modelCosts := make(map[string]float64)
+		for _, pool := range poolList {
+			sum := allPoolSummaries[pool][selectedWK]
+			ws, _ := parseRFC3339(sum.WindowStart)
+			we, _ := parseRFC3339(sum.WindowEnd)
+			for _, pe := range priced {
+				if pe.memberID != m.ID || pe.pool != pool {
+					continue
+				}
+				if !pe.at.Before(ws) && !pe.at.After(we) {
+					if pool == pricing.PoolGemini {
+						gemSpent = safeAdd(gemSpent, pe.costUSD)
+					} else {
+						claSpent = safeAdd(claSpent, pe.costUSD)
+					}
+					modelCosts[pe.model] = safeAdd(modelCosts[pe.model], pe.costUSD)
+				}
+			}
+		}
+
+		quotas := make([]MemberQuotaSummary, 0, 6)
+		for _, pool := range poolList {
+			for _, wk := range []string{"5h", "7d", "30d"} {
+				sum := allPoolSummaries[pool][wk]
+				ws, _ := parseRFC3339(sum.WindowStart)
+				we, _ := parseRFC3339(sum.WindowEnd)
+				mSpent := 0.0
+				for _, pe := range priced {
+					if pe.memberID == m.ID && pe.pool == pool && !pe.at.Before(ws) && !pe.at.After(we) {
+						mSpent = safeAdd(mSpent, pe.costUSD)
+					}
+				}
+				pct, src, capUSD := resolveMemberQuota(m, pool, wk)
+				usedPct := safePct(mSpent, capUSD)
+				status := "ok"
+				if capUSD > 0 && usedPct >= 100 {
+					status = "critical"
+				} else if capUSD > 0 && usedPct >= 80 {
+					status = "warn"
+				}
+				quotas = append(quotas, MemberQuotaSummary{
+					Pool:        pool,
+					WindowKey:   wk,
+					QuotaPct:    round2(pct),
+					QuotaSource: src,
+					CapUSD:      round2(capUSD),
+					SpentUSD:    round2(mSpent),
+					rawSpentUSD: mSpent,
+					UsedPct:     round2(usedPct),
+					Status:      status,
+				})
+			}
+		}
+
+		ruleStatuses := make([]RuleStatus, 0)
+		for _, r := range rules {
+			if !r.Enabled {
+				continue
+			}
+			if r.MemberID > 0 && r.MemberID != m.ID {
+				continue
+			}
+			var rStart time.Time
+			sec := clampRuleWindowSeconds(r.WindowSeconds)
+			if r.WindowType == "calendar_day" {
+				localNow := nowUTC.In(e.loc)
+				rStart = time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, e.loc).UTC()
+			} else {
+				rStart = nowUTC.Add(-time.Duration(sec) * time.Second)
+			}
+
+			rSpent := 0.0
+			rModels := make(map[string]float64)
+			for _, pe := range priced {
+				if pe.memberID != m.ID {
+					continue
+				}
+				if r.Pool != pricing.PoolAll && pe.pool != r.Pool {
+					continue
+				}
+				if !pe.at.Before(rStart) && !pe.at.After(nowUTC) {
+					rSpent = safeAdd(rSpent, pe.costUSD)
+					rModels[pe.model] = safeAdd(rModels[pe.model], pe.costUSD)
+				}
+			}
+
+			baseUSD := 0.0
+			refWK := r.ReferenceWindow
+			if refWK != "5h" && refWK != "7d" && refWK != "30d" {
+				refWK = "7d"
+			}
+			if r.Basis == "pool" {
+				if r.Pool == pricing.PoolAll {
+					baseUSD = safeAdd(allPoolSummaries[pricing.PoolGemini][refWK].rawEffectiveCapUSD, allPoolSummaries[pricing.PoolClaudeGPT][refWK].rawEffectiveCapUSD)
+				} else {
+					baseUSD = allPoolSummaries[r.Pool][refWK].rawEffectiveCapUSD
+				}
+			} else {
+				if r.Pool == pricing.PoolAll {
+					_, _, c1 := resolveMemberQuota(m, pricing.PoolGemini, refWK)
+					_, _, c2 := resolveMemberQuota(m, pricing.PoolClaudeGPT, refWK)
+					baseUSD = safeAdd(c1, c2)
+				} else {
+					_, _, baseUSD = resolveMemberQuota(m, r.Pool, refWK)
+				}
+			}
+
+			usedPct := safePct(rSpent, baseUSD)
+			status := "ok"
+			if baseUSD > 0 {
+				if r.LimitPct > 0 && usedPct >= r.LimitPct {
+					status = "critical"
+				} else if r.WarnPct > 0 && usedPct >= r.WarnPct {
+					status = "warn"
+				}
+			}
+
+			ruleStatuses = append(ruleStatuses, RuleStatus{
+				RuleID:          r.ID,
+				Name:            r.Name,
+				Pool:            r.Pool,
+				WindowType:      r.WindowType,
+				WindowSeconds:   sec,
+				Basis:           r.Basis,
+				ReferenceWindow: refWK,
+				SpentUSD:        round2(rSpent),
+				BaseUSD:         round2(baseUSD),
+				UsedPct:         round2(usedPct),
+				WarnPct:         r.WarnPct,
+				LimitPct:        r.LimitPct,
+				CooldownMinutes: r.CooldownMinutes,
+				Status:          status,
+				TopModels:       topModels(rModels, rSpent, 3),
+			})
+		}
+
+		total := safeAdd(gemSpent, claSpent)
+		memberEvals = append(memberEvals, MemberEvaluation{
+			Member:         m,
+			Online:         online,
+			GeminiSpent:    round2(gemSpent),
+			ClaudeSpent:    round2(claSpent),
+			TotalSpent:     round2(total),
+			rawGeminiSpent: gemSpent,
+			rawClaudeSpent: claSpent,
+			rawTotalSpent:  total,
+			Quotas:         quotas,
+			RuleStatuses:   ruleStatuses,
+			TopModels:      topModels(modelCosts, total, 3),
+		})
+	}
+
+	// 按未舍入的 rawTotalSpent 排序，确保 $0.001 vs $0.002 等亚美分消费排序精准
+	sort.Slice(memberEvals, func(i, j int) bool {
+		if memberEvals[i].rawTotalSpent != memberEvals[j].rawTotalSpent {
+			return memberEvals[i].rawTotalSpent > memberEvals[j].rawTotalSpent
+		}
+		return memberEvals[i].Member.ID < memberEvals[j].Member.ID
+	})
+
+	selectedPools := []PoolSummary{
+		allPoolSummaries[pricing.PoolGemini][selectedWK],
+		allPoolSummaries[pricing.PoolClaudeGPT][selectedWK],
+	}
+
+	return &EvaluationReport{
+		Carpool:            *cp,
+		EvaluatedAt:        nowUTC.Format(time.RFC3339),
+		WindowKey:          selectedWK,
+		Pools:              selectedPools,
+		AllPoolSummaries:   allPoolSummaries,
+		Members:            memberEvals,
+		UnconfiguredModels: unconfigured,
+	}, nil
+}
+
+func (e *Engine) dispatchWithPolicy(carpoolID int64, tgCfg *storage.TelegramConfig, a PendingAlert, nowUTC time.Time) bool {
+	if e.dispatcher == nil || e.isRetired(carpoolID) {
+		return false
+	}
+	if isMuted(tgCfg, a.Severity, nowUTC, e.loc) {
+		return false
+	}
+	id, claimed, err := e.store.TryClaimAlertEvent(storage.AlertEvent{
+		CarpoolID: carpoolID,
+		MemberID:  a.MemberID,
+		RuleKey:   a.RuleKey,
+		Severity:  a.Severity,
+		Title:     a.Title,
+		Message:   a.Message,
+		SentAt:    nowUTC.Format(time.RFC3339Nano),
+	}, nowUTC.Add(-a.Cooldown))
+	if err != nil || !claimed {
+		return false
+	}
+	sent, skipped, err := e.dispatcher.SendAlert(a)
+	if err != nil || skipped || !sent {
+		_ = e.store.DeleteAlertEvent(carpoolID, id)
+		return false
+	}
+	return true
+}
+
+// CheckAndAlert 执行单车队全部 6 类风控告警规则检查（按 carpool_id 串行 + 退休门控 + 原子冷却占位）。
+func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
+	mu, ok := e.acquireActiveCarpool(carpoolID)
+	if !ok {
+		return nil, nil
+	}
+	defer e.releaseActiveCarpool(carpoolID)
+	mu.Lock()
+	defer mu.Unlock()
+	if e.isRetired(carpoolID) {
+		return nil, nil
+	}
+
+	nowUTC := e.nowFunc().UTC()
+	report, err := e.EvaluateCarpool(carpoolID, "7d")
+	if err != nil {
+		return nil, err
+	}
+	tgCfg, err := e.store.GetTelegramConfigRaw(carpoolID)
+	if err != nil {
+		return nil, err
+	}
+	thresholds := parseThresholds(tgCfg.PoolLowThresholds)
+	gapThreshold := tgCfg.GapAlertPct
+	if gapThreshold <= 0 {
+		gapThreshold = 15
+	}
+
+	var alerts []PendingAlert
+
+	// 1. 成员窗口配额告警（member_window_quota）
+	for _, me := range report.Members {
+		if !me.Member.Enabled {
+			continue
+		}
+		for _, q := range me.Quotas {
+			if q.Status == "ok" {
+				continue
+			}
+			sev := q.Status
+			ruleKey := fmt.Sprintf("member_window_quota:%d:%s:%s:%s", me.Member.ID, q.Pool, q.WindowKey, sev)
+			alerts = append(alerts, PendingAlert{
+				CarpoolID: carpoolID,
+				MemberID:  me.Member.ID,
+				RuleKey:   ruleKey,
+				Severity:  sev,
+				Title:     fmt.Sprintf("[%s] %s %s %s 配额%s", report.Carpool.Name, me.Member.Name, pricing.PoolDisplayName(q.Pool), q.WindowKey, sevLabel(sev)),
+				Message:   fmt.Sprintf("成员 %s 在 %s (%s) 已用 $%.2f / $%.2f (%.1f%%)", me.Member.Name, pricing.PoolDisplayName(q.Pool), q.WindowKey, q.SpentUSD, q.CapUSD, q.UsedPct),
+				Cooldown:  60 * time.Minute,
+			})
+		}
+
+		// 2. 自定义限制规则告警（custom_limit_rule）
+		for _, rs := range me.RuleStatuses {
+			if rs.Status == "ok" {
+				continue
+			}
+			cdMin := rs.CooldownMinutes
+			if cdMin <= 0 {
+				cdMin = 30
+			}
+			if cdMin > storage.MaxCooldownMinutes {
+				cdMin = storage.MaxCooldownMinutes
+			}
+			cd := time.Duration(cdMin) * time.Minute
+			ruleKey := fmt.Sprintf("custom_limit_rule:%d:%d:%s", rs.RuleID, me.Member.ID, rs.Status)
+			modelLine := formatTopModels(rs.TopModels)
+			alerts = append(alerts, PendingAlert{
+				CarpoolID: carpoolID,
+				MemberID:  me.Member.ID,
+				RuleKey:   ruleKey,
+				Severity:  rs.Status,
+				Title:     fmt.Sprintf("[%s] 规则「%s」%s", report.Carpool.Name, rs.Name, sevLabel(rs.Status)),
+				Message:   fmt.Sprintf("成员 %s 已用 $%.2f / $%.2f (%.1f%%)%s", me.Member.Name, rs.SpentUSD, rs.BaseUSD, rs.UsedPct, modelLine),
+				Cooldown:  cd,
+			})
+		}
+	}
+
+	// 3. 池子低水位 & 4. 未上报差额告警（pool_low_watermark & unreported_gap）
+	for _, pool := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
+		for _, wk := range []string{"5h", "7d"} {
+			ps := report.AllPoolSummaries[pool][wk]
+			if !ps.HasOfficialSnapshot {
+				continue
+			}
+			for _, th := range thresholds {
+				if ps.OfficialRemainingPct <= th {
+					sev := "warn"
+					if th <= 15 {
+						sev = "critical"
+					}
+					topMembers := formatTopMembersForWindow(report.Members, pool, wk, 3)
+					ruleKey := fmt.Sprintf("pool_low_watermark:%s:%s:%.0f", pool, wk, th)
+					alerts = append(alerts, PendingAlert{
+						CarpoolID: carpoolID,
+						RuleKey:   ruleKey,
+						Severity:  sev,
+						Title:     fmt.Sprintf("[%s] %s (%s) 官方剩余 ≤ %.0f%%", report.Carpool.Name, pricing.PoolDisplayName(pool), wk, th),
+						Message:   fmt.Sprintf("当前剩余 %.1f%%，重置时间: %s%s", ps.OfficialRemainingPct, formatResetCountdown(ps.ResetTime, nowUTC), topMembers),
+						Cooldown:  6 * time.Hour,
+					})
+					break
+				}
+			}
+
+			if ps.UnreportedGapPct > gapThreshold {
+				ruleKey := fmt.Sprintf("unreported_gap:%s:%s", pool, wk)
+				alerts = append(alerts, PendingAlert{
+					CarpoolID: carpoolID,
+					RuleKey:   ruleKey,
+					Severity:  "warn",
+					Title:     fmt.Sprintf("[%s] %s (%s) 检测到未上报差额", report.Carpool.Name, pricing.PoolDisplayName(pool), wk),
+					Message:   fmt.Sprintf("官方新增已用与全队上报占比差额达 %.1f%%（阈值 %.1f%%），请检查是否有成员客户端离线。", ps.UnreportedGapPct, gapThreshold),
+					Cooldown:  2 * time.Hour,
+				})
+			}
+		}
+	}
+
+	// 5. 未知模型告警（unknown_model）
+	if len(report.UnconfiguredModels) > 0 {
+		ruleKey := "unknown_model:" + strings.Join(report.UnconfiguredModels, ",")
+		alerts = append(alerts, PendingAlert{
+			CarpoolID: carpoolID,
+			RuleKey:   ruleKey,
+			Severity:  "info",
+			Title:     fmt.Sprintf("[%s] 发现 %d 个未配置定价模型", report.Carpool.Name, len(report.UnconfiguredModels)),
+			Message:   fmt.Sprintf("请前往 Web 主控台「模型与定价」补录：%s", strings.Join(report.UnconfiguredModels, ", ")),
+			Cooldown:  12 * time.Hour,
+		})
+	}
+
+	// 6. 官方明显掉量时成员离线提醒（使用统一周期对齐检查 + 0 <= age <= 2h 且 prevObs < obs）
+	snaps, _ := e.store.ListQuotaSnapshots(carpoolID)
+	poolSettingRows, _ := e.store.ListPoolSettings(carpoolID)
+	psByPool := make(map[string]storage.PoolSetting, len(poolSettingRows))
+	for _, r := range poolSettingRows {
+		psByPool[r.Pool] = r
+	}
+	drainDetected := false
+	for _, sn := range snaps {
+		poolKey := pricing.PoolClaudeGPT
+		if strings.HasPrefix(sn.BucketID, "gemini-") {
+			poolKey = pricing.PoolGemini
+		}
+		wk := "7d"
+		if strings.HasSuffix(sn.BucketID, "-5h") {
+			wk = "5h"
+		}
+		ps := psByPool[poolKey]
+		bounds := ComputeWindowBounds(wk, ps, &sn, nowUTC, e.loc)
+		if !isSnapshotValidForCycle(&sn, nowUTC, 2*time.Hour, bounds, wk, ps.CycleStartOverride) {
+			continue
+		}
+		if sn.PrevRemainingFraction >= 0 && (sn.PrevRemainingFraction-sn.RemainingFraction) >= 0.03 {
+			obsT, err1 := parseRFC3339(sn.ObservedAt)
+			prevT, err2 := parseRFC3339(sn.PrevObservedAt)
+			if err1 == nil && err2 == nil && prevT.Before(obsT) {
+				obsAge := nowUTC.Sub(obsT)
+				prevAge := nowUTC.Sub(prevT)
+				if obsAge >= 0 && obsAge <= 2*time.Hour && prevAge >= 0 && prevAge <= 2*time.Hour {
+					drainDetected = true
+					break
+				}
+			}
+		}
+	}
+	if drainDetected {
+		for _, me := range report.Members {
+			if !me.Member.Enabled {
+				continue
+			}
+			offline := true
+			if strings.TrimSpace(me.Member.LastHeartbeatAt) != "" {
+				if hb, err := parseRFC3339(me.Member.LastHeartbeatAt); err == nil && nowUTC.Sub(hb) <= 2*time.Hour {
+					offline = false
+				}
+			}
+			if offline {
+				ruleKey := fmt.Sprintf("member_offline_during_drain:%d", me.Member.ID)
+				alerts = append(alerts, PendingAlert{
+					CarpoolID: carpoolID,
+					MemberID:  me.Member.ID,
+					RuleKey:   ruleKey,
+					Severity:  "warn",
+					Title:     fmt.Sprintf("[%s] 掉量期间成员 %s 客户端离线", report.Carpool.Name, me.Member.Name),
+					Message:   fmt.Sprintf("近 2 小时官方余额下降明显，成员 %s 已超过 2 小时未上报心跳。", me.Member.Name),
+					Cooldown:  3 * time.Hour,
+				})
+			}
+		}
+	}
+
+	var dispatched []PendingAlert
+	for _, a := range alerts {
+		if e.dispatchWithPolicy(carpoolID, tgCfg, a, nowUTC) {
+			dispatched = append(dispatched, a)
+		}
+	}
+	return dispatched, nil
+}
+
+// NotifyMemberJoined 发送新成员上车通知（统一走静音/静音时段/冷却链路）。
+func (e *Engine) NotifyMemberJoined(carpoolID int64, member storage.Member, clientType string) {
+	e.notifyMemberEvent(carpoolID, member, fmt.Sprintf("member_joined:%d", member.ID), "新成员上车",
+		fmt.Sprintf("成员 %s (%s) 已通过 %s 客户端自动加入车队。", member.Name, member.Email, clientType), time.Minute)
+}
+
+// NotifyMemberDeviceBound 发送已有成员绑定新设备通知（统一走静音/静音时段/冷却链路）。
+func (e *Engine) NotifyMemberDeviceBound(carpoolID int64, member storage.Member, clientType string) {
+	e.notifyMemberEvent(carpoolID, member, fmt.Sprintf("member_device_bound:%d:%s", member.ID, clientType), "成员绑定新设备",
+		fmt.Sprintf("成员 %s (%s) 通过 %s 客户端绑定/更新了设备。", member.Name, member.Email, clientType), 5*time.Minute)
+}
+
+func (e *Engine) notifyMemberEvent(carpoolID int64, member storage.Member, ruleKey, titleSuffix, msg string, cooldown time.Duration) {
+	cp, err := e.store.GetCarpoolByID(carpoolID)
+	if err != nil || cp == nil {
+		return
+	}
+	tgCfg, err := e.store.GetTelegramConfigRaw(carpoolID)
+	if err != nil {
+		return
+	}
+	e.dispatchWithPolicy(carpoolID, tgCfg, PendingAlert{
+		CarpoolID: carpoolID,
+		MemberID:  member.ID,
+		RuleKey:   ruleKey,
+		Severity:  "info",
+		Title:     fmt.Sprintf("[%s] %s", cp.Name, titleSuffix),
+		Message:   msg,
+		Cooldown:  cooldown,
+	}, e.nowFunc().UTC())
+}
+
+func (e *Engine) CheckAllCarpools() {
+	cps, err := e.store.ListCarpools()
+	if err != nil {
+		return
+	}
+	for _, cp := range cps {
+		_, _ = e.CheckAndAlert(cp.ID)
+	}
+}
+
+func isMuted(cfg *storage.TelegramConfig, severity string, nowUTC time.Time, loc *time.Location) bool {
+	if cfg == nil {
+		return false
+	}
+	if strings.TrimSpace(cfg.MutedUntil) != "" {
+		if until, err := parseRFC3339(cfg.MutedUntil); err == nil && until.After(nowUTC) {
+			return true
+		}
+	}
+	if severity == "critical" {
+		return false
+	}
+	s := cfg.SilentStartHour
+	end := cfg.SilentEndHour
+	if s == end {
+		return false
+	}
+	hour := nowUTC.In(loc).Hour()
+	if s < end {
+		return hour >= s && hour < end
+	}
+	return hour >= s || hour < end
+}
+
+func parseThresholds(raw string) []float64 {
+	parts := strings.Split(raw, ",")
+	out := make([]float64, 0, len(parts))
+	for _, p := range parts {
+		v, err := strconv.ParseFloat(strings.TrimSpace(p), 64)
+		if err == nil && v > 0 && v <= 100 {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		out = []float64{50, 20, 10}
+	}
+	sort.Float64s(out)
+	return out
+}
+
+func topModels(costs map[string]float64, total float64, limit int) []ModelBreakdown {
+	if len(costs) == 0 {
+		return nil
+	}
+	type rawModel struct {
+		model string
+		raw   float64
+	}
+	rawList := make([]rawModel, 0, len(costs))
+	for m, c := range costs {
+		if c <= 0 {
+			continue
+		}
+		rawList = append(rawList, rawModel{model: m, raw: c})
+	}
+	sort.Slice(rawList, func(i, j int) bool {
+		if rawList[i].raw != rawList[j].raw {
+			return rawList[i].raw > rawList[j].raw
+		}
+		return rawList[i].model < rawList[j].model
+	})
+	if len(rawList) > limit {
+		rawList = rawList[:limit]
+	}
+	list := make([]ModelBreakdown, 0, len(rawList))
+	for _, rm := range rawList {
+		list = append(list, ModelBreakdown{
+			Model:    rm.model,
+			SpentUSD: round2(rm.raw),
+			SharePct: round2(safePct(rm.raw, total)),
+		})
+	}
+	return list
+}
+
+func formatTopModels(list []ModelBreakdown) string {
+	if len(list) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(list))
+	for _, m := range list {
+		parts = append(parts, fmt.Sprintf("%s %.0f%%", m.Model, m.SharePct))
+	}
+	return "\nTop 模型: " + strings.Join(parts, " / ")
+}
+
+func formatTopMembersForWindow(members []MemberEvaluation, pool, wk string, limit int) string {
+	type item struct {
+		name  string
+		spent float64
+	}
+	list := make([]item, 0, len(members))
+	for _, m := range members {
+		s := 0.0
+		for _, q := range m.Quotas {
+			if q.Pool == pool && q.WindowKey == wk {
+				s = q.rawSpentUSD
+				break
+			}
+		}
+		if s > 0 {
+			list = append(list, item{name: m.Member.Name, spent: s})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].spent > list[j].spent })
+	if len(list) == 0 {
+		return ""
+	}
+	if len(list) > limit {
+		list = list[:limit]
+	}
+	parts := make([]string, 0, len(list))
+	for _, it := range list {
+		parts = append(parts, fmt.Sprintf("%s($%.2f)", it.name, it.spent))
+	}
+	return "\nTop 成员: " + strings.Join(parts, " / ")
+}
+
+func formatResetCountdown(resetISO string, nowUTC time.Time) string {
+	if strings.TrimSpace(resetISO) == "" {
+		return "未知"
+	}
+	rt, err := parseRFC3339(resetISO)
+	if err != nil {
+		return resetISO
+	}
+	diff := rt.Sub(nowUTC)
+	if diff <= 0 {
+		return "即将重置"
+	}
+	h := int(diff.Hours())
+	m := int(diff.Minutes()) % 60
+	if h >= 24 {
+		return fmt.Sprintf("%dd %dh 后", h/24, h%24)
+	}
+	return fmt.Sprintf("%dh %dm 后", h, m)
+}
+
+func sevLabel(sev string) string {
+	switch sev {
+	case "critical":
+		return "触达上限"
+	case "warn":
+		return "接近预警"
+	default:
+		return "通知"
+	}
+}
+
+func safeAdd(a, b float64) float64 {
+	sum := a + b
+	if math.IsNaN(sum) || math.IsInf(sum, 0) {
+		if a > 0 || b > 0 {
+			return math.MaxFloat64 / 4
+		}
+		return 0
+	}
+	return sum
+}
+
+func safePct(numerator, denominator float64) float64 {
+	if denominator <= 0 || math.IsNaN(denominator) || math.IsInf(denominator, 0) {
+		return 0
+	}
+	if numerator <= 0 || math.IsNaN(numerator) || math.IsInf(numerator, 0) {
+		return 0
+	}
+	v := (numerator / denominator) * 100.0
+	if math.IsNaN(v) {
+		return 0
+	}
+	if math.IsInf(v, 1) || v > 999999.99 {
+		return 999999.99
+	}
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+func clampPct(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func round2(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	r := math.Round(v*100) / 100
+	if math.IsNaN(r) || math.IsInf(r, 0) {
+		return 0
+	}
+	return r
+}
+
+func parseRFC3339(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Parse(time.RFC3339, s)
+}

@@ -1,0 +1,220 @@
+name: Release
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  check-skip:
+    name: Check Release Skip
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+    steps:
+      - id: check
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          MSG="$(jq -r '.head_commit.message // ""' "$GITHUB_EVENT_PATH")"
+          if echo "$MSG" | grep -qi '\[skip release\]'; then
+            echo "Skipping release due to [skip release]"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  verify:
+    name: Verify Go & Plugins
+    needs: check-skip
+    if: needs.check-skip.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: go vet & test
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: plugins test
+        run: |
+          node --test plugins/magpie/test/*.test.mjs
+          node --experimental-strip-types --test plugins/orca/src/*.test.ts
+
+  calc-version:
+    name: Calculate Next Version
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: ver
+        run: |
+          LATEST="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | head -n1 || true)"
+          if [[ -z "$LATEST" ]]; then
+            NEXT="0.1.1"
+          else
+            CLEAN="${LATEST#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$CLEAN"
+            PATCH=$((10#$PATCH + 1))
+            NEXT="${MAJOR}.${MINOR}.${PATCH}"
+          fi
+          echo "version=${NEXT}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${NEXT}" >> "$GITHUB_OUTPUT"
+          echo "Calculated version: v${NEXT}"
+
+  build-and-release:
+    name: Build Binaries, Plugins & GitHub Release
+    needs: calc-version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.calc-version.outputs.version }}
+      TAG: ${{ needs.calc-version.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build 5 platform Go binaries
+        run: VERSION="${VERSION}" OUT_DIR=dist bash scripts/build-release.sh
+      - name: Package & verify Orca and Magpie plugins
+        run: |
+          set -euo pipefail
+          rm -rf dist/plugins-stage dist/plugins-verify
+          mkdir -p dist/plugins-stage/orca/plugins dist/plugins-stage/magpie/plugins
+
+          cp orca-plugin.json LICENSE README.md dist/plugins-stage/orca/
+          cp -r plugins/orca dist/plugins-stage/orca/plugins/orca
+          node -e "
+            const fs = require('fs');
+            const v = process.env.VERSION;
+            const mp = 'dist/plugins-stage/orca/orca-plugin.json';
+            const j = JSON.parse(fs.readFileSync(mp, 'utf8'));
+            j.version = v;
+            fs.writeFileSync(mp, JSON.stringify(j, null, 2) + '\n');
+            const pp = 'dist/plugins-stage/orca/plugins/orca/src/protocol.ts';
+            let src = fs.readFileSync(pp, 'utf8');
+            const re = /export const PLUGIN_VERSION = '[^']*'/;
+            if (!re.test(src)) {
+              throw new Error('Missing PLUGIN_VERSION declaration in protocol.ts');
+            }
+            const updated = src.replace(re, \"export const PLUGIN_VERSION = '\" + v + \"'\");
+            if (!updated.includes(\"export const PLUGIN_VERSION = '\" + v + \"'\")) {
+              throw new Error('Failed to stamp PLUGIN_VERSION in protocol.ts');
+            }
+            fs.writeFileSync(pp, updated);
+          "
+          (cd dist/plugins-stage/orca && zip -r "../../agy-scout-orca-plugin-${VERSION}.zip" .)
+
+          cp package.json LICENSE README.md dist/plugins-stage/magpie/
+          cp -r plugins/magpie dist/plugins-stage/magpie/plugins/magpie
+          node -e "
+            const fs = require('fs');
+            const v = process.env.VERSION;
+            const mp = 'dist/plugins-stage/magpie/package.json';
+            const j = JSON.parse(fs.readFileSync(mp, 'utf8'));
+            j.version = v;
+            fs.writeFileSync(mp, JSON.stringify(j, null, 2) + '\n');
+          "
+          (cd dist/plugins-stage/magpie && zip -r "../../agy-scout-magpie-plugin-${VERSION}.zip" .)
+          (cd dist/plugins-stage/magpie && tar -czf "../../agy-scout-magpie-plugin-${VERSION}.tar.gz" .)
+
+          # Unpack and verify all manifest entry paths and stamped versions
+          mkdir -p dist/plugins-verify/orca dist/plugins-verify/magpie-zip dist/plugins-verify/magpie-tgz
+          unzip -q "dist/agy-scout-orca-plugin-${VERSION}.zip" -d dist/plugins-verify/orca
+          unzip -q "dist/agy-scout-magpie-plugin-${VERSION}.zip" -d dist/plugins-verify/magpie-zip
+          tar -xzf "dist/agy-scout-magpie-plugin-${VERSION}.tar.gz" -C dist/plugins-verify/magpie-tgz
+          node -e "
+            const fs = require('fs');
+            const path = require('path');
+            const v = process.env.VERSION;
+            const checkOrca = (root) => {
+              const m = JSON.parse(fs.readFileSync(path.join(root, 'orca-plugin.json'), 'utf8'));
+              if (m.version !== v) throw new Error('Orca manifest version mismatch: ' + m.version);
+              for (const rel of [m.main, ...m.contributes.panels.map((p) => p.entry)]) {
+                if (!fs.existsSync(path.join(root, rel))) throw new Error('Missing Orca entry: ' + rel);
+              }
+              const proto = fs.readFileSync(path.join(root, 'plugins/orca/src/protocol.ts'), 'utf8');
+              if (!proto.includes(\"PLUGIN_VERSION = '\" + v + \"'\")) throw new Error('Orca PLUGIN_VERSION mismatch');
+            };
+            const checkMagpie = (root) => {
+              const m = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+              if (m.version !== v) throw new Error('Magpie manifest version mismatch: ' + m.version);
+              for (const rel of [m.main, m.magpie.page.file, m.magpie.page.icon]) {
+                if (!fs.existsSync(path.join(root, rel))) throw new Error('Missing Magpie entry: ' + rel);
+              }
+            };
+            checkOrca('dist/plugins-verify/orca');
+            checkMagpie('dist/plugins-verify/magpie-zip');
+            checkMagpie('dist/plugins-verify/magpie-tgz');
+            console.log('All plugin archive layouts & versions verified for', v);
+          "
+          rm -rf dist/plugins-stage dist/plugins-verify
+      - name: Generate SHA256SUMS.txt
+        run: (cd dist && sha256sum agy-scout-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - name: Create annotated tag & GitHub Release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git rev-parse "${TAG}" >/dev/null 2>&1; then
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "${TAG}"
+          fi
+          gh release create "${TAG}" dist/agy-scout-* dist/SHA256SUMS.txt \
+            --title "agy-scout ${TAG}" \
+            --generate-notes
+
+  docker-publish:
+    name: Publish Multi-Arch Docker Image
+    needs: [calc-version, build-and-release]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.calc-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/allen0039/agy-scout:${{ needs.calc-version.outputs.version }}
+            ghcr.io/allen0039/agy-scout:latest
+          build-args: |
+            VERSION=${{ needs.calc-version.outputs.version }}
+            COMMIT=${{ github.sha }}
+            BUILD_TIME=${{ github.event.head_commit.timestamp }}

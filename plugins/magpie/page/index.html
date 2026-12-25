@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY 拼车额度 · Magpie 插件</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="stylesheet" href="./style.css" />
+  <script src="_magpie/bridge.js"></script>
+</head>
+<body class="boot-page">
+  <main class="boot-shell">
+    <section class="card boot-card" aria-live="polite">
+      <div class="boot-brand">
+        <img class="brand-icon" src="./icon.svg" alt="AGY Scout" width="36" height="36" />
+        <div>
+          <h1 class="boot-title">AGY 拼车额度</h1>
+          <p id="boot-status" class="boot-desc">正在连接本地 AGY 拼车额度服务…</p>
+        </div>
+      </div>
+
+      <div id="boot-remote-hint" class="boot-remote hidden">
+        <p id="boot-remote-desc" class="boot-remote-text"></p>
+        <pre id="boot-ssh-cmd" class="boot-code"></pre>
+        <div class="boot-actions">
+          <a id="boot-direct-link" class="btn btn-primary btn-sm" href="http://127.0.0.1:3498/">直接打开本机服务</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="./boot.js"></script>
+</body>
+</html>

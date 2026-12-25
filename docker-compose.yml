@@ -1,0 +1,34 @@
+services:
+  agy-scout:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: agy-scout-server
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:8096:8096"
+    environment:
+      - TZ=Asia/Shanghai
+      - AGY_SCOUT_ADDR=0.0.0.0:8096
+      - AGY_SCOUT_DB=/data/agy-scout.db
+      # 可信反向代理白名单（若反代在 Docker 网桥内可补充网段，例如 127.0.0.1,::1,172.16.0.0/12）
+      - AGY_SCOUT_TRUST_PROXY=127.0.0.1,::1
+      # 可选：预设站长口令；留空则首次启动自动生成高熵 agys_own_... 口令并在日志中仅打印一次
+      # - AGY_SCOUT_OWNER_KEY=agys_own_replace_with_your_high_entropy_secret
+      # 可选：全局默认 Telegram Bot Token（各车队未单独配置 bot_token 时自动回退此值）
+      # - AGY_SCOUT_TG_BOT_TOKEN=
+    volumes:
+      # 默认使用 Docker 命名卷（自动继承镜像内 UID 10001 的可写权限）。
+      # 如需改为宿主机 bind mount（如 ./data:/data），请先在宿主机执行：chown -R 10001:10001 ./data
+      - agy_scout_data:/data
+
+volumes:
+  agy_scout_data:

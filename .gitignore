@@ -1,0 +1,17 @@
+# Binaries & build artifacts
+/bin/
+/dist/
+*.exe
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.env
+.DS_Store
+.orca/
+node_modules/
+agy-scout.json
+local.db
+state.json
+agent.log
+agent.log.1
