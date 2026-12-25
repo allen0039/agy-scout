@@ -70,7 +70,7 @@ func TestAgyFallbackCandidatesCrossPlatform(t *testing.T) {
 	if len(winCands) < 2 {
 		t.Fatalf("expected deduplicated windows fallback candidates, got %v", winCands)
 	}
-	if !strings.HasSuffix(strings.ToLower(filepath.ToSlash(winCands[0])), "/appdata/local/agy/bin/agy.exe") {
+	if !strings.HasSuffix(strings.ToLower(strings.ReplaceAll(winCands[0], "\\", "/")), "/appdata/local/agy/bin/agy.exe") {
 		t.Fatalf("expected LOCALAPPDATA agy.exe first on windows, got %v", winCands)
 	}
 

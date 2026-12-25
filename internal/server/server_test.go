@@ -235,7 +235,7 @@ func TestAdminTelegramMutePreservation(t *testing.T) {
 		Config struct {
 			MutedUntil  string `json:"muted_until"`
 			GroupChatID string `json:"group_chat_id"`
-		} `json:"config"`
+		} `json:"telegram"`
 	}
 	if err := json.Unmarshal(rGet.Body.Bytes(), &tgResp); err != nil {
 		t.Fatalf("decode get telegram resp: %v", err)

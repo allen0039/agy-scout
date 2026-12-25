@@ -1076,10 +1076,28 @@ func (a *Agent) StateSnapshot() config.AgentState {
 func InspectStatus(res config.ResolveConfigResult, cfg *config.AgentConfig, st *config.AgentState, store *storage.AgentStore, opts Options) StatusReport {
 	if cfg == nil {
 		cfg = config.DefaultAgentConfig()
+	} else {
+		cfgCopy := *cfg
+		if cfg.ExtraDirs != nil {
+			cfgCopy.ExtraDirs = append([]string(nil), cfg.ExtraDirs...)
+		}
+		if cfg.LocalBoundAccounts != nil {
+			cfgCopy.LocalBoundAccounts = append([]string(nil), cfg.LocalBoundAccounts...)
+		}
+		if cfg.RemoteBoundAccounts != nil {
+			cfgCopy.RemoteBoundAccounts = append([]string(nil), cfg.RemoteBoundAccounts...)
+		}
+		cfg = &cfgCopy
 	}
 	cfg.Normalize()
 	if st == nil {
 		st = &config.AgentState{}
+	} else {
+		stCopy := *st
+		if st.RemoteBoundAccounts != nil {
+			stCopy.RemoteBoundAccounts = append([]string(nil), st.RemoteBoundAccounts...)
+		}
+		st = &stCopy
 	}
 	st.Normalize()
 

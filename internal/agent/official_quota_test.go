@@ -481,7 +481,8 @@ func TestAgentStartBackgroundOptInAsyncOfficialQuota(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report := InspectStatus(config.ResolveConfigResult{Path: filepath.Join(tmp, "agy-scout.json"), Exists: true}, cfg, stLoaded, store, Options{
+	cfgForStatus := *cfg
+	report := InspectStatus(config.ResolveConfigResult{Path: filepath.Join(tmp, "agy-scout.json"), Exists: true}, &cfgForStatus, stLoaded, store, Options{
 		StatePath:      statePath,
 		DefaultRoots:   []scanner.SourceRoot{{Kind: "agy_cli", Label: "CLI", Path: cliBrain}},
 		AppStoragePath: filepath.Join(tmp, "missing-app.json"),
