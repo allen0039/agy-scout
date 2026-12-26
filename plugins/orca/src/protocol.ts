@@ -65,6 +65,8 @@ export interface ModelBreakdown {
   model: string
   pool: string
   cost_usd: number
+  spent_usd?: number
+  share_pct?: number
   input_tokens: number
   cache_read_tokens: number
   output_tokens: number
@@ -106,6 +108,7 @@ export interface MemberCard {
   account_masked: string
   filtered_count: number
   models?: ModelBreakdown[]
+  rule_statuses?: Array<Record<string, unknown>>
 }
 
 /** 服务端看板单配额池摘要（含官方实时快照与参考/反推双额度）。 */
@@ -157,6 +160,10 @@ export interface TeamSummary {
   cache_hit_rate: number
   event_count: number
   enabled_members: number
+  online_members?: number
+  total_devices?: number
+  warn_rules?: number
+  critical_rules?: number
   pools: Record<string, PoolSummary>
 }
 

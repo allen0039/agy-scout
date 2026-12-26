@@ -2,73 +2,89 @@
 
 export const PANEL_CSS = `
 :root {
-  --aq-bg: var(--orca-background, #F7F8FA);
-  --aq-fg: var(--orca-foreground, #141518);
-  --aq-muted-fg: var(--orca-muted-foreground, #525866);
-  --aq-secondary-fg: #525866;
+  --aq-bg: var(--orca-background, #FAFAFC);
+  --aq-fg: var(--orca-foreground, #0F172A);
+  --aq-muted-fg: var(--orca-muted-foreground, #5B6678);
+  --aq-secondary-fg: #475569;
   --aq-card: var(--orca-card, #FFFFFF);
-  --aq-surface: var(--orca-muted, #F0F2F5);
-  --aq-track: rgba(15, 23, 42, 0.08);
-  --aq-border: var(--orca-border, rgba(15, 23, 42, 0.08));
-  --aq-border-strong: rgba(15, 23, 42, 0.16);
-  --aq-accent: #141518;
-  --aq-accent-hover: #262930;
-  --aq-accent-soft: rgba(15, 23, 42, 0.06);
-  --aq-btn-bg: #141518;
+  --aq-surface: var(--orca-muted, #F6F7FA);
+  --aq-track: #E9ECF2;
+  --aq-border: var(--orca-border, #E4E7EE);
+  --aq-border-strong: #CBD2DF;
+  --aq-accent: #4F46E5;
+  --aq-accent-hover: #4338CA;
+  --aq-accent-soft: rgba(79, 70, 229, 0.10);
+  --aq-btn-bg: #0F172A;
   --aq-btn-fg: #FFFFFF;
-  --aq-btn-hover: #262930;
+  --aq-btn-hover: #1E293B;
   --aq-self-bg: var(--orca-card, #FFFFFF);
-  --aq-self-border: rgba(15, 23, 42, 0.18);
-  --aq-gemini: #2E855F;
-  --aq-claude: #9E661B;
-  --aq-claude-soft: rgba(158, 102, 27, 0.11);
-  --aq-ok: #2E855F;
-  --aq-ok-text: #256B4C;
-  --aq-ok-soft: rgba(46, 133, 95, 0.10);
-  --aq-warn: #9E661B;
-  --aq-warn-text: #7D5014;
-  --aq-warn-soft: rgba(158, 102, 27, 0.11);
-  --aq-err: #BE4545;
-  --aq-err-text: #993434;
-  --aq-err-soft: rgba(190, 69, 69, 0.10);
-  --aq-bench: #525866;
-  --aq-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --aq-self-border: #CBD2DF;
+  --aq-gemini: #0284C7;
+  --aq-gemini-2: #0D9488;
+  --aq-claude: #EA580C;
+  --aq-claude-2: #B45309;
+  --aq-claude-soft: rgba(234, 88, 12, 0.10);
+  --aq-ok: #059669;
+  --aq-ok-text: #036B4F;
+  --aq-ok-soft: rgba(5, 150, 105, 0.10);
+  --aq-warn: #B45309;
+  --aq-warn-text: #92400E;
+  --aq-warn-soft: rgba(180, 83, 9, 0.11);
+  --aq-err: #DC2626;
+  --aq-err-text: #B91C1C;
+  --aq-err-soft: rgba(220, 38, 38, 0.10);
+  --aq-bench: #0F172A;
+  --aq-mem-1: #0284C7;
+  --aq-mem-2: #4F46E5;
+  --aq-mem-3: #0D9488;
+  --aq-mem-4: #64748B;
+  --aq-mem-5: #C2410C;
+  --aq-mem-6: #6D28D9;
+  --aq-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   --aq-font: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
   --aq-mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
 }
 
 html.dark {
-  --aq-bg: var(--orca-background, #0B0C0E);
-  --aq-fg: var(--orca-foreground, #EDEDEF);
-  --aq-muted-fg: var(--orca-muted-foreground, #9BA1AE);
-  --aq-secondary-fg: #A1A6B0;
-  --aq-card: var(--orca-card, #121417);
-  --aq-surface: var(--orca-muted, #181A1F);
-  --aq-track: #181A1F;
-  --aq-border: var(--orca-border, rgba(255, 255, 255, 0.08));
-  --aq-border-strong: rgba(255, 255, 255, 0.15);
-  --aq-accent: #EDEDEF;
-  --aq-accent-hover: #FFFFFF;
-  --aq-accent-soft: rgba(255, 255, 255, 0.07);
-  --aq-btn-bg: #EDEDEF;
-  --aq-btn-fg: #0B0C0E;
+  --aq-bg: var(--orca-background, #0A0B0F);
+  --aq-fg: var(--orca-foreground, #F8FAFC);
+  --aq-muted-fg: var(--orca-muted-foreground, #8A95AA);
+  --aq-secondary-fg: #B3BDCE;
+  --aq-card: var(--orca-card, #12141C);
+  --aq-surface: var(--orca-muted, #0E1017);
+  --aq-track: #202431;
+  --aq-border: var(--orca-border, #222632);
+  --aq-border-strong: #313748;
+  --aq-accent: #818CF8;
+  --aq-accent-hover: #A5B4FC;
+  --aq-accent-soft: rgba(129, 140, 248, 0.16);
+  --aq-btn-bg: #F8FAFC;
+  --aq-btn-fg: #0A0B0F;
   --aq-btn-hover: #FFFFFF;
-  --aq-self-bg: var(--orca-card, #121417);
-  --aq-self-border: rgba(255, 255, 255, 0.18);
-  --aq-gemini: #4D9E7A;
-  --aq-claude: #C9924A;
-  --aq-claude-soft: rgba(201, 146, 74, 0.13);
-  --aq-ok: #4D9E7A;
-  --aq-ok-text: #74B99A;
-  --aq-ok-soft: rgba(77, 158, 122, 0.12);
-  --aq-warn: #C9924A;
-  --aq-warn-text: #DDB073;
-  --aq-warn-soft: rgba(201, 146, 74, 0.13);
-  --aq-err: #C95B5B;
-  --aq-err-text: #DF8686;
-  --aq-err-soft: rgba(201, 91, 91, 0.13);
-  --aq-bench: #A1A6B0;
-  --aq-shadow: none;
+  --aq-self-bg: var(--orca-card, #12141C);
+  --aq-self-border: #313748;
+  --aq-gemini: #38BDF8;
+  --aq-gemini-2: #2DD4BF;
+  --aq-claude: #FB923C;
+  --aq-claude-2: #FBBF24;
+  --aq-claude-soft: rgba(251, 146, 60, 0.14);
+  --aq-ok: #34D399;
+  --aq-ok-text: #6EE7B7;
+  --aq-ok-soft: rgba(52, 211, 153, 0.14);
+  --aq-warn: #FBBF24;
+  --aq-warn-text: #FDE68A;
+  --aq-warn-soft: rgba(251, 191, 36, 0.14);
+  --aq-err: #F87171;
+  --aq-err-text: #FCA5A5;
+  --aq-err-soft: rgba(248, 113, 113, 0.15);
+  --aq-bench: #F8FAFC;
+  --aq-mem-1: #38BDF8;
+  --aq-mem-2: #818CF8;
+  --aq-mem-3: #2DD4BF;
+  --aq-mem-4: #94A3B8;
+  --aq-mem-5: #FB923C;
+  --aq-mem-6: #C084FC;
+  --aq-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 * {
@@ -923,11 +939,26 @@ button, input, select {
   transition: width 0.22s ease;
 }
 
-.aq-bar-fill.tone-ok { background: var(--aq-ok); }
+.aq-bar-fill.tone-ok { background: linear-gradient(90deg, var(--aq-gemini), var(--aq-gemini-2)); }
 .aq-bar-fill.tone-warn { background: var(--aq-warn); }
 .aq-bar-fill.tone-over { background: var(--aq-err); }
-.aq-bar-fill.tone-accent { background: var(--aq-secondary-fg); }
-.aq-bar-fill.tone-claude { background: var(--aq-claude); }
+.aq-bar-fill.tone-accent { background: var(--aq-accent); }
+.aq-bar-fill.tone-claude { background: linear-gradient(90deg, var(--aq-claude), var(--aq-claude-2)); }
+
+.aq-mini-dist {
+  display: flex;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--aq-track);
+  overflow: hidden;
+  gap: 1.5px;
+  margin-top: 2px;
+}
+
+.aq-mini-dist-seg {
+  height: 100%;
+  min-width: 3px;
+}
 
 .aq-benchmark {
   position: absolute;
@@ -1084,6 +1115,7 @@ button, input, select {
 .aq-member-card {
   background: var(--aq-card);
   border: 1px solid var(--aq-border);
+  border-left: 3px solid var(--aq-border-strong);
   border-radius: 10px;
   padding: 9px 11px;
   box-shadow: var(--aq-shadow);
@@ -1093,8 +1125,14 @@ button, input, select {
   gap: 7px;
 }
 
+.aq-member-card.card-ok { border-left-color: var(--aq-ok); }
+.aq-member-card.card-warn { border-left-color: var(--aq-warn); }
+.aq-member-card.card-over { border-left-color: var(--aq-err); }
+
 .aq-member-card.is-self {
-  border-color: var(--aq-border-strong);
+  border-top-color: var(--aq-border-strong);
+  border-right-color: var(--aq-border-strong);
+  border-bottom-color: var(--aq-border-strong);
 }
 
 .aq-member-top {

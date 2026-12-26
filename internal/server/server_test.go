@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/allen0039/agy-scout/internal/storage"
 )
@@ -255,5 +256,146 @@ func TestAdminTelegramMutePreservation(t *testing.T) {
 	_ = json.Unmarshal(rOff.Body.Bytes(), &offResp)
 	if offResp.MutedUntil != "" {
 		t.Fatalf("expected empty muted_until after off, got %q", offResp.MutedUntil)
+	}
+}
+
+func TestDashboardTeamStatsAndPoolScopedTelemetry(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("agys_own_dash_tele")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	srv := New(store)
+
+	rJoinA := doJSONReq(srv, http.MethodPost, "/api/carpool/join", map[string]any{
+		"code":        boot.DefaultCarpoolCode,
+		"email":       "alice@gmail.com",
+		"client_type": "orca",
+		"device_id":   "aa11bb22cc33dd44",
+	}, nil, "")
+	if rJoinA.Code != http.StatusCreated {
+		t.Fatalf("join A expected 201, got %d body=%s", rJoinA.Code, rJoinA.Body.String())
+	}
+	var joinA struct {
+		DeviceToken string `json:"device_token"`
+	}
+	_ = json.Unmarshal(rJoinA.Body.Bytes(), &joinA)
+
+	rJoinB := doJSONReq(srv, http.MethodPost, "/api/carpool/join", map[string]any{
+		"code":        boot.DefaultCarpoolCode,
+		"email":       "bob@gmail.com",
+		"client_type": "magpie",
+		"device_id":   "ee55ff6677889900",
+	}, nil, "")
+	if rJoinB.Code != http.StatusCreated {
+		t.Fatalf("join B expected 201, got %d body=%s", rJoinB.Code, rJoinB.Body.String())
+	}
+
+	nowStr := time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339)
+	rIngest := doJSONReq(srv, http.MethodPost, "/api/ingest", map[string]any{
+		"agent_version": "0.6.2",
+		"agent_os":      "darwin/arm64",
+		"usage": []map[string]any{
+			{
+				"session_hash":      "dash000000000001",
+				"step_index":        1,
+				"created_at":        nowStr,
+				"model":             "gemini-4-neon-high",
+				"input_tokens":      1000,
+				"cache_read_tokens": 3000,
+				"output_tokens":     500,
+			},
+			{
+				"session_hash":      "dash000000000002",
+				"step_index":        1,
+				"created_at":        nowStr,
+				"model":             "claude-opus-5-5",
+				"input_tokens":      2000,
+				"cache_read_tokens": 2000,
+				"output_tokens":     1000,
+			},
+		},
+	}, nil, joinA.DeviceToken)
+	if rIngest.Code != http.StatusOK {
+		t.Fatalf("ingest expected 200, got %d body=%s", rIngest.Code, rIngest.Body.String())
+	}
+
+	// 1. pool=all
+	rAll := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool=all", nil, nil, joinA.DeviceToken)
+	if rAll.Code != http.StatusOK {
+		t.Fatalf("dashboard all expected 200, got %d", rAll.Code)
+	}
+	var dashAll struct {
+		TeamStats struct {
+			EventCount     int     `json:"event_count"`
+			InputTokens    int64   `json:"input_tokens"`
+			CacheReadTok   int64   `json:"cache_read_tokens"`
+			OutputTokens   int64   `json:"output_tokens"`
+			CacheHitRate   float64 `json:"cache_hit_rate"`
+			OnlineMembers  int     `json:"online_members"`
+			EnabledMembers int     `json:"enabled_members"`
+			TotalDevices   int     `json:"total_devices"`
+		} `json:"team_stats"`
+		Members []struct {
+			HeartbeatStatus   string  `json:"heartbeat_status"`
+			ShareBenchmarkPct float64 `json:"share_benchmark_pct"`
+			TeamSharePct      float64 `json:"team_share_pct"`
+			EventCount        int     `json:"event_count"`
+			TopModels         []struct {
+				Pool string `json:"pool"`
+			} `json:"top_models"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal(rAll.Body.Bytes(), &dashAll); err != nil {
+		t.Fatalf("decode dashboard all: %v", err)
+	}
+	if dashAll.TeamStats.EventCount != 2 || dashAll.TeamStats.InputTokens != 3000 || dashAll.TeamStats.CacheReadTok != 5000 || dashAll.TeamStats.OutputTokens != 1500 {
+		t.Fatalf("unexpected team_stats all: %+v", dashAll.TeamStats)
+	}
+	if dashAll.TeamStats.EnabledMembers != 2 || dashAll.TeamStats.TotalDevices < 2 || dashAll.TeamStats.OnlineMembers < 1 {
+		t.Fatalf("unexpected member/device counts: %+v", dashAll.TeamStats)
+	}
+	if len(dashAll.Members) != 2 || dashAll.Members[0].HeartbeatStatus != "online" || dashAll.Members[0].ShareBenchmarkPct != 50 || dashAll.Members[0].TeamSharePct != 100 {
+		t.Fatalf("unexpected members[0] all: %+v", dashAll.Members)
+	}
+
+	// 2. pool=gemini
+	rGem := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool=gemini", nil, nil, joinA.DeviceToken)
+	if rGem.Code != http.StatusOK {
+		t.Fatalf("dashboard gemini expected 200, got %d", rGem.Code)
+	}
+	var dashGem struct {
+		TeamStats struct {
+			EventCount   int   `json:"event_count"`
+			InputTokens  int64 `json:"input_tokens"`
+			CacheReadTok int64 `json:"cache_read_tokens"`
+		} `json:"team_stats"`
+		Members []struct {
+			EventCount        int     `json:"event_count"`
+			ShareBenchmarkPct float64 `json:"share_benchmark_pct"`
+			TeamSharePct      float64 `json:"team_share_pct"`
+			TopModels         []struct {
+				Model    string  `json:"model"`
+				Pool     string  `json:"pool"`
+				SharePct float64 `json:"share_pct"`
+			} `json:"top_models"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal(rGem.Body.Bytes(), &dashGem); err != nil {
+		t.Fatalf("decode dashboard gemini: %v", err)
+	}
+	if dashGem.TeamStats.EventCount != 1 || dashGem.TeamStats.InputTokens != 1000 || dashGem.TeamStats.CacheReadTok != 3000 {
+		t.Fatalf("unexpected team_stats gemini: %+v", dashGem.TeamStats)
+	}
+	if len(dashGem.Members) != 2 || dashGem.Members[0].EventCount != 1 || dashGem.Members[0].ShareBenchmarkPct != 50 || dashGem.Members[0].TeamSharePct != 100 {
+		t.Fatalf("unexpected members[0] gemini: %+v", dashGem.Members)
+	}
+	if len(dashGem.Members[0].TopModels) != 1 || dashGem.Members[0].TopModels[0].Pool != "gemini" || dashGem.Members[0].TopModels[0].SharePct != 100 {
+		t.Fatalf("unexpected top_models gemini: %+v", dashGem.Members[0].TopModels)
 	}
 }

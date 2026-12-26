@@ -848,8 +848,18 @@ function renderMemberCard(member: MemberCard, displayMode: DisplayMode): string 
     ? `实测满池均摊 ${formatUsd(q.effectiveCapUsd)} · 静态参考均摊 ${formatUsd(q.referenceCapUsd)}`
     : `静态参考均摊 ${formatUsd(q.effectiveCapUsd)}`
 
+  const rules = Array.isArray((member as unknown as Record<string, unknown>).rule_statuses)
+    ? ((member as unknown as Record<string, unknown>).rule_statuses as Array<Record<string, unknown>>)
+    : []
+  let cardToneClass = 'card-ok'
+  if (q.tone === 'over' || member.quota_status === 'critical' || member.quota_status === 'over' || rules.some((r) => r.status === 'critical')) {
+    cardToneClass = 'card-over'
+  } else if (q.tone === 'warn' || member.quota_status === 'warn' || rules.some((r) => r.status === 'warn')) {
+    cardToneClass = 'card-warn'
+  }
+
   return `
-    <article class="aq-member-card ${member.is_self ? 'is-self' : ''}">
+    <article class="aq-member-card ${cardToneClass} ${member.is_self ? 'is-self' : ''}">
       <div class="aq-member-top">
         <div class="aq-member-name-wrap">
           <span class="aq-hb-dot tone-${hb.tone}" title="${esc(hb.label)}"></span>
@@ -876,7 +886,7 @@ function renderMemberCard(member: MemberCard, displayMode: DisplayMode): string 
         </div>
         <div class="aq-bar-track aq-bar-thin has-benchmark">
           <div class="aq-bar-fill tone-accent" style="width: ${teamBarW}%"></div>
-          <span class="aq-benchmark" style="left: ${q.benchmarkPct}%" title="均摊基准 ${esc(formatPercent(member.share_pct))}"></span>
+          ${q.benchmarkPct > 0 ? `<span class="aq-benchmark" style="left: ${q.benchmarkPct}%" title="均摊基准 ${esc(formatPercent(member.share_pct))}"></span>` : ''}
         </div>
       </div>
 
@@ -985,6 +995,22 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
       <span class="aq-section-title">全队成员（${members.length}）</span>
       <span class="aq-field-hint aq-num">${team.event_count} 次 · 缓存 ${esc(formatPercent(team.cache_hit_rate))}</span>
     </div>
+    ${
+      members.length > 1
+        ? (() => {
+            const palette = ['var(--aq-mem-1)', 'var(--aq-mem-2)', 'var(--aq-mem-3)', 'var(--aq-mem-4)', 'var(--aq-mem-5)', 'var(--aq-mem-6)']
+            const sumSpend = members.reduce((acc, m) => acc + Number(m.cost_usd ?? 0), 0)
+            if (sumSpend <= 0) return ''
+            return `<div class="aq-mini-dist" aria-label="成员消耗分布">${members
+              .map((m, i) => {
+                const share = (Number(m.cost_usd ?? 0) / sumSpend) * 100
+                if (share <= 0) return ''
+                return `<span class="aq-mini-dist-seg" style="width: ${share.toFixed(2)}%; background: ${palette[i % palette.length]}" title="${esc(m.name)}: ${esc(formatUsd(m.cost_usd))} (${esc(formatPercent(share))})"></span>`
+              })
+              .join('')}</div>`
+          })()
+        : ''
+    }
 
     <div class="aq-member-list">
       ${

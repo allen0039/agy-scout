@@ -266,3 +266,124 @@ func TestSubCentRankingNilDispatcherAndRetire(t *testing.T) {
 		t.Fatalf("expected context.Canceled from EvaluateCarpoolContext, got %v", err)
 	}
 }
+
+func TestMemberTelemetryHeartbeatAndPoolBreakdown(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("遥测车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	mOnline, _, err := store.CreateMember(cp.ID, "online@gmail.com", "Online", "", "", storage.RoleAdmin, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember mOnline: %v", err)
+	}
+	mRecent, _, err := store.CreateMember(cp.ID, "recent@gmail.com", "Recent", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember mRecent: %v", err)
+	}
+	mWarn, _, err := store.CreateMember(cp.ID, "warn@gmail.com", "Warn", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember mWarn: %v", err)
+	}
+	mNever, _, err := store.CreateMember(cp.ID, "never@gmail.com", "Never", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember mNever: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := store.UpdateMemberHeartbeat(cp.ID, mOnline.ID, 0, "0.6.2", "darwin/arm64", "on***@gmail.com", "matched", 2, true, now.Add(-2*time.Minute)); err != nil {
+		t.Fatalf("UpdateMemberHeartbeat mOnline: %v", err)
+	}
+	if err := store.UpdateMemberHeartbeat(cp.ID, mRecent.ID, 0, "0.6.2", "linux/amd64", "re***@gmail.com", "matched", 0, false, now.Add(-30*time.Minute)); err != nil {
+		t.Fatalf("UpdateMemberHeartbeat mRecent: %v", err)
+	}
+	if err := store.UpdateMemberHeartbeat(cp.ID, mWarn.ID, 0, "0.6.2", "windows/amd64", "wa***@gmail.com", "matched", 0, false, now.Add(-2*time.Hour)); err != nil {
+		t.Fatalf("UpdateMemberHeartbeat mWarn: %v", err)
+	}
+
+	if _, err := store.InsertUsageEvents(cp.ID, mOnline.ID, []scanner.UsageRecord{
+		{
+			SessionHash:     "tele000000000001",
+			StepIndex:       1,
+			CreatedAt:       now.Add(-10 * time.Minute).Format(time.RFC3339),
+			Model:           "gemini-4-neon-high",
+			InputTokens:     1000,
+			CacheReadTokens: 3000,
+			OutputTokens:    500,
+		},
+		{
+			SessionHash:     "tele000000000002",
+			StepIndex:       1,
+			CreatedAt:       now.Add(-8 * time.Minute).Format(time.RFC3339),
+			Model:           "claude-opus-5-5",
+			InputTokens:     2000,
+			CacheReadTokens: 2000,
+			OutputTokens:    1000,
+		},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents mOnline: %v", err)
+	}
+
+	eng := New(store, DefaultLocation(), nil)
+	eng.SetNowFunc(func() time.Time { return now })
+	rep, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool: %v", err)
+	}
+
+	byID := make(map[int64]MemberEvaluation, len(rep.Members))
+	for _, me := range rep.Members {
+		byID[me.Member.ID] = me
+	}
+
+	onlineEval := byID[mOnline.ID]
+	if onlineEval.HeartbeatStatus != "online" || !onlineEval.Online {
+		t.Fatalf("expected mOnline online, got status=%q online=%v", onlineEval.HeartbeatStatus, onlineEval.Online)
+	}
+	if byID[mRecent.ID].HeartbeatStatus != "recent" || byID[mRecent.ID].Online {
+		t.Fatalf("expected mRecent recent/offline, got status=%q online=%v", byID[mRecent.ID].HeartbeatStatus, byID[mRecent.ID].Online)
+	}
+	if byID[mWarn.ID].HeartbeatStatus != "offline_warn" {
+		t.Fatalf("expected mWarn offline_warn, got %q", byID[mWarn.ID].HeartbeatStatus)
+	}
+	if byID[mNever.ID].HeartbeatStatus != "never" {
+		t.Fatalf("expected mNever never, got %q", byID[mNever.ID].HeartbeatStatus)
+	}
+
+	if onlineEval.InputTokens != 3000 || onlineEval.CacheReadTokens != 5000 || onlineEval.OutputTokens != 1500 || onlineEval.EventCount != 2 {
+		t.Fatalf("unexpected telemetry totals: %+v", onlineEval)
+	}
+	if math.Abs(onlineEval.CacheHitRate-62.5) > 0.01 {
+		t.Fatalf("expected cache hit rate 62.5, got %v", onlineEval.CacheHitRate)
+	}
+	if math.Abs(onlineEval.ShareBenchmarkPct-25.0) > 0.01 {
+		t.Fatalf("expected share_benchmark_pct 25, got %v", onlineEval.ShareBenchmarkPct)
+	}
+	if math.Abs(onlineEval.TeamSharePct-100.0) > 0.01 {
+		t.Fatalf("expected team_share_pct 100, got %v", onlineEval.TeamSharePct)
+	}
+	gemTele := onlineEval.PoolTelemetry[pricing.PoolGemini]
+	if gemTele.EventCount != 1 || gemTele.InputTokens != 1000 || gemTele.CacheReadTokens != 3000 || math.Abs(gemTele.CacheHitRate-75.0) > 0.01 {
+		t.Fatalf("unexpected gemini pool telemetry: %+v", gemTele)
+	}
+	claTele := onlineEval.PoolTelemetry[pricing.PoolClaudeGPT]
+	if claTele.EventCount != 1 || claTele.InputTokens != 2000 || claTele.CacheReadTokens != 2000 || math.Abs(claTele.CacheHitRate-50.0) > 0.01 {
+		t.Fatalf("unexpected claude_gpt pool telemetry: %+v", claTele)
+	}
+	if len(onlineEval.TopModels) != 2 {
+		t.Fatalf("expected 2 top models, got %d", len(onlineEval.TopModels))
+	}
+	for _, md := range onlineEval.TopModels {
+		if md.Pool != pricing.PoolGemini && md.Pool != pricing.PoolClaudeGPT {
+			t.Fatalf("unexpected model pool: %+v", md)
+		}
+		if md.EventCount != 1 {
+			t.Fatalf("expected event_count=1 for %+v", md)
+		}
+	}
+}

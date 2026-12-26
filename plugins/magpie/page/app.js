@@ -812,7 +812,7 @@
       return `<span class="badge badge-neutral"><span class="dot dot-ok"></span>${escapeHTML(fmtRelativeTime(lastAt))}</span>`;
     }
     if (status === 'offline_warn') {
-      return '<span class="badge badge-warn"><span class="dot dot-warn"></span>离线超 24h</span>';
+      return '<span class="badge badge-warn"><span class="dot dot-warn"></span>离线超 1h</span>';
     }
     return '<span class="badge badge-neutral"><span class="dot dot-neutral"></span>未上报</span>';
   }
@@ -954,40 +954,63 @@
   function renderMemberCard(m, displayMode = state.displayMode) {
     const dm = resolveMemberDisplayMetrics(m, displayMode);
     const teamShareWidth = Math.min(100, Math.max(0, Number(m.team_share_pct || 0)));
-    const benchPct = Math.min(96, Math.max(4, Number(m.share_pct || 25)));
+    const rawBench = Number(m.share_pct);
+    const hasBench = Number.isFinite(rawBench) && rawBench > 0;
+    const benchVal = hasBench ? rawBench : 0;
+    const benchPct = hasBench ? Math.max(0, Math.min(100, rawBench)) : 0;
+    const delta = benchVal > 0 ? Number(m.team_share_pct || 0) - benchVal : 0;
     const emailDisplay = m.email || m.email_mask || '';
+    const cardTone = dm.status === 'over' || dm.status === 'critical' ? 'is-danger' : (dm.status === 'warn' ? 'is-warn' : 'is-ok');
+    const verdictHTML = benchVal > 0 && Number(m.team_share_pct || 0) > 0
+      ? (delta > 5
+          ? `<span class="badge ${delta >= 20 ? 'badge-danger' : 'badge-warn'} num">高于基准 +${delta.toFixed(1)}%</span>`
+          : delta < -2
+            ? `<span class="badge badge-ok num">低于基准 ${delta.toFixed(1)}%</span>`
+            : '<span class="badge badge-neutral">接近基准</span>')
+      : '';
     const capPrimaryHTML = dm.isCalibrated
       ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(dm.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(dm.referenceCapUsd)}</div>`
       : `<div class="member-cap num">参考均摊 ${fmtUSD(dm.effectiveCapUsd)}</div>`;
+    const modelList = Array.isArray(m.models) ? m.models.slice(0, 6) : [];
+    const modelTotal = modelList.reduce((acc, md) => acc + Number(md.cost_usd || md.spent_usd || 0), 0);
+    const modelStripHTML = modelList.length > 0 && modelTotal > 0
+      ? `<div class="model-strip-bar">${modelList.map((md) => {
+          const val = Number(md.cost_usd || md.spent_usd || 0);
+          const pct = (val / modelTotal) * 100;
+          const color = md.pool === 'claude_gpt' ? 'var(--claude)' : 'var(--gemini)';
+          return pct > 0 ? `<div class="model-strip-seg" style="width: ${pct.toFixed(2)}%; background: ${color}" title="${escapeHTML(md.model)}: ${fmtUSD(val)} (${fmtPct(pct)})"></div>` : '';
+        }).join('')}</div>`
+      : '';
     const modelsHTML =
-      Array.isArray(m.models) && m.models.length > 0
-        ? m.models
-            .slice(0, 4)
+      modelList.length > 0
+        ? modelList
             .map(
               (md) => `
         <span class="model-chip">
           <span class="dot ${md.pool === 'claude_gpt' ? 'dot-claude' : 'dot-gemini'}"></span>
           <span class="model-chip-name" title="${escapeHTML(md.model)}">${escapeHTML(md.model)}</span>
-          <strong class="num">${fmtUSD(md.cost_usd)}</strong>
+          <strong class="num">${fmtUSD(md.cost_usd ?? md.spent_usd)}</strong>
         </span>`,
             )
             .join('')
         : '<span class="card-subtitle">当前窗口暂无调用记录</span>';
 
     return `
-    <article class="card member-card">
+    <article id="member-card-${escapeHTML(String(m.id ?? ''))}" class="card member-card ${cardTone}">
       <div class="member-top">
         <div class="member-ident">
           <div class="member-name-row">
             <span class="member-name">${escapeHTML(m.name)}</span>
             ${m.is_self ? '<span class="badge badge-ok">我</span>' : ''}
-            ${m.role === 'captain' ? '<span class="badge badge-gemini">车主</span>' : ''}
+            ${m.role === 'captain' || m.role === 'admin' ? '<span class="badge badge-gemini">管理员</span>' : ''}
             ${renderHeartbeatBadge(m.heartbeat_status, m.last_heartbeat_at)}
             ${renderMemberMatchBadge(m)}
+            ${verdictHTML}
           </div>
           <div class="member-email-line">
             ${emailDisplay ? `<span class="member-email-code">${escapeHTML(emailDisplay)}</span>` : ''}
             ${Number(m.device_count || 0) > 0 ? `<span class="badge badge-neutral num">${m.device_count} 台设备</span>` : ''}
+            ${m.agent_os ? `<span class="card-subtitle">${escapeHTML(m.agent_os)}</span>` : ''}
             <span class="card-subtitle">均摊基准 ${fmtPct(m.share_pct)}</span>
           </div>
         </div>
@@ -1014,7 +1037,7 @@
         </div>
         <div class="progress-track has-benchmark">
           <div class="progress-fill fill-primary" style="width: ${teamShareWidth}%"></div>
-          <div class="benchmark-line" style="left: ${benchPct}%" title="均摊基准 ${Math.round(m.share_pct)}%"></div>
+          ${hasBench ? `<div class="benchmark-line" style="left: ${benchPct}%" title="均摊基准 ${Math.round(benchVal)}%"></div>` : ''}
         </div>
       </div>
 
@@ -1037,12 +1060,12 @@
         </div>
       </div>
 
-      <div class="model-chips">${modelsHTML}</div>
+      <div>${modelStripHTML}<div class="model-chips">${modelsHTML}</div></div>
       ${Array.isArray(m.rule_statuses) && m.rule_statuses.length > 0
         ? `<div class="member-rules">${m.rule_statuses.map((rs) => {
             const pct = Math.max(0, Math.min(100, Number(rs.used_pct || 0)));
             const st = String(rs.status || 'ok');
-            const cls = st === 'critical' ? 'fill-danger' : (st === 'warn' ? 'fill-warn' : 'fill-primary');
+            const cls = st === 'critical' ? 'fill-danger' : (st === 'warn' ? 'fill-warn' : 'fill-ok');
             return `<div class="member-rule-row">
               <div class="progress-head"><span>${escapeHTML(String(rs.name || ''))}</span><span class="num">${Number(rs.used_pct || 0).toFixed(1)}% / ${Number(rs.limit_pct || 0).toFixed(1)}% [${escapeHTML(st)}]</span></div>
               <div class="progress-track"><div class="progress-fill ${cls}" style="width: ${pct}%"></div></div>
@@ -1178,6 +1201,53 @@
     byId('team-out-tokens').textContent = fmtTokens(team.output_tokens);
 
     const members = Array.isArray(d.members) ? d.members : [];
+    const distEl = byId('team-distribution-card');
+    if (distEl) {
+      if (members.length > 0) {
+        const memColors = ['var(--mem-1)', 'var(--mem-2)', 'var(--mem-3)', 'var(--mem-4)', 'var(--mem-5)', 'var(--mem-6)'];
+        const sumSpend = members.reduce((acc, m) => acc + Number(m.cost_usd || 0), 0);
+        const segsHTML = members.map((m, idx) => {
+          const share = sumSpend > 0 ? (Number(m.cost_usd || 0) / sumSpend) * 100 : 0;
+          if (share <= 0) return '';
+          return `<div class="dist-seg" style="width:${share.toFixed(2)}%;background:${memColors[idx % memColors.length]}" title="${escapeHTML(m.name)}: ${fmtUSD(m.cost_usd)} (${fmtPct(share)})"></div>`;
+        }).join('');
+        const chipsHTML = members.map((m, idx) => {
+          const share = sumSpend > 0 ? (Number(m.cost_usd || 0) / sumSpend) * 100 : 0;
+          const bench = Number(m.share_pct || 0);
+          const delta = sumSpend > 0 && bench > 0 ? share - bench : 0;
+          const deltaTxt = sumSpend > 0 && bench > 0 ? `${delta >= 0 ? '+' : ''}${delta.toFixed(1)}%` : `基准 ${fmtPct(bench)}`;
+          return `<button type="button" class="dist-chip" data-member-id="${escapeHTML(String(m.id ?? ''))}">
+            <div class="dist-chip-top">
+              <span class="dist-chip-ident"><span class="dist-dot" style="background:${memColors[idx % memColors.length]}"></span><span class="dist-chip-name">${escapeHTML(m.name)}</span></span>
+              <strong class="num">${fmtPct(share)}</strong>
+            </div>
+            <div class="dist-chip-sub"><span>${fmtUSD(m.cost_usd)}</span><span>${escapeHTML(deltaTxt)}</span></div>
+          </button>`;
+        }).join('');
+        distEl.classList.remove('hidden');
+        distEl.innerHTML = `<div class="dist-head">
+          <div class="dist-head-left"><span class="dist-title">全队成员消耗分布</span><span class="badge badge-neutral">${members.length} 名成员</span></div>
+          <span class="dist-head-right num">合计 ${fmtUSD(sumSpend)} · 点击成员定位卡片</span>
+        </div>
+        <div class="dist-bar">${segsHTML}</div>
+        <div class="dist-chips">${chipsHTML}</div>`;
+        distEl.querySelectorAll('button.dist-chip').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const target = byId(`member-card-${btn.dataset.memberId}`);
+            if (!target) return;
+            target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            target.classList.remove('is-highlighted');
+            void target.offsetWidth;
+            target.classList.add('is-highlighted');
+            setTimeout(() => target.classList.remove('is-highlighted'), 1200);
+          });
+        });
+      } else {
+        distEl.classList.add('hidden');
+        distEl.innerHTML = '';
+      }
+    }
+
     byId('members-grid').innerHTML =
       members.length > 0
         ? members.map((m) => renderMemberCard(m, displayMode)).join('')

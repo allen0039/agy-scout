@@ -55,9 +55,23 @@ type PoolSummary struct {
 
 // ModelBreakdown 描述某模型在统计窗口内的消费占比。
 type ModelBreakdown struct {
-	Model    string  `json:"model"`
-	SpentUSD float64 `json:"spent_usd"`
-	SharePct float64 `json:"share_pct"`
+	Model           string  `json:"model"`
+	Pool            string  `json:"pool,omitempty"`
+	SpentUSD        float64 `json:"spent_usd"`
+	SharePct        float64 `json:"share_pct"`
+	InputTokens     int64   `json:"input_tokens,omitempty"`
+	CacheReadTokens int64   `json:"cache_read_tokens,omitempty"`
+	OutputTokens    int64   `json:"output_tokens,omitempty"`
+	EventCount      int     `json:"event_count,omitempty"`
+}
+
+// PoolTelemetry 描述成员在单个配额池下的 Token 与调用次数汇总。
+type PoolTelemetry struct {
+	InputTokens     int64   `json:"input_tokens"`
+	CacheReadTokens int64   `json:"cache_read_tokens"`
+	OutputTokens    int64   `json:"output_tokens"`
+	CacheHitRate    float64 `json:"cache_hit_rate"`
+	EventCount      int     `json:"event_count"`
 }
 
 // RuleStatus 描述单条自定义限制规则在某成员身上的实时评估结果。
@@ -94,17 +108,26 @@ type MemberQuotaSummary struct {
 
 // MemberEvaluation 描述车队内单个成员的完整额度与规则评估结果。
 type MemberEvaluation struct {
-	Member       storage.Member       `json:"member"`
-	Online       bool                 `json:"online"`
-	GeminiSpent    float64              `json:"gemini_spent_usd"`
-	ClaudeSpent    float64              `json:"claude_spent_usd"`
-	TotalSpent     float64              `json:"total_spent_usd"`
-	rawGeminiSpent float64
-	rawClaudeSpent float64
-	rawTotalSpent  float64
-	Quotas       []MemberQuotaSummary `json:"quotas"`
-	RuleStatuses []RuleStatus         `json:"rule_statuses"`
-	TopModels    []ModelBreakdown     `json:"top_models"`
+	Member            storage.Member           `json:"member"`
+	Online            bool                     `json:"online"`
+	HeartbeatStatus   string                   `json:"heartbeat_status"`
+	ShareBenchmarkPct float64                  `json:"share_benchmark_pct"`
+	TeamSharePct      float64                  `json:"team_share_pct"`
+	GeminiSpent       float64                  `json:"gemini_spent_usd"`
+	ClaudeSpent       float64                  `json:"claude_spent_usd"`
+	TotalSpent        float64                  `json:"total_spent_usd"`
+	InputTokens       int64                    `json:"input_tokens"`
+	CacheReadTokens   int64                    `json:"cache_read_tokens"`
+	OutputTokens      int64                    `json:"output_tokens"`
+	CacheHitRate      float64                  `json:"cache_hit_rate"`
+	EventCount        int                      `json:"event_count"`
+	PoolTelemetry     map[string]PoolTelemetry `json:"pool_telemetry,omitempty"`
+	rawGeminiSpent    float64
+	rawClaudeSpent    float64
+	rawTotalSpent     float64
+	Quotas            []MemberQuotaSummary     `json:"quotas"`
+	RuleStatuses      []RuleStatus             `json:"rule_statuses"`
+	TopModels         []ModelBreakdown         `json:"top_models"`
 }
 
 // EvaluationReport 聚合一个车队在指定时刻的完整风控与额度快照。
@@ -617,11 +640,14 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	}
 
 	type pricedEvent struct {
-		memberID int64
-		at       time.Time
-		pool     string
-		model    string
-		costUSD  float64
+		memberID        int64
+		at              time.Time
+		pool            string
+		model           string
+		costUSD         float64
+		inputTokens     int64
+		cacheReadTokens int64
+		outputTokens    int64
 	}
 	priced := make([]pricedEvent, 0, len(events))
 	unconfiguredSet := make(map[string]struct{})
@@ -634,16 +660,22 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 		if rp.Unconfigured {
 			unconfiguredSet[ev.Model] = struct{}{}
 		}
-		cost := pricing.CalculateCostUSD(ev.InputTokens, ev.CacheReadTokens, ev.OutputTokens, rp)
+		inTok := clampNonNegInt64(ev.InputTokens)
+		cacheTok := clampNonNegInt64(ev.CacheReadTokens)
+		outTok := clampNonNegInt64(ev.OutputTokens)
+		cost := pricing.CalculateCostUSD(inTok, cacheTok, outTok, rp)
 		if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
 			cost = 0
 		}
 		priced = append(priced, pricedEvent{
-			memberID: ev.MemberID,
-			at:       t,
-			pool:     rp.Pool,
-			model:    ev.Model,
-			costUSD:  cost,
+			memberID:        ev.MemberID,
+			at:              t,
+			pool:            rp.Pool,
+			model:           ev.Model,
+			costUSD:         cost,
+			inputTokens:     inTok,
+			cacheReadTokens: cacheTok,
+			outputTokens:    outTok,
 		})
 	}
 	unconfigured := make([]string, 0, len(unconfiguredSet))
@@ -840,20 +872,42 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 
 	memberEvals := make([]MemberEvaluation, 0, len(members))
 	for _, m := range members {
-		online := false
+		hbStatus := "never"
 		if strings.TrimSpace(m.LastHeartbeatAt) != "" {
 			if hb, err := parseRFC3339(m.LastHeartbeatAt); err == nil {
-				online = nowUTC.Sub(hb) <= 10*time.Minute
+				diff := nowUTC.Sub(hb)
+				if diff <= 10*time.Minute {
+					hbStatus = "online"
+				} else if diff <= 60*time.Minute {
+					hbStatus = "recent"
+				} else {
+					hbStatus = "offline_warn"
+				}
 			}
+		}
+		online := hbStatus == "online"
+
+		benchPct := 0.0
+		if totalWeight > 0 && m.Enabled && m.ShareWeight > 0 && !math.IsNaN(m.ShareWeight) && !math.IsInf(m.ShareWeight, 0) {
+			w := m.ShareWeight
+			if w > 1e6 {
+				w = 1e6
+			}
+			benchPct = round2(((w / maxWeight) / totalWeight) * 100.0)
 		}
 
 		gemSpent := 0.0
 		claSpent := 0.0
-		modelCosts := make(map[string]float64)
+		var totalIn, totalCache, totalOut int64
+		totalEvents := 0
+		poolTele := make(map[string]PoolTelemetry, 2)
+		modelAggs := make(map[string]*modelAgg)
 		for _, pool := range poolList {
 			sum := allPoolSummaries[pool][selectedWK]
 			ws, _ := parseRFC3339(sum.WindowStart)
 			we, _ := parseRFC3339(sum.WindowEnd)
+			var pIn, pCache, pOut int64
+			pEvents := 0
 			for _, pe := range priced {
 				if pe.memberID != m.ID || pe.pool != pool {
 					continue
@@ -864,8 +918,34 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 					} else {
 						claSpent = safeAdd(claSpent, pe.costUSD)
 					}
-					modelCosts[pe.model] = safeAdd(modelCosts[pe.model], pe.costUSD)
+					pIn = safeAddInt64(pIn, pe.inputTokens)
+					pCache = safeAddInt64(pCache, pe.cacheReadTokens)
+					pOut = safeAddInt64(pOut, pe.outputTokens)
+					pEvents++
+					totalIn = safeAddInt64(totalIn, pe.inputTokens)
+					totalCache = safeAddInt64(totalCache, pe.cacheReadTokens)
+					totalOut = safeAddInt64(totalOut, pe.outputTokens)
+					totalEvents++
+
+					aggKey := pe.pool + "\x00" + pe.model
+					agg, ok := modelAggs[aggKey]
+					if !ok {
+						agg = &modelAgg{model: pe.model, pool: pe.pool}
+						modelAggs[aggKey] = agg
+					}
+					agg.rawSpent = safeAdd(agg.rawSpent, pe.costUSD)
+					agg.inputTokens = safeAddInt64(agg.inputTokens, pe.inputTokens)
+					agg.cacheReadTokens = safeAddInt64(agg.cacheReadTokens, pe.cacheReadTokens)
+					agg.outputTokens = safeAddInt64(agg.outputTokens, pe.outputTokens)
+					agg.eventCount++
 				}
+			}
+			poolTele[pool] = PoolTelemetry{
+				InputTokens:     pIn,
+				CacheReadTokens: pCache,
+				OutputTokens:    pOut,
+				CacheHitRate:    computeCacheHitRate(pIn, pCache),
+				EventCount:      pEvents,
 			}
 		}
 
@@ -921,7 +1001,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 			}
 
 			rSpent := 0.0
-			rModels := make(map[string]float64)
+			rModels := make(map[string]*modelAgg)
 			for _, pe := range priced {
 				if pe.memberID != m.ID {
 					continue
@@ -931,7 +1011,17 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				}
 				if !pe.at.Before(rStart) && !pe.at.After(nowUTC) {
 					rSpent = safeAdd(rSpent, pe.costUSD)
-					rModels[pe.model] = safeAdd(rModels[pe.model], pe.costUSD)
+					aggKey := pe.pool + "\x00" + pe.model
+					agg, ok := rModels[aggKey]
+					if !ok {
+						agg = &modelAgg{model: pe.model, pool: pe.pool}
+						rModels[aggKey] = agg
+					}
+					agg.rawSpent = safeAdd(agg.rawSpent, pe.costUSD)
+					agg.inputTokens = safeAddInt64(agg.inputTokens, pe.inputTokens)
+					agg.cacheReadTokens = safeAddInt64(agg.cacheReadTokens, pe.cacheReadTokens)
+					agg.outputTokens = safeAddInt64(agg.outputTokens, pe.outputTokens)
+					agg.eventCount++
 				}
 			}
 
@@ -987,18 +1077,34 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 
 		total := safeAdd(gemSpent, claSpent)
 		memberEvals = append(memberEvals, MemberEvaluation{
-			Member:         m,
-			Online:         online,
-			GeminiSpent:    round2(gemSpent),
-			ClaudeSpent:    round2(claSpent),
-			TotalSpent:     round2(total),
-			rawGeminiSpent: gemSpent,
-			rawClaudeSpent: claSpent,
-			rawTotalSpent:  total,
-			Quotas:         quotas,
-			RuleStatuses:   ruleStatuses,
-			TopModels:      topModels(modelCosts, total, 3),
+			Member:            m,
+			Online:            online,
+			HeartbeatStatus:   hbStatus,
+			ShareBenchmarkPct: benchPct,
+			GeminiSpent:       round2(gemSpent),
+			ClaudeSpent:       round2(claSpent),
+			TotalSpent:        round2(total),
+			InputTokens:       totalIn,
+			CacheReadTokens:   totalCache,
+			OutputTokens:      totalOut,
+			CacheHitRate:      computeCacheHitRate(totalIn, totalCache),
+			EventCount:        totalEvents,
+			PoolTelemetry:     poolTele,
+			rawGeminiSpent:    gemSpent,
+			rawClaudeSpent:    claSpent,
+			rawTotalSpent:     total,
+			Quotas:            quotas,
+			RuleStatuses:      ruleStatuses,
+			TopModels:         topModels(modelAggs, total, 6),
 		})
+	}
+
+	teamRawTotal := 0.0
+	for _, me := range memberEvals {
+		teamRawTotal = safeAdd(teamRawTotal, me.rawTotalSpent)
+	}
+	for i := range memberEvals {
+		memberEvals[i].TeamSharePct = round2(safePct(memberEvals[i].rawTotalSpent, teamRawTotal))
 	}
 
 	// 按未舍入的 rawTotalSpent 排序，确保 $0.001 vs $0.002 等亚美分消费排序精准
@@ -1337,26 +1443,41 @@ func parseThresholds(raw string) []float64 {
 	return out
 }
 
-func topModels(costs map[string]float64, total float64, limit int) []ModelBreakdown {
-	if len(costs) == 0 {
+type modelAgg struct {
+	model           string
+	pool            string
+	rawSpent        float64
+	inputTokens     int64
+	cacheReadTokens int64
+	outputTokens    int64
+	eventCount      int
+}
+
+func topModels(aggs map[string]*modelAgg, total float64, limit int) []ModelBreakdown {
+	if len(aggs) == 0 || limit <= 0 {
 		return nil
 	}
-	type rawModel struct {
-		model string
-		raw   float64
-	}
-	rawList := make([]rawModel, 0, len(costs))
-	for m, c := range costs {
-		if c <= 0 {
+	rawList := make([]*modelAgg, 0, len(aggs))
+	for _, a := range aggs {
+		if a == nil || (a.rawSpent <= 0 && a.eventCount <= 0) {
 			continue
 		}
-		rawList = append(rawList, rawModel{model: m, raw: c})
+		rawList = append(rawList, a)
+	}
+	if len(rawList) == 0 {
+		return nil
 	}
 	sort.Slice(rawList, func(i, j int) bool {
-		if rawList[i].raw != rawList[j].raw {
-			return rawList[i].raw > rawList[j].raw
+		if rawList[i].rawSpent != rawList[j].rawSpent {
+			return rawList[i].rawSpent > rawList[j].rawSpent
 		}
-		return rawList[i].model < rawList[j].model
+		if rawList[i].eventCount != rawList[j].eventCount {
+			return rawList[i].eventCount > rawList[j].eventCount
+		}
+		if rawList[i].model != rawList[j].model {
+			return rawList[i].model < rawList[j].model
+		}
+		return rawList[i].pool < rawList[j].pool
 	})
 	if len(rawList) > limit {
 		rawList = rawList[:limit]
@@ -1364,12 +1485,50 @@ func topModels(costs map[string]float64, total float64, limit int) []ModelBreakd
 	list := make([]ModelBreakdown, 0, len(rawList))
 	for _, rm := range rawList {
 		list = append(list, ModelBreakdown{
-			Model:    rm.model,
-			SpentUSD: round2(rm.raw),
-			SharePct: round2(safePct(rm.raw, total)),
+			Model:           rm.model,
+			Pool:            rm.pool,
+			SpentUSD:        round2(rm.rawSpent),
+			SharePct:        round2(safePct(rm.rawSpent, total)),
+			InputTokens:     rm.inputTokens,
+			CacheReadTokens: rm.cacheReadTokens,
+			OutputTokens:    rm.outputTokens,
+			EventCount:      rm.eventCount,
 		})
 	}
 	return list
+}
+
+func clampNonNegInt64(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+func safeAddInt64(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func computeCacheHitRate(inputTokens, cacheReadTokens int64) float64 {
+	in := clampNonNegInt64(inputTokens)
+	cache := clampNonNegInt64(cacheReadTokens)
+	if cache == 0 {
+		return 0
+	}
+	denom := float64(in) + float64(cache)
+	if denom <= 0 {
+		return 0
+	}
+	return round2(safePct(float64(cache), denom))
 }
 
 func formatTopModels(list []ModelBreakdown) string {

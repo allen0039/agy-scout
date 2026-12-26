@@ -189,8 +189,8 @@ export function resolveMemberEffectiveQuota(member: MemberCard): ResolvedMemberQ
   const remainingPct = isOver ? 0 : clampProgressPct(100 - effectiveUsedPct)
   const remainingUsd = Math.max(0, effectiveCapUsd - member.cost_usd)
   const teamSharePct = Number.isFinite(member.team_share_pct) ? member.team_share_pct : 0
-  const sharePct = Number.isFinite(member.share_pct) && member.share_pct > 0 ? member.share_pct : 25
-  const benchmarkPct = Math.min(96, Math.max(4, sharePct))
+  const sharePct = Number.isFinite(member.share_pct) && member.share_pct > 0 ? member.share_pct : 0
+  const benchmarkPct = sharePct > 0 ? clampProgressPct(sharePct) : 0
 
   return {
     effectiveCapUsd,

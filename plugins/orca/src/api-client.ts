@@ -347,13 +347,29 @@ export function normalizeDashboardDTO(
     return Number(entry.total_spent_usd ?? 0)
   }
   const filteredTotalSpent = membersRaw.reduce((acc, entry) => acc + memberSpentForPool(entry), 0)
+  const totalEnabledWeight = membersRaw.reduce((acc, entry) => {
+    const m = (entry.member ?? entry) as Record<string, unknown>
+    const enabled = Boolean(m.enabled ?? true)
+    const w = Number(m.share_weight ?? 0)
+    return enabled && Number.isFinite(w) && w > 0 ? acc + w : acc
+  }, 0)
+  const enabledMemberCount = membersRaw.reduce((acc, entry) => {
+    const m = (entry.member ?? entry) as Record<string, unknown>
+    return Boolean(m.enabled ?? true) ? acc + 1 : acc
+  }, 0)
 
   const members = membersRaw.map((entry) => {
     const m = (entry.member ?? entry) as Record<string, unknown>
     const spent = memberSpentForPool(entry)
     const geminiSpent = Number(entry.gemini_spent_usd ?? 0)
     const claudeSpent = Number(entry.claude_spent_usd ?? 0)
-    const teamSharePct = filteredTotalSpent > 0 ? (spent / filteredTotalSpent) * 100 : 0
+    const serverTeamShare = Number(entry.team_share_pct)
+    const teamSharePct =
+      activePool === 'all' && entry.team_share_pct !== undefined && Number.isFinite(serverTeamShare)
+        ? serverTeamShare
+        : filteredTotalSpent > 0
+          ? (spent / filteredTotalSpent) * 100
+          : 0
     const quotas = Array.isArray(entry.quotas) ? (entry.quotas as Array<Record<string, unknown>>) : []
     const rules = Array.isArray(entry.rule_statuses) ? (entry.rule_statuses as Array<Record<string, unknown>>) : []
 
@@ -378,12 +394,70 @@ export function normalizeDashboardDTO(
       else if (matchingQuotas.some((q) => q.status === 'warn')) quotaStatus = 'warn'
     }
 
-    const configuredSharePct =
-      activePool === 'gemini' && Number(m.share_gemini_pct ?? -1) >= 0
+    const enabled = Boolean(m.enabled ?? true)
+    const shareWeight = Number(m.share_weight ?? 0)
+    const quotaWK = activeWindow === 'today' ? '7d' : activeWindow
+    const benchQuota = quotas.find(
+      (q) => q.window_key === quotaWK && (activePool === 'all' || q.pool === activePool) && Number(q.quota_pct ?? 0) > 0
+    )
+    const rawBench = Number(entry.share_benchmark_pct ?? 0)
+    const benchmarkSharePct =
+      activePool === 'gemini' && m.share_gemini_pct !== undefined && Number(m.share_gemini_pct) >= 0
         ? Number(m.share_gemini_pct)
-        : activePool === 'claude_gpt' && Number(m.share_3p_pct ?? -1) >= 0
+        : activePool === 'claude_gpt' && m.share_3p_pct !== undefined && Number(m.share_3p_pct) >= 0
           ? Number(m.share_3p_pct)
-          : teamSharePct
+          : Number.isFinite(rawBench) && rawBench > 0
+            ? rawBench
+            : benchQuota && Number(benchQuota.quota_pct ?? 0) > 0
+              ? Number(benchQuota.quota_pct)
+              : totalEnabledWeight > 0 && enabled && shareWeight > 0
+                ? (shareWeight / totalEnabledWeight) * 100
+                : enabledMemberCount > 0 && enabled
+                  ? 100 / enabledMemberCount
+                  : 0
+
+    const lastHeartbeat = String(m.last_heartbeat_at ?? entry.last_heartbeat_at ?? '')
+    const rawHbStatus = String(entry.heartbeat_status ?? '').trim()
+    const heartbeatStatus = rawHbStatus || (entry.online ? 'online' : lastHeartbeat ? 'offline_warn' : 'never')
+
+    const poolTeleMap =
+      entry.pool_telemetry && typeof entry.pool_telemetry === 'object'
+        ? (entry.pool_telemetry as Record<string, Record<string, unknown>>)
+        : null
+    const tele =
+      activePool !== 'all' && poolTeleMap && poolTeleMap[activePool]
+        ? poolTeleMap[activePool]
+        : entry
+    const inputTokens = Number(tele.input_tokens ?? entry.input_tokens ?? 0)
+    const cacheReadTokens = Number(tele.cache_read_tokens ?? entry.cache_read_tokens ?? 0)
+    const outputTokens = Number(tele.output_tokens ?? entry.output_tokens ?? 0)
+    const eventCount = Number(tele.event_count ?? entry.event_count ?? 0)
+    const rawHitRate = Number(tele.cache_hit_rate ?? entry.cache_hit_rate)
+    const cacheHitRate = Number.isFinite(rawHitRate) && rawHitRate > 0
+      ? rawHitRate
+      : inputTokens + cacheReadTokens > 0
+        ? Math.round((cacheReadTokens / (inputTokens + cacheReadTokens)) * 10000) / 100
+        : 0
+
+    const rawModels = Array.isArray(entry.top_models)
+      ? (entry.top_models as Array<Record<string, unknown>>)
+      : Array.isArray(entry.models)
+        ? (entry.models as Array<Record<string, unknown>>)
+        : []
+    const models = rawModels
+      .map((md) => ({
+        model: String(md.model ?? ''),
+        pool: String(md.pool ?? 'gemini'),
+        cost_usd: Number(md.spent_usd ?? md.cost_usd ?? 0),
+        spent_usd: Number(md.spent_usd ?? md.cost_usd ?? 0),
+        share_pct: Number(md.share_pct ?? 0),
+        input_tokens: Number(md.input_tokens ?? 0),
+        cache_read_tokens: Number(md.cache_read_tokens ?? 0),
+        output_tokens: Number(md.output_tokens ?? 0),
+        event_count: Number(md.event_count ?? 0),
+        unconfigured: Boolean(md.unconfigured)
+      }))
+      .filter((md) => activePool === 'all' || !md.pool || md.pool === activePool)
 
     return {
       ...entry,
@@ -391,24 +465,65 @@ export function normalizeDashboardDTO(
       name: String(m.name ?? ''),
       email: String(m.email ?? ''),
       role: String(m.role ?? 'member'),
-      enabled: Boolean(m.enabled ?? true),
-      online: Boolean(entry.online),
+      enabled,
+      online: Boolean(entry.online || heartbeatStatus === 'online'),
+      heartbeat_status: heartbeatStatus,
       is_self: Boolean(entry.is_self),
       cost_usd: spent,
       quota_spent_usd: qSpent,
       gemini_cost_usd: geminiSpent,
       claude_cost_usd: claudeSpent,
-      share_pct: configuredSharePct,
+      share_weight: shareWeight,
+      share_pct: benchmarkSharePct,
       team_share_pct: teamSharePct,
       quota_used_pct: quotaPct,
       quota_usage_pct: quotaPct,
       quota_cap_usd: qCap,
       quota_status: quotaStatus,
+      input_tokens: inputTokens,
+      cache_read_tokens: cacheReadTokens,
+      output_tokens: outputTokens,
+      cache_hit_rate: cacheHitRate,
+      event_count: eventCount,
+      models,
       rule_statuses: rules,
-      last_heartbeat_at: String(m.last_heartbeat_at ?? ''),
-      device_count: Number(m.device_count ?? 0)
+      last_heartbeat_at: lastHeartbeat,
+      device_count: Number(m.device_count ?? 0),
+      account_match_status: String(m.account_match_status ?? entry.account_match_status ?? ''),
+      account_masked: String(m.detected_account_mask ?? entry.account_masked ?? ''),
+      agent_os: String(m.agent_os ?? entry.agent_os ?? ''),
+      agent_version: String(m.agent_version ?? entry.agent_version ?? ''),
+      filtered_count: Number(m.filtered_count ?? entry.filtered_count ?? 0)
     }
   })
+
+  const rawTeamStats =
+    raw.team_stats && typeof raw.team_stats === 'object'
+      ? (raw.team_stats as Record<string, unknown>)
+      : null
+  const sumIn = members.reduce((a, m) => a + m.input_tokens, 0)
+  const sumCache = members.reduce((a, m) => a + m.cache_read_tokens, 0)
+  const sumOut = members.reduce((a, m) => a + m.output_tokens, 0)
+  const sumEvents = members.reduce((a, m) => a + m.event_count, 0)
+  const sumOnline = members.filter((m) => m.online).length
+  const sumDevices = members.reduce((a, m) => a + m.device_count, 0)
+  const sumWarn = members.reduce(
+    (a, m) => a + m.rule_statuses.filter((r) => r.status === 'warn').length,
+    0
+  )
+  const sumCritical = members.reduce(
+    (a, m) => a + m.rule_statuses.filter((r) => r.status === 'critical').length,
+    0
+  )
+  const teamInputTokens = Number(rawTeamStats?.input_tokens ?? sumIn)
+  const teamCacheReadTokens = Number(rawTeamStats?.cache_read_tokens ?? sumCache)
+  const teamOutputTokens = Number(rawTeamStats?.output_tokens ?? sumOut)
+  const teamCacheHitRate =
+    rawTeamStats?.cache_hit_rate !== undefined
+      ? Number(rawTeamStats.cache_hit_rate)
+      : teamInputTokens + teamCacheReadTokens > 0
+        ? Math.round((teamCacheReadTokens / (teamInputTokens + teamCacheReadTokens)) * 10000) / 100
+        : 0
 
   const teamPools: Record<string, unknown> = {}
   for (const p of pools) {
@@ -449,14 +564,23 @@ export function normalizeDashboardDTO(
     window: String(raw.window ?? fallbackWindow),
     pool: String(raw.pool_filter ?? fallbackPool),
     team: {
-      total_cost_usd: totalSpent,
+      total_cost_usd: rawTeamStats?.total_spent_usd !== undefined ? Number(rawTeamStats.total_spent_usd) : totalSpent,
       pool_cap_usd: totalCap,
       effective_cap_usd: totalCap,
       reference_cap_usd: totalRefCap,
       usage_pct_of_cap: totalCap > 0 ? (totalSpent / totalCap) * 100 : 0,
+      input_tokens: teamInputTokens,
+      cache_read_tokens: teamCacheReadTokens,
+      output_tokens: teamOutputTokens,
+      cache_hit_rate: teamCacheHitRate,
+      event_count: Number(rawTeamStats?.event_count ?? sumEvents),
+      online_members: Number(rawTeamStats?.online_members ?? sumOnline),
+      total_devices: Number(rawTeamStats?.total_devices ?? sumDevices),
+      warn_rules: Number(rawTeamStats?.warn_rules ?? sumWarn),
+      critical_rules: Number(rawTeamStats?.critical_rules ?? sumCritical),
       member_count: members.length,
       active_member_count: members.filter((m) => m.enabled).length,
-      enabled_members: members.filter((m) => m.enabled).length,
+      enabled_members: Number(rawTeamStats?.enabled_members ?? members.filter((m) => m.enabled).length),
       pools: teamPools
     },
     pool_quotas: poolQuotas,

@@ -1591,4 +1591,83 @@ test('normalizeDashboardDTO 正确处理真实服务端 DTO（4 窗口 × 3 池�
   assert.equal(normTodayClaude.members[0].quota_cap_usd, 0);
   const normTodayGem = normalizeDashboardDTO({ ...fixture, window: 'today', pool_filter: 'gemini' }, 'today', 'gemini');
   assert.equal(normTodayGem.members[0].quota_cap_usd, 175); // 500 * 35% exact-pool match only!
+
+  // Telemetry, heartbeat_status, benchmark share_pct (never falling back to team_share_pct), top_models & metadata
+  const teleFixture = {
+    window: '7d',
+    pool_filter: 'all',
+    pools: fixture.pools,
+    team_stats: {
+      total_spent_usd: 100,
+      input_tokens: 1000,
+      cache_read_tokens: 3000,
+      output_tokens: 500,
+      cache_hit_rate: 75,
+      event_count: 14,
+      online_members: 1,
+      enabled_members: 4,
+      total_devices: 5,
+      warn_rules: 1,
+      critical_rules: 0,
+    },
+    members: [
+      {
+        member: {
+          id: 1,
+          name: 'Alice',
+          email: 'alice@gmail.com',
+          role: 'admin',
+          enabled: true,
+          device_count: 2,
+          share_weight: 1,
+          account_match_status: 'matched',
+          detected_account_mask: 'al***@gmail.com',
+          agent_os: 'darwin/arm64',
+          agent_version: '0.6.2',
+          filtered_count: 3,
+        },
+        online: true,
+        heartbeat_status: 'online',
+        share_benchmark_pct: 25,
+        team_share_pct: 60,
+        is_self: true,
+        gemini_spent_usd: 60,
+        claude_spent_usd: 40,
+        total_spent_usd: 100,
+        input_tokens: 1000,
+        cache_read_tokens: 3000,
+        output_tokens: 500,
+        cache_hit_rate: 75,
+        event_count: 14,
+        pool_telemetry: {
+          gemini: { input_tokens: 400, cache_read_tokens: 1600, output_tokens: 200, cache_hit_rate: 80, event_count: 6 },
+          claude_gpt: { input_tokens: 600, cache_read_tokens: 1400, output_tokens: 300, cache_hit_rate: 70, event_count: 8 },
+        },
+        top_models: [
+          { model: 'gemini-4-neon-high', pool: 'gemini', spent_usd: 60, share_pct: 60, event_count: 6 },
+          { model: 'claude-opus-5-5', pool: 'claude_gpt', spent_usd: 40, share_pct: 40, event_count: 8 },
+        ],
+        quotas: [],
+        rule_statuses: [],
+      },
+    ],
+  };
+  const normTele = normalizeDashboardDTO(teleFixture, '7d', 'all');
+  assert.equal(normTele.members[0].heartbeat_status, 'online');
+  assert.equal(normTele.members[0].event_count, 14);
+  assert.equal(normTele.members[0].input_tokens, 1000);
+  assert.equal(normTele.members[0].cache_read_tokens, 3000);
+  assert.equal(normTele.members[0].output_tokens, 500);
+  assert.equal(normTele.members[0].cache_hit_rate, 75);
+  assert.equal(normTele.members[0].share_pct, 25);
+  assert.equal(normTele.members[0].team_share_pct, 60);
+  assert.equal(normTele.members[0].account_match_status, 'matched');
+  assert.equal(normTele.members[0].agent_os, 'darwin/arm64');
+  assert.equal(normTele.members[0].filtered_count, 3);
+  assert.equal(normTele.members[0].models.length, 2);
+  assert.equal(normTele.members[0].models[0].cost_usd, 60);
+  assert.equal(normTele.members[0].models[0].pool, 'gemini');
+  assert.equal(normTele.team.event_count, 14);
+  assert.equal(normTele.team.online_members, 1);
+  assert.equal(normTele.team.total_devices, 5);
 });

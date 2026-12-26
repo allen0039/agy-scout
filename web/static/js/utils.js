@@ -54,6 +54,16 @@
     return (isFinite(n) ? n.toFixed(1) : "0.0") + "%";
   }
 
+  function fmtTokens(v) {
+    const n = Math.max(0, Number(v || 0));
+    if (!isFinite(n)) return "0";
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e8) return (n / 1e6).toFixed(1) + "M";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(Math.round(n));
+  }
+
   function fmtCountdown(iso) {
     if (!iso) return "未知";
     const diff = Date.parse(iso) - Date.now();
@@ -81,5 +91,5 @@
     toast._t = setTimeout(() => box.classList.add("hidden"), 2800);
   }
 
-  window.ScoutUtils = { el, clear, api, fmtUSD, fmtPct, fmtCountdown, poolLabel, toast };
+  window.ScoutUtils = { el, clear, api, fmtUSD, fmtPct, fmtTokens, fmtCountdown, poolLabel, toast };
 })();

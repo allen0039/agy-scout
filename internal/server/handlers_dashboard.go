@@ -1,6 +1,7 @@
 package server
 
 import (
+	"math"
 	"net/http"
 	"strings"
 
@@ -11,6 +12,40 @@ import (
 type dashboardMemberDTO struct {
 	guard.MemberEvaluation
 	IsSelf bool `json:"is_self"`
+}
+
+type dashboardTeamStats struct {
+	TotalSpentUSD   float64 `json:"total_spent_usd"`
+	InputTokens     int64   `json:"input_tokens"`
+	CacheReadTokens int64   `json:"cache_read_tokens"`
+	OutputTokens    int64   `json:"output_tokens"`
+	CacheHitRate    float64 `json:"cache_hit_rate"`
+	EventCount      int     `json:"event_count"`
+	OnlineMembers   int     `json:"online_members"`
+	EnabledMembers  int     `json:"enabled_members"`
+	TotalDevices    int     `json:"total_devices"`
+	WarnRules       int     `json:"warn_rules"`
+	CriticalRules   int     `json:"critical_rules"`
+}
+
+func round2Dash(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return math.Round(v*100) / 100
+}
+
+func addInt64Clamped(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
@@ -33,12 +68,114 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	if auth.Member != nil {
 		selfID = auth.Member.ID
 	}
+
+	singlePool := poolFilter == pricing.PoolGemini || poolFilter == pricing.PoolClaudeGPT
+	poolTotalSpent := 0.0
+	if singlePool {
+		for _, me := range rep.Members {
+			if poolFilter == pricing.PoolGemini {
+				poolTotalSpent += me.GeminiSpent
+			} else {
+				poolTotalSpent += me.ClaudeSpent
+			}
+		}
+	}
+
+	quotaWK := windowKey
+	if quotaWK == "today" {
+		quotaWK = "7d"
+	}
+
+	var teamStats dashboardTeamStats
 	membersDTO := make([]dashboardMemberDTO, 0, len(rep.Members))
 	for _, me := range rep.Members {
+		dtoEval := me
+		if singlePool {
+			memberPoolSpent := me.ClaudeSpent
+			if poolFilter == pricing.PoolGemini {
+				memberPoolSpent = me.GeminiSpent
+			}
+			if poolTotalSpent > 0 && memberPoolSpent > 0 {
+				dtoEval.TeamSharePct = round2Dash((memberPoolSpent / poolTotalSpent) * 100.0)
+			} else {
+				dtoEval.TeamSharePct = 0
+			}
+			if pt, ok := me.PoolTelemetry[poolFilter]; ok {
+				dtoEval.InputTokens = pt.InputTokens
+				dtoEval.CacheReadTokens = pt.CacheReadTokens
+				dtoEval.OutputTokens = pt.OutputTokens
+				dtoEval.CacheHitRate = pt.CacheHitRate
+				dtoEval.EventCount = pt.EventCount
+			} else {
+				dtoEval.InputTokens = 0
+				dtoEval.CacheReadTokens = 0
+				dtoEval.OutputTokens = 0
+				dtoEval.CacheHitRate = 0
+				dtoEval.EventCount = 0
+			}
+			filteredModels := make([]guard.ModelBreakdown, 0, len(me.TopModels))
+			for _, md := range me.TopModels {
+				if md.Pool != poolFilter {
+					continue
+				}
+				mdCopy := md
+				if memberPoolSpent > 0 && mdCopy.SpentUSD > 0 {
+					mdCopy.SharePct = round2Dash((mdCopy.SpentUSD / memberPoolSpent) * 100.0)
+				} else {
+					mdCopy.SharePct = 0
+				}
+				filteredModels = append(filteredModels, mdCopy)
+			}
+			dtoEval.TopModels = filteredModels
+
+			for _, q := range me.Quotas {
+				if q.Pool == poolFilter && q.WindowKey == quotaWK {
+					dtoEval.ShareBenchmarkPct = q.QuotaPct
+					break
+				}
+			}
+			teamStats.TotalSpentUSD += memberPoolSpent
+		} else {
+			teamStats.TotalSpentUSD += dtoEval.TotalSpent
+		}
+
+		teamStats.InputTokens = addInt64Clamped(teamStats.InputTokens, dtoEval.InputTokens)
+		teamStats.CacheReadTokens = addInt64Clamped(teamStats.CacheReadTokens, dtoEval.CacheReadTokens)
+		teamStats.OutputTokens = addInt64Clamped(teamStats.OutputTokens, dtoEval.OutputTokens)
+		teamStats.EventCount += dtoEval.EventCount
+		if dtoEval.Online {
+			teamStats.OnlineMembers++
+		}
+		if dtoEval.Member.Enabled {
+			teamStats.EnabledMembers++
+		}
+		if dtoEval.Member.DeviceCount > 0 {
+			teamStats.TotalDevices += dtoEval.Member.DeviceCount
+		}
+		for _, rs := range dtoEval.RuleStatuses {
+			if singlePool && rs.Pool != poolFilter && rs.Pool != pricing.PoolAll {
+				continue
+			}
+			switch rs.Status {
+			case "warn":
+				teamStats.WarnRules++
+			case "critical":
+				teamStats.CriticalRules++
+			}
+		}
+
 		membersDTO = append(membersDTO, dashboardMemberDTO{
-			MemberEvaluation: me,
+			MemberEvaluation: dtoEval,
 			IsSelf:           selfID > 0 && me.Member.ID == selfID,
 		})
+	}
+
+	teamStats.TotalSpentUSD = round2Dash(teamStats.TotalSpentUSD)
+	if teamStats.CacheReadTokens > 0 {
+		denom := float64(teamStats.InputTokens) + float64(teamStats.CacheReadTokens)
+		if denom > 0 {
+			teamStats.CacheHitRate = round2Dash((float64(teamStats.CacheReadTokens) / denom) * 100.0)
+		}
 	}
 
 	pools := rep.Pools
@@ -60,6 +197,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		"evaluated_at":        rep.EvaluatedAt,
 		"carpool":             rep.Carpool,
 		"pools":               pools,
+		"team_stats":          teamStats,
 		"members":             membersDTO,
 		"unconfigured_models": rep.UnconfiguredModels,
 	})
