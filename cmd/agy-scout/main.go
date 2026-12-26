@@ -73,7 +73,7 @@ func printUsage() {
 
 常用示例:
   agy-scout serve --addr 127.0.0.1:8096 --db ./data/agy-scout.db
-  agy-scout init --server https://scout.example.com --code AGYS-XXXX-XXXX-XXXX --email your-email@gmail.com
+  agy-scout init --server https://gg.example.com --code AGYS-XXXX-XXXX-XXXX --email member@gmail.com
   agy-scout agent
   agy-scout sync-official
   agy-scout status

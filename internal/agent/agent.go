@@ -549,7 +549,7 @@ func (a *Agent) JoinCarpoolWithProofContext(ctx context.Context, serverURL, carp
 		return nil, http.StatusBadRequest, fmt.Errorf("请填写拼车码")
 	}
 	if !scanner.IsValidEmail(email) {
-		return nil, http.StatusBadRequest, fmt.Errorf("请填写有效的 Google 邮箱（例如 alice@gmail.com）")
+		return nil, http.StatusBadRequest, fmt.Errorf("请填写有效的 Google 邮箱（例如 member@gmail.com）")
 	}
 
 	bodyMap := map[string]any{

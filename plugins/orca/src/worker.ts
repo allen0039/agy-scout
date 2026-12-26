@@ -538,7 +538,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       }
       if (!isValidEmail(email)) {
         connectionStatus = 'error'
-        lastError = '请输入有效的 Google 邮箱（例如 alice@gmail.com）'
+        lastError = '请输入有效的 Google 邮箱（例如 member@gmail.com）'
         return false
       }
 

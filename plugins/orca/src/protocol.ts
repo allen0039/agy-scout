@@ -314,7 +314,7 @@ export interface SetDisplayModeInput {
 /**
  * 规范化拼车服务端地址：
  * - 去除首尾空白；
- * - 仅填写域名（如 quota.example.com）时自动补全 https://；
+ * - 仅填写域名（如 gg.example.com）时自动补全 https://；
  * - 去除末尾多余斜杠 /。
  */
 export function normalizeServerUrl(raw: string): string {

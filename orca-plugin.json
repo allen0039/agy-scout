@@ -49,7 +49,7 @@
         "description": "填写 agy-scout 服务端域名或完整 URL。",
         "type": "string",
         "default": "",
-        "placeholder": "scout.example.com"
+        "placeholder": "gg.example.com"
       },
       {
         "key": "carpoolCode",
@@ -65,7 +65,7 @@
         "description": "必填，用于车队成员身份、多设备自动合并与本机日志过滤白名单。",
         "type": "string",
         "default": "",
-        "placeholder": "alice@gmail.com"
+        "placeholder": "member@gmail.com"
       },
       {
         "key": "syncIntervalSec",

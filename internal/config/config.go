@@ -17,9 +17,9 @@ const (
 	ConfigEnvVar = "AGY_SCOUT_CONFIG"
 
 	// 首次自动生成的极简 3 参数模板占位值。
-	TemplateServerURL   = "https://scout.example.com"
+	TemplateServerURL   = "https://gg.example.com"
 	TemplateCarpoolCode = "AGYS-XXXX-XXXX-XXXX"
-	TemplateEmail       = "your-email@gmail.com"
+	TemplateEmail       = "member@gmail.com"
 )
 
 // MinimalAgentConfig 仅包含面向用户的 3 个核心配置参数，用于生成模板与 init 初始化。

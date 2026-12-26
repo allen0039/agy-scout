@@ -374,7 +374,7 @@ export class Collector {
         throw createHttpError(400, '拼车服务端地址格式无效，请输入有效域名或 URL');
       }
       if (patch.email !== undefined && String(patch.email).trim() !== '' && !isValidEmail(nextEmail)) {
-        throw createHttpError(400, '请填写有效的 Google 邮箱（例如 alice@gmail.com）');
+        throw createHttpError(400, '请填写有效的 Google 邮箱（例如 member@gmail.com）');
       }
 
       const syncIntervalChanged = nextSyncSec !== this.config.syncIntervalSec;

@@ -515,7 +515,7 @@ export function validateCoreConfigForm(input: {
   if (!serverUrl) {
     return {
       valid: false,
-      error: '请填写拼车服务端域名或地址（如 quota.example.com）',
+      error: '请填写拼车服务端域名或地址（如 gg.example.com）',
       normalized: { serverUrl, carpoolCode, email }
     }
   }
@@ -545,7 +545,7 @@ export function validateCoreConfigForm(input: {
   if (!email || !isValidEmail(email)) {
     return {
       valid: false,
-      error: '请填写有效的 Google 邮箱（例如 alice@gmail.com）',
+      error: '请填写有效的 Google 邮箱（例如 member@gmail.com）',
       normalized: { serverUrl, carpoolCode, email }
     }
   }

@@ -515,7 +515,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
             type="text"
             data-field="serverUrl"
             value="${esc(d.serverUrl)}"
-            placeholder="quota.example.com"
+            placeholder="gg.example.com"
             autocomplete="off"
           />
           <span class="aq-field-hint">仅填域名自动补 https:// 并去末尾 /</span>
@@ -542,7 +542,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
             type="email"
             data-field="email"
             value="${esc(d.email)}"
-            placeholder="alice@gmail.com"
+            placeholder="member@gmail.com"
             autocomplete="off"
           />
           <span class="aq-field-hint">用于车队身份合并，且作为本机 AGY 日志过滤白名单</span>
