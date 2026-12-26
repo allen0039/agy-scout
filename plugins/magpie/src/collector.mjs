@@ -1385,6 +1385,7 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
     let qSpent = spent;
     let quotaPct = 0;
     let quotaStatus = 'ok';
+    const memberPoolQuotas = {};
     if (activeWindow === 'today') {
       const dayRule = rules.find((r) => r.window_type === 'calendar_day' && r.pool === activePool);
       if (dayRule && Number(dayRule.base_usd ?? 0) > 0 && Number(dayRule.limit_pct ?? 0) > 0) {
@@ -1394,12 +1395,66 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
         quotaStatus = String(dayRule.status ?? 'ok');
       }
     } else {
+      for (const q of quotas) {
+        if (q.window_key !== activeWindow) continue;
+        const pk = String(q.pool ?? '');
+        if (pk !== 'gemini' && pk !== 'claude_gpt') continue;
+        const poolInfo = poolQuotas[pk];
+        const capSource = String(poolInfo?.cap_source ?? 'reference');
+        const capUsd = Number(q.cap_usd ?? 0);
+        const quotaPctVal = Number(q.quota_pct ?? 0);
+        const poolRefCap = Number(poolInfo?.reference_cap_usd ?? 0);
+        const referenceCapUsd =
+          poolInfo && poolRefCap > 0 && quotaPctVal > 0
+            ? poolRefCap * (quotaPctVal / 100)
+            : capUsd;
+        const spentUsd = Number(q.spent_usd ?? 0);
+        const usedPct = capUsd > 0 ? (spentUsd / capUsd) * 100 : Number(q.used_pct ?? 0);
+        const remainingPct = usedPct >= 100 ? 0 : Math.max(0, Math.min(100, 100 - usedPct));
+        const remainingUsd = Math.max(0, capUsd - spentUsd);
+        const status = String(q.status ?? 'ok');
+        memberPoolQuotas[pk] = {
+          pool: pk,
+          window_key: activeWindow,
+          quota_pct: quotaPctVal,
+          cap_usd: capUsd,
+          reference_cap_usd: referenceCapUsd,
+          cap_source: capSource,
+          spent_usd: spentUsd,
+          used_pct: usedPct,
+          remaining_pct: remainingPct,
+          remaining_usd: remainingUsd,
+          status,
+        };
+      }
       const matchingQuotas = quotas.filter((q) => q.window_key === activeWindow && (activePool === 'all' || q.pool === activePool));
       qCap = matchingQuotas.reduce((acc, q) => acc + Number(q.cap_usd ?? 0), 0);
       qSpent = matchingQuotas.reduce((acc, q) => acc + Number(q.spent_usd ?? 0), 0);
       quotaPct = qCap > 0 ? (qSpent / qCap) * 100 : 0;
       if (matchingQuotas.some((q) => q.status === 'critical')) quotaStatus = 'critical';
       else if (matchingQuotas.some((q) => q.status === 'warn')) quotaStatus = 'warn';
+    }
+    const mpqValues = Object.values(memberPoolQuotas);
+    let effectiveCapUsd = qCap;
+    let referenceCapUsd = qCap;
+    let effectiveCapSource = 'reference';
+    let effectiveUsedPct = quotaPct;
+    if (activeWindow !== 'today') {
+      if (activePool !== 'all' && memberPoolQuotas[activePool]) {
+        const activePq = memberPoolQuotas[activePool];
+        effectiveCapUsd = activePq.cap_usd;
+        referenceCapUsd = activePq.reference_cap_usd;
+        effectiveCapSource = activePq.cap_source;
+        effectiveUsedPct = activePq.used_pct;
+      } else if (activePool === 'all') {
+        effectiveCapUsd = qCap;
+        referenceCapUsd =
+          mpqValues.length > 0
+            ? mpqValues.reduce((acc, pq) => acc + pq.reference_cap_usd, 0)
+            : qCap;
+        effectiveCapSource = mpqValues.some((pq) => pq.cap_source === 'calibrated') ? 'calibrated' : 'reference';
+        effectiveUsedPct = quotaPct;
+      }
     }
     const serverTeamShare = Number(entry.team_share_pct);
     const teamSharePct =
@@ -1489,6 +1544,11 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
       quota_used_pct: quotaPct,
       quota_usage_pct: quotaPct,
       quota_cap_usd: qCap,
+      effective_cap_usd: effectiveCapUsd,
+      reference_cap_usd: referenceCapUsd,
+      effective_cap_source: effectiveCapSource,
+      effective_used_pct: effectiveUsedPct,
+      pool_quotas: activeWindow !== 'today' ? memberPoolQuotas : undefined,
       quota_status: quotaStatus,
       input_tokens: inputTokens,
       cache_read_tokens: cacheReadTokens,
@@ -1566,7 +1626,14 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
     team: {
       total_cost_usd: rawTeamStats?.total_spent_usd !== undefined ? Number(rawTeamStats.total_spent_usd) : totalSpent,
       pool_cap_usd: totalCap,
+      effective_pool_cap_usd: totalCap,
       effective_cap_usd: totalCap,
+      effective_cap_source:
+        activePool !== 'all'
+          ? String(poolQuotas[activePool]?.cap_source ?? 'reference')
+          : pools.some((p) => String(p.cap_source ?? 'reference') === 'calibrated')
+            ? 'calibrated'
+            : 'reference',
       reference_cap_usd: totalRefCap,
       usage_pct_of_cap: totalCap > 0 ? (totalSpent / totalCap) * 100 : 0,
       input_tokens: teamInputTokens,

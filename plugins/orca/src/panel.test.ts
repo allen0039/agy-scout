@@ -206,6 +206,17 @@ test('PANEL_CSS 包含 Orca 双主题变量、极简顶栏、共享池主卡、�
   assert.ok(!PANEL_CSS.includes('.aq-mode-btn'))
   assert.ok(PANEL_CSS.includes('.aq-bar-track.aq-bar-thin'))
   assert.ok(PANEL_CSS.includes('.aq-member-rules'))
+  const subpoolRowMatch = PANEL_CSS.match(/\.aq-subpool-row\s*\{[^}]+\}/)
+  assert.ok(subpoolRowMatch && subpoolRowMatch[0].includes('flex-wrap: wrap'), '.aq-subpool-row 必须允许换行')
+  const subpoolValMatch = PANEL_CSS.match(/\.aq-subpool-val\s*\{[^}]+\}/)
+  assert.ok(
+    subpoolValMatch &&
+      subpoolValMatch[0].includes('flex-shrink: 1') &&
+      subpoolValMatch[0].includes('text-overflow: ellipsis'),
+    '.aq-subpool-val 必须允许收缩并省略截断'
+  )
+  assert.ok(PANEL_CSS.includes('@media (max-width: 319px)'))
+  assert.ok(PANEL_CSS.includes('@container (max-width: 319px)'))
 })
 
 test('Orca 规则进度条使用已定义的 tone-* 与 aq-bar-thin 样式类', () => {
@@ -998,4 +1009,168 @@ test('normalizeDashboardDTO 覆盖 4 窗口 × 3 池过滤、today 独立语义�
   assert.equal(normTele.team.event_count, 14)
   assert.equal(normTele.team.online_members, 1)
   assert.equal(normTele.team.total_devices, 5)
+})
+
+test('双池独立展示与校准状态透传（7d + all + remaining 实测场景：70.0% vs 100.0%，杜绝 74.0% / $377 混算）', async () => {
+  const { normalizeDashboardDTO } = await import('./api-client.ts')
+  const { resolvePoolQuotaDisplay } = await import('./panel-state.ts')
+  const { renderDashboardArea } = await import('./panel.ts')
+
+  const liveFixture = {
+    window: '7d',
+    pool_filter: 'all',
+    window_start: '2026-12-19T00:00:00Z',
+    window_end: '2026-12-26T00:00:00Z',
+    timezone: 'Asia/Shanghai (UTC+8)',
+    carpool: { id: 1, name: '家庭组', code_hint: 'AGYS-****-WXYZ', max_seats: 4, used_seats: 1, remaining_seats: 3, locked: false, strict_account_match: true },
+    pools: [
+      {
+        pool: 'gemini',
+        window_key: '7d',
+        reference_cap_usd: 2400,
+        effective_cap_usd: 326.67,
+        cap_source: 'calibrated',
+        spent_usd: 98.0,
+        used_pct: 30.0,
+        remaining_pct: 70.0,
+        has_official_snapshot: true,
+        official_remaining_pct: 70.0,
+        reset_time: '2026-12-30T12:00:00Z'
+      },
+      {
+        pool: 'claude_gpt',
+        window_key: '7d',
+        reference_cap_usd: 50,
+        effective_cap_usd: 50,
+        cap_source: 'reference',
+        spent_usd: 0.0,
+        used_pct: 0.0,
+        remaining_pct: 100.0,
+        has_official_snapshot: false,
+        reset_time: ''
+      }
+    ],
+    members: [
+      {
+        member: { id: 1, name: 'Alice', email: 'alice@gmail.com', role: 'captain', enabled: true, device_count: 1, share_weight: 1 },
+        online: true,
+        heartbeat_status: 'online',
+        is_self: true,
+        gemini_spent_usd: 98.0,
+        claude_spent_usd: 0.0,
+        total_spent_usd: 98.0,
+        team_share_pct: 100.0,
+        share_benchmark_pct: 100.0,
+        event_count: 42,
+        quotas: [
+          { pool: 'gemini', window_key: '7d', quota_pct: 100, cap_usd: 326.67, spent_usd: 98.0, used_pct: 30.0, status: 'ok' },
+          { pool: 'claude_gpt', window_key: '7d', quota_pct: 100, cap_usd: 50, spent_usd: 0.0, used_pct: 0.0, status: 'ok' }
+        ],
+        rule_statuses: []
+      }
+    ]
+  }
+
+  // 1. pool_filter='all'
+  const normAll = normalizeDashboardDTO(liveFixture, '7d', 'all') as Record<string, any>
+  assert.equal(normAll.team.effective_cap_source, 'calibrated')
+  const mAll = normAll.members[0]
+  assert.equal(mAll.effective_cap_source, 'calibrated')
+  assert.equal(mAll.pool_quotas.gemini.cap_source, 'calibrated')
+  assert.ok(Math.abs(mAll.pool_quotas.gemini.remaining_pct - 70.0) < 0.05)
+  assert.equal(mAll.pool_quotas.gemini.reference_cap_usd, 2400)
+  assert.equal(mAll.pool_quotas.claude_gpt.cap_source, 'reference')
+  assert.equal(mAll.pool_quotas.claude_gpt.remaining_pct, 100.0)
+  assert.equal(mAll.pool_quotas.claude_gpt.cap_usd, 50)
+
+  // 2. pool_filter='gemini'
+  const normGem = normalizeDashboardDTO({ ...liveFixture, pool_filter: 'gemini' }, '7d', 'gemini') as Record<string, any>
+  assert.equal(normGem.team.effective_cap_source, 'calibrated')
+  const mGem = normGem.members[0]
+  assert.equal(mGem.effective_cap_source, 'calibrated')
+  assert.equal(mGem.effective_cap_usd, 326.67)
+  assert.equal(mGem.reference_cap_usd, 2400)
+  assert.ok(Math.abs(mGem.effective_used_pct - 30.0) < 0.05)
+
+  // 3. resolvePoolQuotaDisplay (remaining / used / warn / over)
+  const gDisp = resolvePoolQuotaDisplay(mAll.pool_quotas.gemini, 'remaining', 'gemini')
+  assert.equal(gDisp.label, 'Gemini 实测剩余')
+  assert.equal(gDisp.valueText, '剩 70.0%')
+  assert.equal(gDisp.tone, 'gemini')
+  const cDisp = resolvePoolQuotaDisplay(mAll.pool_quotas.claude_gpt, 'remaining', 'claude_gpt')
+  assert.equal(cDisp.label, 'Claude 参考剩余')
+  assert.equal(cDisp.valueText, '剩 100.0%')
+  assert.equal(cDisp.tone, 'claude')
+
+  const gUsed = resolvePoolQuotaDisplay(mAll.pool_quotas.gemini, 'used', 'gemini')
+  assert.equal(gUsed.label, 'Gemini 实测已用')
+  assert.equal(gUsed.valueText, '用 30.0%')
+
+  const gWarn = resolvePoolQuotaDisplay({ ...mAll.pool_quotas.gemini, used_pct: 80, status: 'warn' }, 'remaining', 'gemini')
+  assert.equal(gWarn.tone, 'warn')
+  const gOver = resolvePoolQuotaDisplay({ ...mAll.pool_quotas.gemini, spent_usd: 359.34, used_pct: 110, status: 'critical' }, 'remaining', 'gemini')
+  assert.equal(gOver.tone, 'over')
+  assert.equal(gOver.isOver, true)
+  assert.equal(gOver.barWidthPct, 0)
+  assert.equal(gOver.valueText, '超 +10.0%')
+
+  // 4. Rendered dashboard HTML contains independent pools and NEVER mixed 74.0% or $377
+  const snap: WorkerStatusSnapshot = {
+    settings: { ...DEFAULT_SETTINGS, serverUrl: 'https://quota.example.com', carpoolCode: 'AGYS-ABCD-2345-WXYZ', email: 'alice@gmail.com' },
+    connection: {
+      status: 'connected',
+      error: '',
+      serverUrl: 'https://quota.example.com',
+      carpoolName: '家庭组',
+      memberName: 'Alice',
+      memberEmail: 'alice@gmail.com',
+      memberRole: 'captain',
+      tokenPrefix: 'agys_dev_123...',
+      strictAccountMatch: true,
+      paused: false,
+      lastScanAt: '',
+      lastSyncAt: '',
+      lastDashboardAt: ''
+    },
+    detectedAccount: { masked: 'al***@gmail.com', source: 'orca_log', matchStatus: 'matched' },
+    stats: { filesDiscovered: 1, pendingUsage: 0, syncedUsageTotal: 42, filteredCount: 0 },
+    dashboard: normAll as any,
+    dashboardWindow: '7d',
+    dashboardPool: 'all',
+    displayMode: 'remaining',
+    dashboardError: ''
+  }
+  const html = renderDashboardArea(snap)
+  assert.ok(html.includes('Gemini 实测剩余'), 'expected Gemini 实测剩余 in rendered HTML')
+  assert.ok(html.includes('70.0%'), 'expected 70.0% in rendered HTML')
+  assert.ok(html.includes('Claude 参考剩余'), 'expected Claude 参考剩余 in rendered HTML')
+  assert.ok(html.includes('100.0%'), 'expected 100.0% in rendered HTML')
+  assert.ok(!html.includes('74.0%'), 'must NOT contain mixed 74.0%')
+  assert.ok(!html.includes('$377'), 'must NOT contain mixed $377')
+
+  // 5. cap_usd: 0 边界兜底：无 NaN/Infinity，且回退 q.used_pct
+  const zeroCapFixture = {
+    ...liveFixture,
+    members: [
+      {
+        ...liveFixture.members[0],
+        quotas: [
+          { pool: 'gemini', window_key: '7d', quota_pct: 100, cap_usd: 0, spent_usd: 10, used_pct: 42.5, status: 'ok' },
+          { pool: 'claude_gpt', window_key: '7d', quota_pct: 100, cap_usd: 0, spent_usd: 0, used_pct: 0, status: 'ok' }
+        ]
+      }
+    ]
+  }
+  const normZero = normalizeDashboardDTO(zeroCapFixture, '7d', 'all') as Record<string, any>
+  const gZero = normZero.members[0].pool_quotas.gemini
+  const cZero = normZero.members[0].pool_quotas.claude_gpt
+  assert.equal(Number.isFinite(gZero.used_pct), true)
+  assert.equal(Number.isFinite(gZero.remaining_pct), true)
+  assert.equal(Number.isFinite(gZero.remaining_usd), true)
+  assert.equal(gZero.used_pct, 42.5)
+  assert.equal(gZero.remaining_pct, 57.5)
+  assert.equal(gZero.remaining_usd, 0)
+  assert.equal(Number.isFinite(cZero.used_pct), true)
+  assert.equal(cZero.used_pct, 0)
+  assert.equal(cZero.remaining_pct, 100)
 })

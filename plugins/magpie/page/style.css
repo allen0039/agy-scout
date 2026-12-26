@@ -1018,6 +1018,12 @@ code {
   gap: 5px;
 }
 
+.dual-pool-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .progress-meta {
   display: flex;
   align-items: center;

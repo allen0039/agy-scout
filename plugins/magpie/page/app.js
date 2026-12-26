@@ -951,8 +951,71 @@
     return '';
   }
 
-  function renderMemberCard(m, displayMode = state.displayMode) {
+  function resolveMemberPoolDisplay(pq, displayMode = DISPLAY_MODE_REMAINING, poolKey = pq?.pool) {
+    const mode = normalizeDisplayMode(displayMode);
+    const isRemaining = mode === DISPLAY_MODE_REMAINING;
+    const isCalibrated = pq?.cap_source === 'calibrated';
+    const capUsd = Number(pq?.cap_usd || 0);
+    const spentUsd = Number(pq?.spent_usd || 0);
+    const usedPct = Number.isFinite(Number(pq?.used_pct))
+      ? Number(pq.used_pct)
+      : capUsd > 0
+        ? (spentUsd / capUsd) * 100
+        : 0;
+    const isOver = usedPct >= 100;
+    const overPct = Math.max(0, usedPct - 100);
+    const remainingPct = isOver ? 0 : Math.min(100, Math.max(0, 100 - usedPct));
+    const remainingUsd = Math.max(0, capUsd - spentUsd);
+    const status = usedPct >= 95 || pq?.status === 'critical' || pq?.status === 'over'
+      ? 'over'
+      : usedPct >= 75 || pq?.status === 'warn'
+        ? 'warn'
+        : 'ok';
+    const defaultFillCls = poolKey === 'claude_gpt' ? 'fill-claude' : 'fill-gemini';
+    const fillCls = status === 'over' ? 'fill-danger' : status === 'warn' ? 'fill-warn' : defaultFillCls;
+    const barWidthPct = isRemaining ? (isOver ? 0 : remainingPct) : Math.min(100, Math.max(0, usedPct));
+    const poolName = poolKey === 'claude_gpt' ? 'Claude' : 'Gemini';
+    const label = `${poolName} ${isCalibrated ? '实测' : '参考'}${isRemaining ? '剩余额度' : '额度进度'}`;
+    let badgeHTML = '';
+    if (isRemaining) {
+      if (isOver) {
+        badgeHTML = `<span class="badge badge-danger num">已超额 +${fmtPct(overPct)}</span>`;
+      } else if (status === 'over') {
+        badgeHTML = `<span class="badge badge-danger num">告急 · 剩 ${fmtPct(remainingPct)}</span>`;
+      } else if (status === 'warn') {
+        badgeHTML = `<span class="badge badge-warn num">偏低 · 剩 ${fmtPct(remainingPct)}</span>`;
+      } else {
+        badgeHTML = `<span class="badge badge-ok num">剩 ${fmtPct(remainingPct)} · ${fmtUSD(remainingUsd)}</span>`;
+      }
+    } else {
+      badgeHTML = renderQuotaStatusBadge(status, usedPct);
+    }
+    return {
+      isRemaining,
+      isCalibrated,
+      isOver,
+      overPct,
+      usedPct,
+      remainingPct,
+      remainingUsd,
+      capUsd,
+      spentUsd,
+      status,
+      fillCls,
+      barWidthPct,
+      label,
+      badgeHTML,
+    };
+  }
+
+  function renderMemberCard(m, displayMode = state.displayMode, poolOverride = state.pool, windowOverride = state.window) {
     const dm = resolveMemberDisplayMetrics(m, displayMode);
+    const activePool = poolOverride ?? state.pool;
+    const activeWindow = windowOverride ?? state.window;
+    const dualPools =
+      activePool === 'all' && activeWindow !== 'today' && m?.pool_quotas?.gemini && m?.pool_quotas?.claude_gpt
+        ? m.pool_quotas
+        : null;
     const teamShareWidth = Math.min(100, Math.max(0, Number(m.team_share_pct || 0)));
     const rawBench = Number(m.share_pct);
     const hasBench = Number.isFinite(rawBench) && rawBench > 0;
@@ -960,7 +1023,78 @@
     const benchPct = hasBench ? Math.max(0, Math.min(100, rawBench)) : 0;
     const delta = benchVal > 0 ? Number(m.team_share_pct || 0) - benchVal : 0;
     const emailDisplay = m.email || m.email_mask || '';
-    const cardTone = dm.status === 'over' || dm.status === 'critical' ? 'is-danger' : (dm.status === 'warn' ? 'is-warn' : 'is-ok');
+    const rules = Array.isArray(m.rule_statuses) ? m.rule_statuses : [];
+
+    let capPrimaryHTML = '';
+    let personalProgressHTML = '';
+    let cardTone = 'is-ok';
+
+    if (dualPools) {
+      const g = dualPools.gemini;
+      const c = dualPools.claude_gpt;
+      const gDm = resolveMemberPoolDisplay(g, displayMode, 'gemini');
+      const cDm = resolveMemberPoolDisplay(c, displayMode, 'claude_gpt');
+      const capTooltip = `Gemini ${gDm.isCalibrated ? '实测' : '参考'}均摊 ${fmtUSD(g.cap_usd)}（参考 ${fmtUSD(g.reference_cap_usd ?? g.cap_usd)}） · Claude ${cDm.isCalibrated ? '实测' : '参考'}均摊 ${fmtUSD(c.cap_usd)}（参考 ${fmtUSD(c.reference_cap_usd ?? c.cap_usd)}）`;
+      capPrimaryHTML = `<div class="member-cap num" title="${escapeHTML(capTooltip)}">G ${gDm.isCalibrated ? '实测≈' : '参'}${fmtUSD(g.cap_usd)} · 3P ${cDm.isCalibrated ? '实测≈' : '参'}${fmtUSD(c.cap_usd)}</div>`;
+      personalProgressHTML = `
+      <div class="dual-pool-stack">
+        <div class="progress-wrap">
+          <div class="progress-meta">
+            <span>${gDm.label}</span>
+            ${gDm.badgeHTML}
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill ${gDm.fillCls}" style="width: ${gDm.barWidthPct}%"></div>
+          </div>
+        </div>
+        <div class="progress-wrap">
+          <div class="progress-meta">
+            <span>${cDm.label}</span>
+            ${cDm.badgeHTML}
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill ${cDm.fillCls}" style="width: ${cDm.barWidthPct}%"></div>
+          </div>
+        </div>
+      </div>`;
+      if (
+        gDm.status === 'over' ||
+        cDm.status === 'over' ||
+        m.quota_status === 'critical' ||
+        m.quota_status === 'over' ||
+        rules.some((r) => r.status === 'critical')
+      ) {
+        cardTone = 'is-danger';
+      } else if (
+        gDm.status === 'warn' ||
+        cDm.status === 'warn' ||
+        m.quota_status === 'warn' ||
+        rules.some((r) => r.status === 'warn')
+      ) {
+        cardTone = 'is-warn';
+      }
+    } else {
+      capPrimaryHTML = dm.isCalibrated
+        ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(dm.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(dm.referenceCapUsd)}</div>`
+        : `<div class="member-cap num">参考均摊 ${fmtUSD(dm.effectiveCapUsd)}</div>`;
+      personalProgressHTML = `
+      <div class="progress-wrap">
+        <div class="progress-meta">
+          <span>${dm.label}</span>
+          ${dm.badgeHTML}
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill ${dm.fillCls}" style="width: ${dm.barWidthPct}%"></div>
+        </div>
+      </div>`;
+      cardTone =
+        dm.status === 'over' || dm.status === 'critical' || rules.some((r) => r.status === 'critical')
+          ? 'is-danger'
+          : dm.status === 'warn' || rules.some((r) => r.status === 'warn')
+            ? 'is-warn'
+            : 'is-ok';
+    }
+
     const verdictHTML = benchVal > 0 && Number(m.team_share_pct || 0) > 0
       ? (delta > 5
           ? `<span class="badge ${delta >= 20 ? 'badge-danger' : 'badge-warn'} num">高于基准 +${delta.toFixed(1)}%</span>`
@@ -968,9 +1102,6 @@
             ? `<span class="badge badge-ok num">低于基准 ${delta.toFixed(1)}%</span>`
             : '<span class="badge badge-neutral">接近基准</span>')
       : '';
-    const capPrimaryHTML = dm.isCalibrated
-      ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(dm.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(dm.referenceCapUsd)}</div>`
-      : `<div class="member-cap num">参考均摊 ${fmtUSD(dm.effectiveCapUsd)}</div>`;
     const modelList = Array.isArray(m.models) ? m.models.slice(0, 6) : [];
     const modelTotal = modelList.reduce((acc, md) => acc + Number(md.cost_usd || md.spent_usd || 0), 0);
     const modelStripHTML = modelList.length > 0 && modelTotal > 0
@@ -1020,15 +1151,7 @@
         </div>
       </div>
 
-      <div class="progress-wrap">
-        <div class="progress-meta">
-          <span>${dm.label}</span>
-          ${dm.badgeHTML}
-        </div>
-        <div class="progress-track">
-          <div class="progress-fill ${dm.fillCls}" style="width: ${dm.barWidthPct}%"></div>
-        </div>
-      </div>
+      ${personalProgressHTML}
 
       <div class="progress-wrap">
         <div class="progress-meta">
@@ -1699,6 +1822,7 @@
     resolveMemberQuota,
     resolvePoolDisplayMetrics,
     resolveMemberDisplayMetrics,
+    resolveMemberPoolDisplay,
     renderMemberCard,
     formatPoolMetaSummary,
   };

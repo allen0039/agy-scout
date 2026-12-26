@@ -1,6 +1,6 @@
 // 面板与后台 Worker 共享的协议类型、配置默认值与规范化工具函数（纯跨环境实现，无 Node 依赖）。
 
-export const PLUGIN_VERSION = '0.1.1'
+export const PLUGIN_VERSION = '0.1.4'
 export const PANEL_ID = 'agy-scout'
 export const STATUS_BAR_ITEM_ID = 'agy-scout-status'
 
@@ -74,6 +74,21 @@ export interface ModelBreakdown {
   unconfigured: boolean
 }
 
+/** 单个成员在某个独立配额池上的校准/参考配额明细。 */
+export interface MemberPoolQuota {
+  pool: string
+  window_key: string
+  quota_pct: number
+  cap_usd: number
+  reference_cap_usd: number
+  cap_source: 'calibrated' | 'reference' | string
+  spent_usd: number
+  used_pct: number
+  remaining_pct: number
+  remaining_usd: number
+  status: 'ok' | 'warn' | 'critical' | string
+}
+
 /** 服务端看板单个成员进度卡片。 */
 export interface MemberCard {
   id: number
@@ -91,6 +106,7 @@ export interface MemberCard {
   effective_cap_source?: 'calibrated' | 'reference' | string
   effective_used_pct?: number
   reference_cap_usd?: number
+  pool_quotas?: Record<string, MemberPoolQuota>
   cost_usd: number
   team_share_pct: number
   quota_usage_pct: number

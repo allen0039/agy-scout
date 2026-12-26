@@ -11,6 +11,7 @@ import {
   type DashboardWindow,
   type DisplayMode,
   type MemberCard,
+  type MemberPoolQuota,
   type PluginSettings,
   type PoolSummary,
   type WorkerStatusSnapshot
@@ -253,6 +254,96 @@ export function resolveMemberDisplayState(
     displayValueText,
     selfFocusValueText,
     selfFocusLabelText
+  }
+}
+
+export interface ResolvedPoolQuotaDisplay {
+  isRemaining: boolean
+  isCalibrated: boolean
+  isOver: boolean
+  overPct: number
+  remainingPct: number
+  remainingUsd: number
+  usedPct: number
+  barWidthPct: number
+  tone: 'over' | 'warn' | 'gemini' | 'claude'
+  label: string
+  shortMetricLabel: string
+  valueText: string
+  focusValueText: string
+}
+
+/** 解析单个独立配额池（Gemini / Claude）在成员卡片与聚焦条上的展示状态。 */
+export function resolvePoolQuotaDisplay(
+  pq: MemberPoolQuota,
+  displayMode: DisplayMode = 'remaining',
+  poolKey: string = pq.pool
+): ResolvedPoolQuotaDisplay {
+  const isRemaining = normalizeDisplayMode(displayMode) === 'remaining'
+  const isCalibrated = pq.cap_source === 'calibrated'
+  const capUsd = Number.isFinite(pq.cap_usd) && pq.cap_usd > 0 ? pq.cap_usd : 0
+  const spentUsd = Number.isFinite(pq.spent_usd) && pq.spent_usd > 0 ? pq.spent_usd : 0
+  const usedPct = Number.isFinite(pq.used_pct)
+    ? pq.used_pct
+    : capUsd > 0
+      ? (spentUsd / capUsd) * 100
+      : 0
+  const isOver = usedPct >= 100
+  const overPct = Math.max(0, usedPct - 100)
+  const remainingPct = isOver ? 0 : clampProgressPct(100 - usedPct)
+  const remainingUsd = Math.max(0, capUsd - spentUsd)
+  const barWidthPct = isRemaining ? (isOver ? 0 : clampProgressPct(remainingPct)) : clampProgressPct(usedPct)
+  const tone: 'over' | 'warn' | 'gemini' | 'claude' =
+    usedPct >= 95 || pq.status === 'critical' || pq.status === 'over'
+      ? 'over'
+      : usedPct >= 75 || pq.status === 'warn'
+        ? 'warn'
+        : poolKey === 'claude_gpt'
+          ? 'claude'
+          : 'gemini'
+  const poolName = poolKey === 'claude_gpt' ? 'Claude' : 'Gemini'
+  const label = `${poolName} ${isCalibrated ? '实测' : '参考'}${isRemaining ? '剩余' : '已用'}`
+  const shortMetricLabel =
+    poolKey === 'claude_gpt'
+      ? isRemaining
+        ? isCalibrated
+          ? '3P 实测剩'
+          : '3P 剩'
+        : isCalibrated
+          ? '3P 实测用'
+          : '3P 已用'
+      : isRemaining
+        ? isCalibrated
+          ? 'G 实测剩'
+          : 'G 参考剩'
+        : isCalibrated
+          ? 'G 实测用'
+          : 'G 参考用'
+  const valueText = isRemaining
+    ? isOver
+      ? `超 +${formatPercent(overPct)}`
+      : `剩 ${formatPercent(remainingPct)}`
+    : `用 ${formatPercent(usedPct)}`
+  const focusValueText = isRemaining
+    ? isOver
+      ? `+${formatPercent(overPct)}`
+      : formatPercent(remainingPct)
+    : formatPercent(usedPct)
+
+  return {
+    isRemaining,
+    isCalibrated,
+    isOver,
+    overPct,
+    remainingPct,
+    remainingUsd,
+    usedPct,
+    barWidthPct,
+    tone,
+    label,
+    shortMetricLabel,
+    valueText,
+    focusValueText
   }
 }
 

@@ -21,8 +21,10 @@ export const PANEL_CSS = `
   --aq-self-border: #CBD2DF;
   --aq-gemini: #0284C7;
   --aq-gemini-2: #0D9488;
+  --aq-gemini-text: #0369A1;
   --aq-claude: #EA580C;
   --aq-claude-2: #B45309;
+  --aq-claude-text: #9A3412;
   --aq-claude-soft: rgba(234, 88, 12, 0.10);
   --aq-ok: #059669;
   --aq-ok-text: #036B4F;
@@ -65,8 +67,10 @@ html.dark {
   --aq-self-border: #313748;
   --aq-gemini: #38BDF8;
   --aq-gemini-2: #2DD4BF;
+  --aq-gemini-text: #7DD3FC;
   --aq-claude: #FB923C;
   --aq-claude-2: #FBBF24;
+  --aq-claude-text: #FDBA74;
   --aq-claude-soft: rgba(251, 146, 60, 0.14);
   --aq-ok: #34D399;
   --aq-ok-text: #6EE7B7;
@@ -882,6 +886,7 @@ button, input, select {
 /* Claude 独立紧凑副条 */
 .aq-subpool-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-top: 2px;
@@ -912,7 +917,23 @@ button, input, select {
   color: var(--aq-muted-fg);
   font-size: 10.5px;
   white-space: nowrap;
-  flex-shrink: 0;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 319px) {
+  .aq-subpool-bar-wrap {
+    display: none;
+  }
+}
+
+@container (max-width: 319px) {
+  .aq-subpool-bar-wrap {
+    display: none;
+  }
 }
 
 /* 极细发丝进度条 (3px–4px) */
@@ -940,6 +961,7 @@ button, input, select {
 }
 
 .aq-bar-fill.tone-ok { background: linear-gradient(90deg, var(--aq-gemini), var(--aq-gemini-2)); }
+.aq-bar-fill.tone-gemini { background: linear-gradient(90deg, var(--aq-gemini), var(--aq-gemini-2)); }
 .aq-bar-fill.tone-warn { background: var(--aq-warn); }
 .aq-bar-fill.tone-over { background: var(--aq-err); }
 .aq-bar-fill.tone-accent { background: var(--aq-accent); }
@@ -973,9 +995,10 @@ button, input, select {
 /* 我的本周配额聚焦卡（无刺眼蓝色渐变，仅发丝强边框区分） */
 .aq-self-focus {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   padding: 9px 12px;
   border-radius: 10px;
   background: var(--aq-self-bg);
@@ -1044,6 +1067,10 @@ button, input, select {
   flex-shrink: 0;
 }
 
+.aq-self-ratios.is-dual {
+  gap: 8px;
+}
+
 .aq-self-metric {
   display: flex;
   flex-direction: column;
@@ -1059,7 +1086,13 @@ button, input, select {
   line-height: 1.1;
 }
 
+.aq-self-ratios.is-dual .aq-self-pct {
+  font-size: 14px;
+}
+
 .aq-self-pct.tone-ok { color: var(--aq-ok-text); }
+.aq-self-pct.tone-gemini { color: var(--aq-gemini-text); }
+.aq-self-pct.tone-claude { color: var(--aq-claude-text); }
 .aq-self-pct.tone-warn { color: var(--aq-warn-text); }
 .aq-self-pct.tone-over { color: var(--aq-err-text); }
 .aq-self-pct.tone-accent { color: var(--aq-fg); }
@@ -1229,6 +1262,8 @@ button, input, select {
 }
 
 .aq-ratio-val.tone-ok { color: var(--aq-ok-text); }
+.aq-ratio-val.tone-gemini { color: var(--aq-gemini-text); }
+.aq-ratio-val.tone-claude { color: var(--aq-claude-text); }
 .aq-ratio-val.tone-warn { color: var(--aq-warn-text); }
 .aq-ratio-val.tone-over { color: var(--aq-err-text); }
 .aq-ratio-val.tone-accent { color: var(--aq-secondary-fg); }

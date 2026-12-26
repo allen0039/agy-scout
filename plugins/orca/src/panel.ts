@@ -20,6 +20,7 @@ import {
   POOL_OPTIONS,
   resolveMemberDisplayState,
   resolvePoolDisplayState,
+  resolvePoolQuotaDisplay,
   shouldAutoExpandConfig,
   validateCoreConfigForm,
   WINDOW_OPTIONS,
@@ -778,9 +779,10 @@ function renderSharedPoolHero(
   `
 }
 
-/** 紧贴共享池主卡下方的「我的本周配额」聚焦高亮条（个人指标随剩余/已用联动，占全队保持不变）。 */
-function renderSelfFocusStrip(
+/** 紧贴共享池主卡下方的「我的本周配额」聚焦高亮条（全部池且非今日时双池独立展示）。 */
+export function renderSelfFocusStrip(
   win: DashboardWindow,
+  pool: DashboardPool,
   members: MemberCard[],
   memberEmail: string,
   displayMode: DisplayMode
@@ -792,6 +794,56 @@ function renderSelfFocusStrip(
   if (!selfCard) return ''
 
   const q = resolveMemberDisplayState(selfCard, displayMode)
+  const dualG = selfCard.pool_quotas?.gemini
+  const dualC = selfCard.pool_quotas?.claude_gpt
+  if (pool === 'all' && win !== 'today' && dualG && dualC) {
+    const gDisp = resolvePoolQuotaDisplay(dualG, displayMode, 'gemini')
+    const cDisp = resolvePoolQuotaDisplay(dualC, displayMode, 'claude_gpt')
+    const capText = `G ${gDisp.isCalibrated ? '实测≈' : '参'}${formatUsdCompact(dualG.cap_usd)} · 3P ${cDisp.isCalibrated ? '实测≈' : '参'}${formatUsdCompact(dualC.cap_usd)}`
+    const capTitle = `Gemini ${gDisp.isCalibrated ? '实测' : '参考'}均摊 ${formatUsd(dualG.cap_usd)}（参考 ${formatUsd(dualG.reference_cap_usd)}） · Claude ${cDisp.isCalibrated ? '实测' : '参考'}均摊 ${formatUsd(dualC.cap_usd)}（参考 ${formatUsd(dualC.reference_cap_usd)}）`
+    const gTitle = gDisp.isRemaining
+      ? gDisp.isOver
+        ? `Gemini 已超出均摊额度 ${formatPercent(gDisp.overPct)}`
+        : `Gemini 剩余约 ${formatUsd(gDisp.remainingUsd)}（已用 ${formatPercent(gDisp.usedPct)}）`
+      : `Gemini 已用 ${formatUsd(dualG.spent_usd)} / ${formatUsd(dualG.cap_usd)}`
+    const cTitle = cDisp.isRemaining
+      ? cDisp.isOver
+        ? `Claude 已超出均摊额度 ${formatPercent(cDisp.overPct)}`
+        : `Claude 剩余约 ${formatUsd(cDisp.remainingUsd)}（已用 ${formatPercent(cDisp.usedPct)}）`
+      : `Claude 已用 ${formatUsd(dualC.spent_usd)} / ${formatUsd(dualC.cap_usd)}`
+
+    return `
+    <section class="aq-self-focus" aria-label="我的配额聚焦">
+      <div class="aq-self-left">
+        <div class="aq-self-kicker-row">
+          <span class="aq-self-kicker">${esc(formatSelfFocusTitle(win))}</span>
+          <span class="aq-self-name" title="${esc(selfCard.name)}">· ${esc(selfCard.name)}</span>
+        </div>
+        <div class="aq-self-money">
+          <span class="aq-self-cost aq-num">${esc(formatUsd(selfCard.cost_usd))}</span>
+          <span class="aq-self-cap aq-num" title="${esc(capTitle)}">${esc(capText)}</span>
+        </div>
+      </div>
+
+      <div class="aq-self-ratios is-dual">
+        <div class="aq-self-metric" title="${esc(gTitle)}">
+          <span class="aq-self-pct tone-${gDisp.tone} aq-num">${esc(gDisp.focusValueText)}</span>
+          <span class="aq-self-pct-label">${esc(gDisp.shortMetricLabel)}</span>
+        </div>
+        <div class="aq-self-metric" title="${esc(cTitle)}">
+          <span class="aq-self-pct tone-${cDisp.tone} aq-num">${esc(cDisp.focusValueText)}</span>
+          <span class="aq-self-pct-label">${esc(cDisp.shortMetricLabel)}</span>
+        </div>
+        <span class="aq-self-sep" aria-hidden="true"></span>
+        <div class="aq-self-metric" title="占全队比例：本人已用 ÷ 全车已报总和（均摊基准 ${esc(formatPercent(selfCard.share_pct))}）">
+          <span class="aq-self-pct tone-accent aq-num">${esc(formatPercent(q.teamSharePct))}</span>
+          <span class="aq-self-pct-label">占全队</span>
+        </div>
+      </div>
+    </section>
+  `
+  }
+
   const capText = q.isCalibrated
     ? `/ 个人可用 ≈ ${formatUsdCompact(q.effectiveCapUsd)}`
     : `/ 个人参考 ${formatUsdCompact(q.effectiveCapUsd)}`
@@ -832,30 +884,105 @@ function renderSelfFocusStrip(
   `
 }
 
-/** 清爽双列成员卡片：个人额度条联动剩余/已用，占全队已用（带均摊竖线）不受切换影响。 */
-function renderMemberCard(member: MemberCard, displayMode: DisplayMode): string {
+/** 清爽双列成员卡片：全部池且非今日时独立展示 Gemini 与 Claude 双池进度，占全队已用不受切换影响。 */
+export function renderMemberCard(
+  member: MemberCard,
+  displayMode: DisplayMode,
+  pool: DashboardPool = 'all',
+  win: DashboardWindow = '7d'
+): string {
   const q = resolveMemberDisplayState(member, displayMode)
   const hb = formatHeartbeatLabel(member.heartbeat_status)
   const teamBarW = clampProgressPct(q.teamSharePct)
-  const capShort = q.isRemaining
-    ? q.isOver
-      ? `超 ${formatUsd(member.cost_usd - q.effectiveCapUsd)}`
-      : `剩 ${formatUsdCompact(q.remainingUsd)}`
-    : q.isCalibrated
-      ? `均摊 ≈ ${formatUsdCompact(q.effectiveCapUsd)}`
-      : `均摊 ${formatUsdCompact(q.effectiveCapUsd)}`
-  const footTitle = q.isCalibrated
-    ? `实测满池均摊 ${formatUsd(q.effectiveCapUsd)} · 静态参考均摊 ${formatUsd(q.referenceCapUsd)}`
-    : `静态参考均摊 ${formatUsd(q.effectiveCapUsd)}`
+  const dualG = member.pool_quotas?.gemini
+  const dualC = member.pool_quotas?.claude_gpt
+  const isDual = pool === 'all' && win !== 'today' && Boolean(dualG && dualC)
 
   const rules = Array.isArray((member as unknown as Record<string, unknown>).rule_statuses)
     ? ((member as unknown as Record<string, unknown>).rule_statuses as Array<Record<string, unknown>>)
     : []
+
+  let personalBarsHtml = ''
+  let capShort = ''
+  let footTitle = ''
   let cardToneClass = 'card-ok'
-  if (q.tone === 'over' || member.quota_status === 'critical' || member.quota_status === 'over' || rules.some((r) => r.status === 'critical')) {
-    cardToneClass = 'card-over'
-  } else if (q.tone === 'warn' || member.quota_status === 'warn' || rules.some((r) => r.status === 'warn')) {
-    cardToneClass = 'card-warn'
+
+  if (isDual && dualG && dualC) {
+    const gDisp = resolvePoolQuotaDisplay(dualG, displayMode, 'gemini')
+    const cDisp = resolvePoolQuotaDisplay(dualC, displayMode, 'claude_gpt')
+    const gTooltip = `已用 ${formatUsd(dualG.spent_usd)} / ${gDisp.isCalibrated ? '实测≈' : '参考'}${formatUsd(dualG.cap_usd)} · 份额 ${formatPercent(dualG.quota_pct)}`
+    const cTooltip = `已用 ${formatUsd(dualC.spent_usd)} / ${cDisp.isCalibrated ? '实测≈' : '参考'}${formatUsd(dualC.cap_usd)} · 份额 ${formatPercent(dualC.quota_pct)}`
+
+    personalBarsHtml = `
+      <div class="aq-ratio-block" title="${esc(gTooltip)}">
+        <div class="aq-ratio-meta">
+          <span>${esc(gDisp.label)}</span>
+          <strong class="aq-ratio-val tone-${gDisp.tone} aq-num">${esc(gDisp.valueText)}</strong>
+        </div>
+        <div class="aq-bar-track aq-bar-thin">
+          <div class="aq-bar-fill tone-${gDisp.tone}" style="width: ${gDisp.barWidthPct}%"></div>
+        </div>
+      </div>
+
+      <div class="aq-ratio-block" title="${esc(cTooltip)}">
+        <div class="aq-ratio-meta">
+          <span>${esc(cDisp.label)}</span>
+          <strong class="aq-ratio-val tone-${cDisp.tone} aq-num">${esc(cDisp.valueText)}</strong>
+        </div>
+        <div class="aq-bar-track aq-bar-thin">
+          <div class="aq-bar-fill tone-${cDisp.tone}" style="width: ${cDisp.barWidthPct}%"></div>
+        </div>
+      </div>
+    `
+    capShort = gDisp.isRemaining
+      ? `G ${dualG.used_pct >= 100 ? '超 ' + formatUsd(dualG.spent_usd - dualG.cap_usd) : '剩 ' + formatUsdCompact(dualG.remaining_usd)} · 3P ${dualC.used_pct >= 100 ? '超 ' + formatUsd(dualC.spent_usd - dualC.cap_usd) : '剩 ' + formatUsdCompact(dualC.remaining_usd)}`
+      : `G ${formatUsdCompact(dualG.spent_usd)}/${formatUsdCompact(dualG.cap_usd)} · 3P ${formatUsdCompact(dualC.spent_usd)}/${formatUsdCompact(dualC.cap_usd)}`
+    footTitle = `${gTooltip} | ${cTooltip}`
+
+    if (
+      gDisp.tone === 'over' ||
+      cDisp.tone === 'over' ||
+      member.quota_status === 'critical' ||
+      member.quota_status === 'over' ||
+      rules.some((r) => r.status === 'critical')
+    ) {
+      cardToneClass = 'card-over'
+    } else if (
+      gDisp.tone === 'warn' ||
+      cDisp.tone === 'warn' ||
+      member.quota_status === 'warn' ||
+      rules.some((r) => r.status === 'warn')
+    ) {
+      cardToneClass = 'card-warn'
+    }
+  } else {
+    personalBarsHtml = `
+      <div class="aq-ratio-block">
+        <div class="aq-ratio-meta">
+          <span>${esc(q.displayLabel)}</span>
+          <strong class="aq-ratio-val tone-${q.tone} aq-num">${esc(q.displayValueText)}</strong>
+        </div>
+        <div class="aq-bar-track aq-bar-thin">
+          <div class="aq-bar-fill tone-${q.tone}" style="width: ${q.barWidthPct}%"></div>
+        </div>
+      </div>
+    `
+    capShort = q.isRemaining
+      ? q.isOver
+        ? `超 ${formatUsd(member.cost_usd - q.effectiveCapUsd)}`
+        : `剩 ${formatUsdCompact(q.remainingUsd)}`
+      : q.isCalibrated
+        ? `均摊 ≈ ${formatUsdCompact(q.effectiveCapUsd)}`
+        : `均摊 ${formatUsdCompact(q.effectiveCapUsd)}`
+    footTitle = q.isCalibrated
+      ? `实测满池均摊 ${formatUsd(q.effectiveCapUsd)} · 静态参考均摊 ${formatUsd(q.referenceCapUsd)}`
+      : `静态参考均摊 ${formatUsd(q.effectiveCapUsd)}`
+
+    if (q.tone === 'over' || member.quota_status === 'critical' || member.quota_status === 'over' || rules.some((r) => r.status === 'critical')) {
+      cardToneClass = 'card-over'
+    } else if (q.tone === 'warn' || member.quota_status === 'warn' || rules.some((r) => r.status === 'warn')) {
+      cardToneClass = 'card-warn'
+    }
   }
 
   return `
@@ -869,15 +996,7 @@ function renderMemberCard(member: MemberCard, displayMode: DisplayMode): string 
         <span class="aq-member-cost aq-num">${esc(formatUsd(member.cost_usd))}</span>
       </div>
 
-      <div class="aq-ratio-block">
-        <div class="aq-ratio-meta">
-          <span>${esc(q.displayLabel)}</span>
-          <strong class="aq-ratio-val tone-${q.tone} aq-num">${esc(q.displayValueText)}</strong>
-        </div>
-        <div class="aq-bar-track aq-bar-thin">
-          <div class="aq-bar-fill tone-${q.tone}" style="width: ${q.barWidthPct}%"></div>
-        </div>
-      </div>
+      ${personalBarsHtml}
 
       <div class="aq-ratio-block">
         <div class="aq-ratio-meta">
@@ -894,9 +1013,9 @@ function renderMemberCard(member: MemberCard, displayMode: DisplayMode): string 
         <span class="aq-member-foot-item" title="${esc(footTitle)}">${esc(capShort)}</span>
         <span class="aq-member-foot-item">${member.event_count ?? 0} 次</span>
       </div>
-      ${Array.isArray((member as unknown as Record<string, unknown>).rule_statuses) && ((member as unknown as Record<string, unknown>).rule_statuses as Array<Record<string, unknown>>).length > 0
+      ${rules.length > 0
         ? `<div class="aq-member-rules">
-          ${((member as unknown as Record<string, unknown>).rule_statuses as Array<Record<string, unknown>>).map((rs) => {
+          ${rules.map((rs) => {
             const pct = Math.max(0, Math.min(100, Number(rs.used_pct ?? 0)))
             const status = String(rs.status ?? 'ok')
             const tone = status === 'critical' ? 'tone-over' : (status === 'warn' ? 'tone-warn' : 'tone-ok')
@@ -912,7 +1031,7 @@ function renderMemberCard(member: MemberCard, displayMode: DisplayMode): string 
   `
 }
 
-function renderDashboardArea(snap: WorkerStatusSnapshot): string {
+export function renderDashboardArea(snap: WorkerStatusSnapshot): string {
   if (snap.connection.status === 'unconfigured') {
     return ''
   }
@@ -989,7 +1108,7 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
     ${snap.dashboardError ? `<div class="aq-alert-err">${esc(snap.dashboardError)}</div>` : ''}
 
     ${renderSharedPoolHero(pool, geminiPool, claudePool, enabledMembers, displayMode)}
-    ${renderSelfFocusStrip(win, members, snap.connection.memberEmail, displayMode)}
+    ${renderSelfFocusStrip(win, pool, members, snap.connection.memberEmail, displayMode)}
 
     <div class="aq-section-head">
       <span class="aq-section-title">全队成员（${members.length}）</span>
@@ -1015,7 +1134,7 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
     <div class="aq-member-list">
       ${
         members.length > 0
-          ? members.map((m) => renderMemberCard(m, displayMode)).join('')
+          ? members.map((m) => renderMemberCard(m, displayMode, pool, win)).join('')
           : '<div class="aq-card aq-empty">当前时间窗口暂无成员用量记录</div>'
       }
     </div>
