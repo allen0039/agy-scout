@@ -87,6 +87,8 @@ jobs:
     name: Build Binaries, Plugins & GitHub Release
     needs: calc-version
     runs-on: ubuntu-latest
+    outputs:
+      release_sha: ${{ steps.release.outputs.release_sha }}
     env:
       VERSION: ${{ needs.calc-version.outputs.version }}
       TAG: ${{ needs.calc-version.outputs.tag }}
@@ -102,6 +104,37 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Sync & test plugin manifest versions
+        run: |
+          set -euo pipefail
+          node -e "
+            const fs = require('fs');
+            const v = process.env.VERSION;
+            for (const mp of ['orca-plugin.json', 'package.json']) {
+              const j = JSON.parse(fs.readFileSync(mp, 'utf8'));
+              j.version = v;
+              fs.writeFileSync(mp, JSON.stringify(j, null, 2) + '\n');
+            }
+            const pp = 'plugins/orca/src/protocol.ts';
+            const src = fs.readFileSync(pp, 'utf8');
+            const re = /export const PLUGIN_VERSION = '[^']*'/;
+            if (!re.test(src)) {
+              throw new Error('Missing PLUGIN_VERSION declaration in protocol.ts');
+            }
+            const updated = src.replace(re, \"export const PLUGIN_VERSION = '\" + v + \"'\");
+            if (!updated.includes(\"export const PLUGIN_VERSION = '\" + v + \"'\")) {
+              throw new Error('Failed to stamp PLUGIN_VERSION in protocol.ts');
+            }
+            fs.writeFileSync(pp, updated);
+          "
+          node --test plugins/magpie/test/*.test.mjs
+          node --experimental-strip-types --test plugins/orca/src/*.test.ts
+          if [[ -n "$(git status --porcelain -- orca-plugin.json package.json plugins/orca/src/protocol.ts)" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- orca-plugin.json package.json plugins/orca/src/protocol.ts
+            git commit -m "chore(release): bump plugin manifests to ${TAG} [skip release]"
+          fi
       - name: Build 5 platform Go binaries
         run: VERSION="${VERSION}" OUT_DIR=dist bash scripts/build-release.sh
       - name: Package & verify Orca and Magpie plugins
@@ -180,12 +213,19 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: (cd dist && sha256sum agy-scout-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
       - name: Create annotated tag & GitHub Release
+        id: release
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          RELEASE_SHA="$(git rev-parse HEAD)"
+          echo "release_sha=${RELEASE_SHA}" >> "$GITHUB_OUTPUT"
           if ! git rev-parse "${TAG}" >/dev/null 2>&1; then
             git tag -a "${TAG}" -m "Release ${TAG}"
             git push origin "${TAG}"
+          fi
+          if [[ "${RELEASE_SHA}" != "${{ github.sha }}" ]]; then
+            git push origin HEAD:main || echo "::warning::origin/main advanced during release; tag ${TAG} still points to synced commit ${RELEASE_SHA}"
           fi
           gh release create "${TAG}" dist/agy-scout-* dist/SHA256SUMS.txt \
             --title "agy-scout ${TAG}" \
@@ -199,6 +239,8 @@ jobs:
       VERSION: ${{ needs.calc-version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.calc-version.outputs.tag }}
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -216,5 +258,5 @@ jobs:
             ghcr.io/allen0039/agy-scout:latest
           build-args: |
             VERSION=${{ needs.calc-version.outputs.version }}
-            COMMIT=${{ github.sha }}
+            COMMIT=${{ needs.build-and-release.outputs.release_sha }}
             BUILD_TIME=${{ github.event.head_commit.timestamp }}
