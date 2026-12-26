@@ -1109,6 +1109,52 @@ html, body {
   font-variant-numeric: tabular-nums;
 }
 
+/* Carpool Code Bar */
+.carpool-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.carpool-code-left {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.carpool-code-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.cp-code-value {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.carpool-code-actions {
+  flex-shrink: 0;
+}
+
+#cp-code-note {
+  margin: -4px 0 12px;
+}
+
 /* Forms & controls */
 .stack { display: flex; flex-direction: column; gap: 10px; }
 

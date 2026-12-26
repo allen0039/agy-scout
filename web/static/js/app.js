@@ -18,6 +18,13 @@
     overrides: [],
     carpools: [],
     currentCarpool: null,
+    revealedCode: null,
+    revealedCarpoolId: 0,
+    switchingCarpool: false,
+    codeGeneration: 0,
+    codeFetchController: null,
+    rotatingCode: false,
+    deletingCarpool: false,
   };
 
   function $(id) { return document.getElementById(id); }
@@ -91,9 +98,44 @@
     }
   }
 
+  function isCodeBarBusy() {
+    return Boolean(state.switchingCarpool || state.rotatingCode || state.deletingCarpool);
+  }
+
+  function invalidateCodeOperations() {
+    state.codeGeneration += 1;
+    state.revealedCode = null;
+    state.revealedCarpoolId = 0;
+    if (state.codeFetchController) {
+      try { state.codeFetchController.abort(); } catch (_) {}
+      state.codeFetchController = null;
+    }
+  }
+
+  function ensureCodeFetchSignal() {
+    if (!state.codeFetchController) {
+      state.codeFetchController = new AbortController();
+    }
+    return state.codeFetchController.signal;
+  }
+
+  function isStaleCodeOp(tok, codeGen, expectedCarpoolId) {
+    return (
+      isStaleToken(tok) ||
+      state.codeGeneration !== codeGen ||
+      isCodeBarBusy() ||
+      !state.currentCarpool ||
+      state.currentCarpool.id !== expectedCarpoolId
+    );
+  }
+
   function beginAuthTransition() {
     state.authGeneration += 1;
     state.carpoolGeneration += 1;
+    invalidateCodeOperations();
+    state.switchingCarpool = false;
+    state.rotatingCode = false;
+    state.deletingCarpool = false;
     if (state.fetchController) {
       try { state.fetchController.abort(); } catch (_) {}
     }
@@ -167,6 +209,11 @@
       const node = $(id);
       if (node) node.value = "";
     }
+    invalidateCodeOperations();
+    state.switchingCarpool = false;
+    state.rotatingCode = false;
+    state.deletingCarpool = false;
+    renderCarpoolCodeBar(null);
     const preset = $("tg-mute-preset");
     if (preset) preset.value = "";
     const sel = $("carpool-switcher");
@@ -288,6 +335,11 @@
       const id = Number(sel.value);
       if (!id) return;
       state.carpoolGeneration += 1;
+      invalidateCodeOperations();
+      state.rotatingCode = false;
+      state.deletingCarpool = false;
+      state.switchingCarpool = true;
+      renderCarpoolCodeBar(state.currentCarpool);
       rotateFetchController();
       const tok = currentTokens();
       closeModal();
@@ -302,10 +354,17 @@
         U.toast("切换车队失败: " + err.message);
       } finally {
         sel.disabled = false;
+        if (!isStaleToken(tok)) {
+          state.switchingCarpool = false;
+          if (state.currentCarpool) sel.value = String(state.currentCarpool.id);
+          renderCarpoolCodeBar(state.currentCarpool);
+        }
       }
     });
 
     $("carpool-settings-form").addEventListener("submit", saveCarpoolSettings);
+    $("btn-toggle-code").addEventListener("click", toggleRevealCarpoolCode);
+    $("btn-copy-code").addEventListener("click", copyCarpoolCode);
     $("btn-create-carpool").addEventListener("click", openCreateCarpoolModal);
     $("btn-rotate-code").addEventListener("click", rotateCarpoolCode);
     $("btn-toggle-lock").addEventListener("click", toggleCarpoolLock);
@@ -355,6 +414,7 @@
     if (state.currentCarpool) {
       $("carpool-badge").textContent = state.currentCarpool.name + " · 主控";
     }
+    renderCarpoolCodeBar(state.currentCarpool);
   }
 
   async function loadDashboard(tok = currentTokens()) {
@@ -807,11 +867,182 @@
     openModal("手动录入官方剩余百分比", form);
   }
 
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    const ta = document.createElement("textarea");
+    ta.value = String(text || "");
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (_) {
+      ok = false;
+    } finally {
+      document.body.removeChild(ta);
+    }
+    if (!ok) {
+      throw new Error("当前浏览器不支持自动复制，请点击「显示」后手动复制");
+    }
+    return true;
+  }
+
+  function renderCarpoolCodeBar(cp) {
+    const display = $("cp-code-display");
+    const toggleBtn = $("btn-toggle-code");
+    const copyBtn = $("btn-copy-code");
+    const note = $("cp-code-note");
+    if (!display || !toggleBtn || !copyBtn || !note) return;
+    if (!cp) {
+      display.textContent = "AGYS-****-****-****";
+      toggleBtn.disabled = true;
+      copyBtn.disabled = true;
+      toggleBtn.textContent = "显示";
+      note.classList.add("hidden");
+      note.textContent = "";
+      return;
+    }
+    const busy = isCodeBarBusy();
+    const isRevealed = Boolean(!busy && state.revealedCode && state.revealedCarpoolId === cp.id);
+    display.textContent = isRevealed ? state.revealedCode : (cp.code_hint || "AGYS-****-****-****");
+    if (cp.can_reveal_code === false) {
+      toggleBtn.disabled = true;
+      copyBtn.disabled = true;
+      toggleBtn.textContent = "显示";
+      note.textContent = "旧车队未保存可回显副本，点击「轮换拼车码」后即可随时查看与复制（已绑设备不受影响）";
+      note.classList.remove("hidden");
+    } else {
+      toggleBtn.disabled = busy;
+      copyBtn.disabled = busy;
+      toggleBtn.textContent = isRevealed ? "隐藏" : "显示";
+      note.classList.add("hidden");
+      note.textContent = "";
+    }
+  }
+
+  async function toggleRevealCarpoolCode() {
+    const cp = state.currentCarpool;
+    if (!cp || cp.can_reveal_code === false || isCodeBarBusy()) return;
+    if (state.revealedCode && state.revealedCarpoolId === cp.id) {
+      invalidateCodeOperations();
+      renderCarpoolCodeBar(cp);
+      return;
+    }
+    const tok = currentTokens();
+    const codeGen = state.codeGeneration;
+    const codeSignal = ensureCodeFetchSignal();
+    const btn = $("btn-toggle-code");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await scopedFetch("/api/carpool/reveal-code", { method: "POST", signal: codeSignal }, tok);
+      if (isStaleCodeOp(tok, codeGen, cp.id) || res.carpool_id !== cp.id) {
+        return;
+      }
+      state.revealedCode = res.carpool_code;
+      state.revealedCarpoolId = res.carpool_id;
+      renderCarpoolCodeBar(state.currentCarpool);
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (!isStaleCodeOp(tok, codeGen, cp.id)) U.toast("失败: " + err.message);
+    } finally {
+      if (!isStaleCodeOp(tok, codeGen, cp.id) && btn && state.currentCarpool.can_reveal_code !== false) {
+        btn.disabled = false;
+      }
+    }
+  }
+
+  async function copyCarpoolCode() {
+    const cp = state.currentCarpool;
+    if (!cp || cp.can_reveal_code === false || isCodeBarBusy()) return;
+    const tok = currentTokens();
+    const codeGen = state.codeGeneration;
+    const btn = $("btn-copy-code");
+    if (btn) btn.disabled = true;
+    try {
+      let code = null;
+      if (
+        state.revealedCode &&
+        state.revealedCarpoolId === cp.id &&
+        state.currentCarpool &&
+        state.currentCarpool.id === cp.id
+      ) {
+        code = state.revealedCode;
+      } else {
+        const res = await scopedFetch("/api/carpool/reveal-code", { method: "POST", signal: ensureCodeFetchSignal() }, tok);
+        if (isStaleCodeOp(tok, codeGen, cp.id) || res.carpool_id !== cp.id) {
+          return;
+        }
+        code = res.carpool_code;
+      }
+      if (isStaleCodeOp(tok, codeGen, cp.id)) {
+        return;
+      }
+      await copyTextToClipboard(code);
+      if (!isStaleCodeOp(tok, codeGen, cp.id)) U.toast("已复制拼车码");
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (!isStaleCodeOp(tok, codeGen, cp.id)) U.toast("失败: " + err.message);
+    } finally {
+      if (!isStaleCodeOp(tok, codeGen, cp.id) && btn && state.currentCarpool.can_reveal_code !== false) {
+        btn.disabled = false;
+      }
+    }
+  }
+
+  function openCarpoolCodeModal(title, hint, fullCode, noteText) {
+    let shown = false;
+    const codeEl = U.el("code", { class: "cp-code-value mono", text: hint || "AGYS-****-****-****" });
+    const toggleBtn = U.el("button", {
+      type: "button",
+      class: "btn sm ghost",
+      text: "显示",
+      onclick: () => {
+        shown = !shown;
+        codeEl.textContent = shown ? fullCode : (hint || "AGYS-****-****-****");
+        toggleBtn.textContent = shown ? "隐藏" : "显示";
+      },
+    });
+    const copyBtn = U.el("button", {
+      type: "button",
+      class: "btn sm primary",
+      text: "复制拼车码",
+      onclick: async () => {
+        try {
+          await copyTextToClipboard(fullCode);
+          U.toast("已复制拼车码");
+        } catch (err) {
+          U.toast("失败: " + err.message);
+        }
+      },
+    });
+    const body = U.el("div", { class: "stack" }, [
+      U.el("div", { class: "carpool-code-bar" }, [
+        U.el("div", { class: "carpool-code-left" }, [
+          U.el("span", { class: "carpool-code-label", text: "拼车码" }),
+          codeEl,
+        ]),
+        U.el("div", { class: "row carpool-code-actions" }, [toggleBtn, copyBtn]),
+      ]),
+      noteText ? U.el("p", { class: "hint", text: noteText }) : null,
+    ]);
+    openModal(title, body);
+  }
+
   async function loadMembersTab() {
     const tok = currentTokens();
     const s = await scopedFetch("/api/admin/settings", {}, tok);
     if (isStaleToken(tok)) return;
     state.currentCarpool = s.carpool;
+    renderCarpoolCodeBar(state.currentCarpool);
     $("cp-name").value = s.carpool.name;
     $("cp-max-seats").value = s.carpool.max_seats;
     $("cp-bound-accounts").value = s.carpool.bound_accounts || "";
@@ -881,7 +1112,12 @@
           closeModal();
           await loadCarpools(tok);
           if (isStaleToken(tok)) return;
-          openModal("车队已创建（请保存拼车码）", U.el("p", { text: "新拼车码：" + res.carpool_code }));
+          openCarpoolCodeModal(
+            "车队已创建",
+            (res.carpool && res.carpool.code_hint) || "AGYS-****-****-****",
+            res.carpool_code,
+            "关闭弹窗后仍可在「成员与设备 → 车队管理」中随时查看或复制。"
+          );
         } catch (err) { if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message); }
       },
     }, [
@@ -893,15 +1129,37 @@
   }
 
   async function rotateCarpoolCode() {
-    if (!confirm("轮换后旧拼车码将立即失效，确认继续？")) return;
+    if (isCodeBarBusy()) return;
+    if (!confirm("轮换后旧拼车码将立即失效（已绑定设备上报不受影响），确认继续？")) return;
+    invalidateCodeOperations();
+    state.rotatingCode = true;
+    const rotateBtn = $("btn-rotate-code");
+    if (rotateBtn) rotateBtn.disabled = true;
+    renderCarpoolCodeBar(state.currentCarpool);
     const tok = currentTokens();
     try {
       const res = await scopedFetch("/api/carpool/rotate-code", { method: "POST" }, tok);
       if (isStaleToken(tok)) return;
+      invalidateCodeOperations();
+      if (res.carpool) state.currentCarpool = res.carpool;
+      renderCarpoolCodeBar(state.currentCarpool);
       await loadCarpools(tok);
       if (isStaleToken(tok)) return;
-      openModal("新拼车码（仅展示一次）", U.el("p", { text: res.carpool_code }));
-    } catch (err) { if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message); }
+      openCarpoolCodeModal(
+        "已轮换拼车码",
+        (res.carpool && res.carpool.code_hint) || "AGYS-****-****-****",
+        res.carpool_code,
+        "旧拼车码已立即失效，已绑定的设备上报不受影响。"
+      );
+    } catch (err) {
+      if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message);
+    } finally {
+      if (rotateBtn) rotateBtn.disabled = false;
+      if (!isStaleToken(tok)) {
+        state.rotatingCode = false;
+        renderCarpoolCodeBar(state.currentCarpool);
+      }
+    }
   }
 
   async function toggleCarpoolLock() {
@@ -916,16 +1174,31 @@
   }
 
   async function deleteCurrentCarpool() {
-    if (!state.currentCarpool) return;
+    if (!state.currentCarpool || isCodeBarBusy()) return;
     if (!confirm("确定永久删除车队「" + state.currentCarpool.name + "」？")) return;
+    invalidateCodeOperations();
+    state.deletingCarpool = true;
+    const deleteBtn = $("btn-delete-carpool");
+    if (deleteBtn) deleteBtn.disabled = true;
+    renderCarpoolCodeBar(state.currentCarpool);
     const tok = currentTokens();
     try {
       await scopedFetch("/api/owner/carpools/" + state.currentCarpool.id, { method: "DELETE" }, tok);
       if (isStaleToken(tok)) return;
+      invalidateCodeOperations();
+      renderCarpoolCodeBar(null);
       await loadCarpools(tok);
       await loadMembersTab();
-      U.toast("已删除车队");
-    } catch (err) { if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message); }
+      if (!isStaleToken(tok)) U.toast("已删除车队");
+    } catch (err) {
+      if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message);
+    } finally {
+      if (deleteBtn) deleteBtn.disabled = false;
+      if (!isStaleToken(tok)) {
+        state.deletingCarpool = false;
+        renderCarpoolCodeBar(state.currentCarpool);
+      }
+    }
   }
 
   function openMemberModal(m) {

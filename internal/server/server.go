@@ -130,6 +130,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/admin/settings", s.requireOwner(s.handleAdminUpdateSettings))
 	s.mux.HandleFunc("POST /api/carpool/lock", s.requireOwner(s.handleCarpoolLock))
 	s.mux.HandleFunc("POST /api/carpool/rotate-code", s.requireOwner(s.handleCarpoolRotateCode))
+	s.mux.HandleFunc("POST /api/carpool/reveal-code", s.requireOwner(s.handleCarpoolRevealCode))
 
 	s.mux.HandleFunc("GET /api/admin/members", s.requireOwner(s.handleAdminListMembers))
 	s.mux.HandleFunc("POST /api/admin/members", s.requireOwner(s.handleAdminCreateMember))

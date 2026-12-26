@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"database/sql"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -272,5 +274,154 @@ func TestServerStoreBootstrapAndCarpoolIsolation(t *testing.T) {
 	}
 	if _, err := store.JoinCarpoolByCodeWithProof(unlockedCode, "carol@gmail.com", "Carol", "orca", "dev-new", "orca", "darwin", "0.1.1", "", newGrant); err != nil {
 		t.Fatalf("expected new grant from reset to succeed once, got %v", err)
+	}
+}
+
+func TestCarpoolCodeHintAndCrypto(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"AGYS-2TLT-4QQ4-42U5", "AGYS-2TLT-****-****"},
+		{"agys2tlt4qq442u5", "AGYS-2TLT-****-****"},
+		{"2tlt-4qq4-42u5", "AGYS-2TLT-****-****"},
+		{"bad", "AGYS-****-****-****"},
+	}
+	for _, tc := range cases {
+		if got := CarpoolCodeHint(tc.in); got != tc.want {
+			t.Fatalf("CarpoolCodeHint(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	plain := "AGYS-2TLT-4QQ4-42U5"
+	codeHash := HashSecret(plain)
+	key := DeriveCodeEncKey("test-secret-key")
+	wrongKey := DeriveCodeEncKey("other-secret-key")
+
+	enc, err := EncryptCarpoolCode(key, codeHash, plain)
+	if err != nil {
+		t.Fatalf("EncryptCarpoolCode: %v", err)
+	}
+	if !strings.HasPrefix(enc, "v1:") || strings.Contains(enc, plain) {
+		t.Fatalf("unexpected ciphertext: %q", enc)
+	}
+
+	got, err := DecryptCarpoolCode(key, codeHash, enc)
+	if err != nil || got != plain {
+		t.Fatalf("DecryptCarpoolCode got=%q err=%v, want %q", got, err, plain)
+	}
+	if _, err := DecryptCarpoolCode(wrongKey, codeHash, enc); err == nil {
+		t.Fatalf("expected error decrypting with wrong key")
+	}
+	if _, err := DecryptCarpoolCode(key, HashSecret("AGYS-AAAA-BBBB-CCCC"), enc); err == nil {
+		t.Fatalf("expected error decrypting with wrong AAD codeHash")
+	}
+}
+
+func TestCarpoolCodeRevealRotateAndEnvOverride(t *testing.T) {
+	t.Setenv("AGY_SCOUT_CODE_SECRET", "unit-test-code-secret-1")
+
+	store, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, plain, err := store.CreateCarpool("回显测试车队", 0)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	if !cp.CanRevealCode {
+		t.Fatalf("expected CanRevealCode=true on newly created carpool")
+	}
+	if cp.CodeHint != CarpoolCodeHint(plain) {
+		t.Fatalf("unexpected CodeHint: got %q want %q", cp.CodeHint, CarpoolCodeHint(plain))
+	}
+
+	got, gotCP, err := store.RevealCarpoolCode(cp.ID)
+	if err != nil || got != plain || !gotCP.CanRevealCode {
+		t.Fatalf("RevealCarpoolCode got=%q cp=%+v err=%v", got, gotCP, err)
+	}
+
+	newPlain, rotatedCP, err := store.RotateCarpoolCode(cp.ID)
+	if err != nil {
+		t.Fatalf("RotateCarpoolCode: %v", err)
+	}
+	if !rotatedCP.CanRevealCode || rotatedCP.CodeHint != CarpoolCodeHint(newPlain) {
+		t.Fatalf("unexpected rotated carpool: %+v", rotatedCP)
+	}
+	got2, _, err := store.RevealCarpoolCode(cp.ID)
+	if err != nil || got2 != newPlain {
+		t.Fatalf("RevealCarpoolCode after rotate got=%q err=%v want %q", got2, err, newPlain)
+	}
+
+	t.Setenv("AGY_SCOUT_CODE_SECRET", "different-secret-2")
+	if _, _, err := store.RevealCarpoolCode(cp.ID); err != ErrCarpoolCodeUnavailable {
+		t.Fatalf("expected ErrCarpoolCodeUnavailable on secret mismatch, got %v", err)
+	}
+}
+
+func TestMigrateV2ToV3CarpoolCodeEnc(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v2.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	setupSQL := `
+CREATE TABLE carpools (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	code_hash TEXT NOT NULL UNIQUE,
+	code_hint TEXT NOT NULL,
+	max_seats INTEGER NOT NULL DEFAULT 0,
+	locked INTEGER NOT NULL DEFAULT 0,
+	bound_accounts TEXT NOT NULL DEFAULT '',
+	strict_account_match INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+INSERT INTO carpools(name, code_hash, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at)
+VALUES('旧车队', '` + HashSecret("AGYS-2TLT-4QQ4-42U5") + `', 'AGYS-****-42U5', 0, 0, '', 1, '` + now + `', '` + now + `');
+PRAGMA user_version = 2;
+`
+	if _, err := rawDB.Exec(setupSQL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v2 db: %v", err)
+	}
+	_ = rawDB.Close()
+
+	store, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore migrate v2->v3: %v", err)
+	}
+	defer store.Close()
+
+	var userVer int
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 3 {
+		t.Fatalf("expected user_version=3, got %d (err=%v)", userVer, err)
+	}
+
+	cps, err := store.ListCarpools()
+	if err != nil || len(cps) != 1 {
+		t.Fatalf("expected 1 migrated carpool, got %+v err=%v", cps, err)
+	}
+	if cps[0].CanRevealCode {
+		t.Fatalf("expected legacy carpool CanRevealCode=false")
+	}
+	if _, _, err := store.RevealCarpoolCode(cps[0].ID); err != ErrCarpoolCodeUnavailable {
+		t.Fatalf("expected ErrCarpoolCodeUnavailable for legacy carpool, got %v", err)
+	}
+
+	newPlain, rotated, err := store.RotateCarpoolCode(cps[0].ID)
+	if err != nil {
+		t.Fatalf("RotateCarpoolCode after migration: %v", err)
+	}
+	if !rotated.CanRevealCode || rotated.CodeHint != CarpoolCodeHint(newPlain) {
+		t.Fatalf("unexpected rotated carpool after migration: %+v", rotated)
+	}
+	got, _, err := store.RevealCarpoolCode(cps[0].ID)
+	if err != nil || got != newPlain {
+		t.Fatalf("RevealCarpoolCode after migration rotate got=%q err=%v want %q", got, err, newPlain)
 	}
 }

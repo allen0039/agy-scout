@@ -109,6 +109,17 @@
                 <button type="button" id="btn-delete-carpool" class="btn sm danger">删除当前车队</button>
               </div>
             </div>
+            <div class="carpool-code-bar" id="carpool-code-bar">
+              <div class="carpool-code-left">
+                <span class="carpool-code-label">当前拼车码</span>
+                <code id="cp-code-display" class="cp-code-value mono">AGYS-****-****-****</code>
+              </div>
+              <div class="row carpool-code-actions">
+                <button type="button" id="btn-toggle-code" class="btn sm ghost">显示</button>
+                <button type="button" id="btn-copy-code" class="btn sm ghost">复制</button>
+              </div>
+            </div>
+            <p id="cp-code-note" class="hint hidden"></p>
             <form id="carpool-settings-form" class="form-grid">
               <label>车队名称 <input id="cp-name" required /></label>
               <label>人数上限 (0=不限) <input id="cp-max-seats" type="number" min="0" /></label>

@@ -177,6 +177,31 @@ func (s *Server) handleCarpoolRotateCode(w http.ResponseWriter, r *http.Request,
 	})
 }
 
+func (s *Server) handleCarpoolRevealCode(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	code, cp, err := s.store.RevealCarpoolCode(auth.CarpoolID)
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrCarpoolNotFound):
+			writeError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, storage.ErrCarpoolCodeUnavailable):
+			writeError(w, http.StatusConflict, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "获取拼车码失败")
+		}
+		return
+	}
+	if cp == nil {
+		writeError(w, http.StatusNotFound, storage.ErrCarpoolNotFound.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"carpool_id":   cp.ID,
+		"code_hint":    cp.CodeHint,
+		"carpool_code": code,
+	})
+}
+
 // --- Members & Devices ---
 
 func (s *Server) handleAdminListMembers(w http.ResponseWriter, r *http.Request, auth *AuthContext) {

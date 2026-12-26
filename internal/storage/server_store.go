@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -56,6 +58,7 @@ const (
 	sessionTTL        = 30 * 24 * time.Hour
 
 	settingOwnerKeyHash = "owner_key_hash"
+	settingCodeEncKey   = "carpool_code_enc_key"
 )
 
 var (
@@ -75,6 +78,7 @@ var (
 	ErrInvalidRuleConfig       = errors.New("规则阈值配置无效")
 	ErrEnrollmentProofRequired = errors.New("该邮箱已在车队中注册，重新绑定或新增设备需提供现有设备 Bearer 凭据或管理员签发的一次性 enroll_token")
 	ErrInvalidEnrollGrant      = errors.New("enroll_token 无效、已过期或已被使用")
+	ErrCarpoolCodeUnavailable  = errors.New("该车队未保存可回显拼车码，请点击「轮换拼车码」生成新码（已绑定设备不受影响）")
 )
 
 // Carpool 表示一个独立的多车队租户。
@@ -82,6 +86,7 @@ type Carpool struct {
 	ID                 int64  `json:"id"`
 	Name               string `json:"name"`
 	CodeHint           string `json:"code_hint"`
+	CanRevealCode      bool   `json:"can_reveal_code"`
 	MaxSeats           int    `json:"max_seats"`
 	Locked             bool   `json:"locked"`
 	BoundAccounts      string `json:"bound_accounts"`
@@ -355,6 +360,7 @@ CREATE TABLE IF NOT EXISTS carpools (
 	name TEXT NOT NULL,
 	code_hash TEXT NOT NULL UNIQUE,
 	code_hint TEXT NOT NULL,
+	code_enc TEXT NOT NULL DEFAULT '',
 	max_seats INTEGER NOT NULL DEFAULT 0,
 	locked INTEGER NOT NULL DEFAULT 0,
 	bound_accounts TEXT NOT NULL DEFAULT '',
@@ -574,6 +580,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_lookup ON alert_events(carpool_id, r
 	}
 	if userVer < 2 {
 		if err := s.migrateV0ToV2(); err != nil {
+			return err
+		}
+	}
+	if userVer < 3 {
+		if err := s.migrateV2ToV3(); err != nil {
 			return err
 		}
 	}
@@ -845,6 +856,144 @@ func (s *ServerStore) migrateV0ToV2() error {
 	return tx.Commit()
 }
 
+// migrateV2ToV3 为 carpools 表幂等添加 code_enc 列（默认空串兼容旧车队），并推进 PRAGMA user_version = 3。
+func (s *ServerStore) migrateV2ToV3() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	colRows, err := tx.QueryContext(ctx, `PRAGMA table_info(carpools)`)
+	if err != nil {
+		return err
+	}
+	hasCodeEnc := false
+	for colRows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := colRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = colRows.Close()
+			return err
+		}
+		if name == "code_enc" {
+			hasCodeEnc = true
+		}
+	}
+	colErr := colRows.Err()
+	_ = colRows.Close()
+	if colErr != nil {
+		return colErr
+	}
+
+	if !hasCodeEnc {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE carpools ADD COLUMN code_enc TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		return fkErr
+	}
+	if hasViolation {
+		return errors.New("v2->v3 迁移后外键完整性校验失败 (foreign_key_check)，已回滚")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 3`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *ServerStore) getOrInitCodeEncKey(ctx context.Context) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if env := strings.TrimSpace(os.Getenv("AGY_SCOUT_CODE_SECRET")); env != "" {
+		return DeriveCodeEncKey(env), nil
+	}
+	var hexKey string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, settingCodeEncKey).Scan(&hexKey)
+	if err == nil {
+		if key, decErr := hex.DecodeString(strings.TrimSpace(hexKey)); decErr == nil && len(key) == 32 {
+			return key, nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES(?, ?, ?)
+	`, settingCodeEncKey, hex.EncodeToString(buf), now); err != nil {
+		return nil, err
+	}
+
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, settingCodeEncKey).Scan(&hexKey); err != nil {
+		return nil, err
+	}
+	key, err := hex.DecodeString(strings.TrimSpace(hexKey))
+	if err != nil || len(key) != 32 {
+		return nil, errors.New("数据库中的拼车码加密密钥无效")
+	}
+	return key, nil
+}
+
+func (s *ServerStore) getOrInitCodeEncKeyTx(tx *sql.Tx) ([]byte, error) {
+	if env := strings.TrimSpace(os.Getenv("AGY_SCOUT_CODE_SECRET")); env != "" {
+		return DeriveCodeEncKey(env), nil
+	}
+	var hexKey string
+	err := tx.QueryRow(`SELECT value FROM settings WHERE key=?`, settingCodeEncKey).Scan(&hexKey)
+	if err == nil {
+		if key, decErr := hex.DecodeString(strings.TrimSpace(hexKey)); decErr == nil && len(key) == 32 {
+			return key, nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES(?, ?, ?)
+	`, settingCodeEncKey, hex.EncodeToString(buf), now); err != nil {
+		return nil, err
+	}
+
+	if err := tx.QueryRow(`SELECT value FROM settings WHERE key=?`, settingCodeEncKey).Scan(&hexKey); err != nil {
+		return nil, err
+	}
+	key, err := hex.DecodeString(strings.TrimSpace(hexKey))
+	if err != nil || len(key) != 32 {
+		return nil, errors.New("数据库中的拼车码加密密钥无效")
+	}
+	return key, nil
+}
+
 func validateMemberInCarpoolTx(tx *sql.Tx, carpoolID, memberID int64) error {
 	return validateMemberInCarpoolTxContext(context.Background(), tx, carpoolID, memberID)
 }
@@ -961,10 +1110,19 @@ func (s *ServerStore) CreateCarpool(name string, maxSeats int) (*Carpool, string
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	encKey, err := s.getOrInitCodeEncKeyTx(tx)
+	if err != nil {
+		return nil, "", err
+	}
+	codeEnc, err := EncryptCarpoolCode(encKey, codeHash, plainCode)
+	if err != nil {
+		return nil, "", err
+	}
+
 	res, err := tx.Exec(`
-		INSERT INTO carpools(name, code_hash, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at)
-		VALUES(?, ?, ?, ?, 0, '', 1, ?, ?)
-	`, name, codeHash, codeHint, maxSeats, now, now)
+		INSERT INTO carpools(name, code_hash, code_hint, code_enc, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, 0, '', 1, ?, ?)
+	`, name, codeHash, codeHint, codeEnc, maxSeats, now, now)
 	if err != nil {
 		return nil, "", err
 	}
@@ -984,6 +1142,7 @@ func (s *ServerStore) CreateCarpool(name string, maxSeats int) (*Carpool, string
 		ID:                 carpoolID,
 		Name:               name,
 		CodeHint:           codeHint,
+		CanRevealCode:      true,
 		MaxSeats:           maxSeats,
 		Locked:             false,
 		BoundAccounts:      "",
@@ -1076,12 +1235,13 @@ func seedCarpoolDefaultsTx(tx *sql.Tx, carpoolID int64, now string) error {
 
 func scanCarpool(sc interface{ Scan(dest ...any) error }) (*Carpool, error) {
 	var cp Carpool
-	var locked, strict int
-	if err := sc.Scan(&cp.ID, &cp.Name, &cp.CodeHint, &cp.MaxSeats, &locked, &cp.BoundAccounts, &strict, &cp.CreatedAt, &cp.UpdatedAt); err != nil {
+	var locked, strict, canReveal int
+	if err := sc.Scan(&cp.ID, &cp.Name, &cp.CodeHint, &cp.MaxSeats, &locked, &cp.BoundAccounts, &strict, &cp.CreatedAt, &cp.UpdatedAt, &canReveal); err != nil {
 		return nil, err
 	}
 	cp.Locked = locked == 1
 	cp.StrictAccountMatch = strict == 1
+	cp.CanRevealCode = canReveal == 1
 	return &cp, nil
 }
 
@@ -1094,7 +1254,8 @@ func (s *ServerStore) ListCarpoolsContext(ctx context.Context) ([]Carpool, error
 		ctx = context.Background()
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at
+		SELECT id, name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
+		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
 		FROM carpools ORDER BY id ASC
 	`)
 	if err != nil {
@@ -1121,7 +1282,8 @@ func (s *ServerStore) GetCarpoolByIDContext(ctx context.Context, id int64) (*Car
 		ctx = context.Background()
 	}
 	cp, err := scanCarpool(s.db.QueryRowContext(ctx, `
-		SELECT id, name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at
+		SELECT id, name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
+		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
 		FROM carpools WHERE id=?
 	`, id))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1137,7 +1299,8 @@ func (s *ServerStore) GetCarpoolByCode(rawCode string) (*Carpool, error) {
 	}
 	hash := HashSecret(norm)
 	cp, err := scanCarpool(s.db.QueryRow(`
-		SELECT id, name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at
+		SELECT id, name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
+		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
 		FROM carpools WHERE code_hash=?
 	`, hash))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1195,15 +1358,71 @@ func (s *ServerStore) RotateCarpoolCode(carpoolID int64) (string, *Carpool, erro
 		return "", nil, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.Exec(`UPDATE carpools SET code_hash=?, code_hint=?, updated_at=? WHERE id=?`, hash, hint, now, carpoolID)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	encKey, err := s.getOrInitCodeEncKeyTx(tx)
+	if err != nil {
+		return "", nil, err
+	}
+	codeEnc, err := EncryptCarpoolCode(encKey, hash, plain)
+	if err != nil {
+		return "", nil, err
+	}
+
+	res, err := tx.Exec(`UPDATE carpools SET code_hash=?, code_hint=?, code_enc=?, updated_at=? WHERE id=?`, hash, hint, codeEnc, now, carpoolID)
 	if err != nil {
 		return "", nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return "", nil, ErrCarpoolNotFound
 	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, err
+	}
 	cp, err := s.GetCarpoolByID(carpoolID)
-	return plain, cp, err
+	if err != nil {
+		return "", nil, err
+	}
+	if cp == nil {
+		return "", nil, ErrCarpoolNotFound
+	}
+	return plain, cp, nil
+}
+
+// RevealCarpoolCode 解密并返回指定车队保存的完整拼车码。
+func (s *ServerStore) RevealCarpoolCode(carpoolID int64) (string, *Carpool, error) {
+	var codeHash, codeEnc string
+	err := s.db.QueryRow(`SELECT code_hash, code_enc FROM carpools WHERE id=?`, carpoolID).Scan(&codeHash, &codeEnc)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, ErrCarpoolNotFound
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if strings.TrimSpace(codeEnc) == "" {
+		return "", nil, ErrCarpoolCodeUnavailable
+	}
+	encKey, err := s.getOrInitCodeEncKey(context.Background())
+	if err != nil {
+		return "", nil, err
+	}
+	plain, err := DecryptCarpoolCode(encKey, codeHash, codeEnc)
+	if err != nil {
+		return "", nil, ErrCarpoolCodeUnavailable
+	}
+	cp, err := s.GetCarpoolByID(carpoolID)
+	if err != nil {
+		return "", nil, err
+	}
+	if cp == nil {
+		return "", nil, ErrCarpoolNotFound
+	}
+	return plain, cp, nil
 }
 
 func (s *ServerStore) DeleteCarpool(carpoolID int64) error {
@@ -1555,7 +1774,8 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 	defer func() { _ = tx.Rollback() }()
 
 	cp, err := scanCarpool(tx.QueryRow(`
-		SELECT id, name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at
+		SELECT id, name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
+		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
 		FROM carpools WHERE code_hash=?
 	`, HashSecret(normCode)))
 	if errors.Is(err, sql.ErrNoRows) {

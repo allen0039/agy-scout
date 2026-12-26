@@ -2,9 +2,11 @@ package server
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -397,5 +399,133 @@ func TestDashboardTeamStatsAndPoolScopedTelemetry(t *testing.T) {
 	}
 	if len(dashGem.Members[0].TopModels) != 1 || dashGem.Members[0].TopModels[0].Pool != "gemini" || dashGem.Members[0].TopModels[0].SharePct != 100 {
 		t.Fatalf("unexpected top_models gemini: %+v", dashGem.Members[0].TopModels)
+	}
+}
+
+func TestCarpoolRevealCodeEndpoint(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "reveal.db")
+	store, err := storage.OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("agys_own_reveal_test")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	srv := New(store)
+
+	// 1. Unauthenticated -> 401
+	rUnauth := doJSONReq(srv, http.MethodPost, "/api/carpool/reveal-code", nil, nil, "")
+	if rUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated reveal-code expected 401, got %d", rUnauth.Code)
+	}
+
+	// 2. Viewer session -> 403
+	rEnter := doJSONReq(srv, http.MethodPost, "/api/carpool/enter", map[string]any{"code": boot.DefaultCarpoolCode}, nil, "")
+	var viewerCookie *http.Cookie
+	for _, c := range rEnter.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			viewerCookie = c
+		}
+	}
+	if viewerCookie == nil {
+		t.Fatalf("expected viewer cookie")
+	}
+	rViewer := doJSONReq(srv, http.MethodPost, "/api/carpool/reveal-code", nil, viewerCookie, "")
+	if rViewer.Code != http.StatusForbidden {
+		t.Fatalf("viewer reveal-code expected 403, got %d", rViewer.Code)
+	}
+
+	// 3. Owner login
+	rOwner := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "agys_own_reveal_test"}, nil, "")
+	var ownerCookie *http.Cookie
+	for _, c := range rOwner.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
+		}
+	}
+	if ownerCookie == nil {
+		t.Fatalf("expected owner cookie")
+	}
+
+	// 4. Cross-origin owner request -> 403
+	crossReq := httptest.NewRequest(http.MethodPost, "http://scout.local/api/carpool/reveal-code", nil)
+	crossReq.Header.Set("Origin", "https://evil.example")
+	crossReq.Header.Set("X-Requested-With", "agy-scout")
+	crossReq.AddCookie(ownerCookie)
+	crossRec := httptest.NewRecorder()
+	srv.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin owner reveal-code expected 403, got %d", crossRec.Code)
+	}
+
+	// 5. Same-origin owner request -> 200, no-store, exact code & AGYS-XXXX-****-**** hint
+	rReveal1 := doJSONReq(srv, http.MethodPost, "/api/carpool/reveal-code", nil, ownerCookie, "")
+	if rReveal1.Code != http.StatusOK {
+		t.Fatalf("owner reveal-code expected 200, got %d body=%s", rReveal1.Code, rReveal1.Body.String())
+	}
+	if !strings.Contains(rReveal1.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("expected no-store header on reveal-code")
+	}
+	var rev1 struct {
+		OK          bool   `json:"ok"`
+		CarpoolID   int64  `json:"carpool_id"`
+		CodeHint    string `json:"code_hint"`
+		CarpoolCode string `json:"carpool_code"`
+	}
+	if err := json.Unmarshal(rReveal1.Body.Bytes(), &rev1); err != nil {
+		t.Fatalf("decode reveal resp: %v", err)
+	}
+	if !rev1.OK || rev1.CarpoolCode != boot.DefaultCarpoolCode || !strings.HasSuffix(rev1.CodeHint, "-****-****") {
+		t.Fatalf("unexpected reveal response: %+v", rev1)
+	}
+
+	// 6. /api/owner/carpools and /api/dashboard must not leak plaintext carpool_code or code_enc
+	rList := doJSONReq(srv, http.MethodGet, "/api/owner/carpools", nil, ownerCookie, "")
+	if strings.Contains(rList.Body.String(), boot.DefaultCarpoolCode) || strings.Contains(rList.Body.String(), "code_enc") {
+		t.Fatalf("owner/carpools leaked carpool_code or code_enc")
+	}
+	rDash := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool=all", nil, ownerCookie, "")
+	if strings.Contains(rDash.Body.String(), boot.DefaultCarpoolCode) || strings.Contains(rDash.Body.String(), "code_enc") {
+		t.Fatalf("dashboard leaked carpool_code or code_enc")
+	}
+
+	// 7. Create second carpool, switch -> reveals carpool 2's code (tenant isolation)
+	rCp2 := doJSONReq(srv, http.MethodPost, "/api/owner/carpools", map[string]any{"name": "第二车队"}, ownerCookie, "")
+	var cp2Resp struct {
+		Carpool     storage.Carpool `json:"carpool"`
+		CarpoolCode string          `json:"carpool_code"`
+	}
+	if err := json.Unmarshal(rCp2.Body.Bytes(), &cp2Resp); err != nil {
+		t.Fatalf("decode create carpool 2: %v", err)
+	}
+	_ = doJSONReq(srv, http.MethodPost, "/api/owner/switch-carpool", map[string]any{"carpool_id": cp2Resp.Carpool.ID}, ownerCookie, "")
+	rReveal2 := doJSONReq(srv, http.MethodPost, "/api/carpool/reveal-code", nil, ownerCookie, "")
+	if rReveal2.Code != http.StatusOK {
+		t.Fatalf("carpool 2 reveal-code expected 200, got %d", rReveal2.Code)
+	}
+	var rev2 struct {
+		CarpoolID   int64  `json:"carpool_id"`
+		CarpoolCode string `json:"carpool_code"`
+	}
+	_ = json.Unmarshal(rReveal2.Body.Bytes(), &rev2)
+	if rev2.CarpoolID != cp2Resp.Carpool.ID || rev2.CarpoolCode != cp2Resp.CarpoolCode {
+		t.Fatalf("expected carpool 2 code %q, got %+v", cp2Resp.CarpoolCode, rev2)
+	}
+
+	// 8. Legacy carpool (code_enc='') -> 409 Conflict
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`UPDATE carpools SET code_enc='' WHERE id=?`, cp2Resp.Carpool.ID); err != nil {
+		t.Fatalf("clear code_enc: %v", err)
+	}
+	rLegacy := doJSONReq(srv, http.MethodPost, "/api/carpool/reveal-code", nil, ownerCookie, "")
+	if rLegacy.Code != http.StatusConflict {
+		t.Fatalf("legacy carpool reveal-code expected 409, got %d body=%s", rLegacy.Code, rLegacy.Body.String())
 	}
 }
