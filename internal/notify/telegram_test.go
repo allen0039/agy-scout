@@ -392,7 +392,7 @@ func TestTelegramHTMLFormattingFallbackAndEscaping(t *testing.T) {
 	if !strings.Contains(planDigest, "✦ <i>Ultra &lt;20x&gt; &amp; Family</i>") {
 		t.Fatalf("expected escaped plan_name in digest, got:\n%s", planDigest)
 	}
-	statusReply := n.HandleCommandText(ctx, "555:PLANTOK", "99", "private", "99", "/status")
+	statusReply = n.HandleCommandText(ctx, "555:PLANTOK", "99", "private", "99", "/status")
 	if !strings.Contains(statusReply, "✦ <i>Ultra &lt;20x&gt; &amp; Family</i>") {
 		t.Fatalf("expected escaped plan_name in /status reply, got:\n%s", statusReply)
 	}
