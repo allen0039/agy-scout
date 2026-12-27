@@ -1857,3 +1857,91 @@ test('fmtResetCountdown 覆盖 9 种边界且 formatPoolMetaSummary 同时展示
   assert.ok(meta.includes('重置 '), `expected 重置 keyword in: ${meta}`);
   assert.match(meta, /\(\d{2}\/\d{2} \d{2}:\d{2}\)/);
 });
+
+test('dashboard.html 包含插件版本徽章且 renderStatus 按 version 显隐并正确格式化', () => {
+  const pageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page');
+  const html = fs.readFileSync(path.join(pageDir, 'dashboard.html'), 'utf8');
+  assert.ok(
+    html.includes('id="plugin-version-badge"'),
+    'dashboard.html 必须包含 #plugin-version-badge',
+  );
+
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const el = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      value: '',
+      placeholder: '',
+      checked: false,
+      dataset: {},
+      className: '',
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+        },
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: () => {},
+      removeAttribute: () => {},
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+    };
+    return el;
+  };
+  const doc = {
+    readyState: 'loading',
+    addEventListener: () => {},
+    getElementById: (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    documentElement: { dataset: {}, style: { setProperty: () => {} } },
+  };
+  const appSource = fs.readFileSync(path.join(pageDir, 'app.js'), 'utf8');
+  const sandbox = {
+    document: doc,
+    window: { location: { origin: 'http://127.0.0.1:3498', href: 'http://127.0.0.1:3498/' } },
+    URL,
+    URLSearchParams,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Buffer,
+    TextDecoder,
+    globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+  assert.ok(helpers && typeof helpers.renderStatus === 'function');
+
+  helpers.renderStatus({ version: '0.1.8', configured: false, config: {}, auth: {}, runtime: {}, accountStatus: {}, syncStats: {}, sources: [] });
+  const badge = doc.getElementById('plugin-version-badge');
+  assert.equal(badge.textContent, 'v0.1.8');
+  assert.equal(badge.classList.contains('hidden'), false);
+
+  helpers.renderStatus({ version: 'v0.1.9', configured: false, config: {}, auth: {}, runtime: {}, accountStatus: {}, syncStats: {}, sources: [] });
+  assert.equal(badge.textContent, 'v0.1.9');
+  assert.equal(badge.classList.contains('hidden'), false);
+
+  helpers.renderStatus({ version: '', configured: false, config: {}, auth: {}, runtime: {}, accountStatus: {}, syncStats: {}, sources: [] });
+  assert.equal(badge.textContent, '');
+  assert.equal(badge.classList.contains('hidden'), true);
+});

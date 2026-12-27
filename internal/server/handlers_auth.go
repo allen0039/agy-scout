@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/allen0039/agy-scout/internal/storage"
+	"github.com/allen0039/agy-scout/internal/version"
 )
 
 func (s *Server) checkActionRateLimit(w http.ResponseWriter, r *http.Request, action string) (string, bool) {
@@ -237,11 +238,15 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if auth == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": false,
+			"version":       version.Version,
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
+		"version":       version.Version,
 		"role":          auth.Role,
 		"is_owner":      auth.IsOwner,
 		"carpool_id":    auth.CarpoolID,

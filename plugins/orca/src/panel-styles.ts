@@ -137,22 +137,30 @@ button, input, select {
   min-width: 0;
 }
 
-/* 极简 1 行顶栏 */
+/* 双行防挤压顶栏 */
 .aq-topbar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: 6px;
   padding: 2px 1px;
   min-width: 0;
 }
 
-.aq-brand-wrap {
+.aq-topbar-row-brand {
   display: flex;
   align-items: center;
-  gap: 7px;
+  justify-content: space-between;
+  gap: 8px;
   min-width: 0;
-  flex: 1;
+  width: 100%;
+}
+
+.aq-brand-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .aq-brand {
@@ -163,11 +171,40 @@ button, input, select {
   flex-shrink: 0;
 }
 
-.aq-header-actions {
+.aq-ver-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--aq-surface);
+  border: 1px solid var(--aq-border);
+  color: var(--aq-secondary-fg);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.aq-topbar-row-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.aq-topbar-row-actions .aq-btn-icon {
+  flex: 1 1 0;
+  height: 28px;
+  min-width: 0;
+  padding: 0 8px;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.aq-topbar-row-actions .aq-btn-icon.aq-btn-wide {
+  flex: 1.45 1 0;
 }
 
 /* 徽标 / 状态胶囊 */
@@ -183,8 +220,9 @@ button, input, select {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 170px;
+  max-width: min(190px, 55%);
   min-width: 0;
+  flex-shrink: 1;
 }
 
 .aq-pill-text {

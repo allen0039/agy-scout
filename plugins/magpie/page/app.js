@@ -651,6 +651,19 @@
       setActiveTab(resolveInitialTab(state.configured), { byUser: false });
     }
 
+    // 插件版本徽章
+    const verBadge = byId('plugin-version-badge');
+    if (verBadge) {
+      const rawVer = String(status?.version ?? '').trim();
+      if (rawVer) {
+        verBadge.textContent = `v${rawVer.replace(/^v/i, '')}`;
+        verBadge.classList.remove('hidden');
+      } else {
+        verBadge.textContent = '';
+        verBadge.classList.add('hidden');
+      }
+    }
+
     // 顶部车队徽章
     const carpoolPill = byId('carpool-pill');
     if (auth.carpoolName) {
@@ -1908,6 +1921,7 @@
     resolveMemberDisplayMetrics,
     resolveMemberPoolDisplay,
     renderMemberCard,
+    renderStatus,
     fmtResetCountdown,
     formatPoolMetaSummary,
   };

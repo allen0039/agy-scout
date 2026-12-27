@@ -19,6 +19,7 @@ import (
 	"github.com/allen0039/agy-scout/internal/pricing"
 	"github.com/allen0039/agy-scout/internal/scanner"
 	"github.com/allen0039/agy-scout/internal/storage"
+	"github.com/allen0039/agy-scout/internal/version"
 )
 
 const defaultTelegramAPIBase = "https://api.telegram.org"
@@ -207,7 +208,7 @@ func (n *Notifier) SendAlert(alert guard.PendingAlert) (sent bool, skipped bool,
 		return false, false, ctx.Err()
 	}
 
-	text := fmt.Sprintf("%s\n%s", alert.Title, alert.Message)
+	text := formatAlertHTML(alert, time.Now().In(n.loc))
 	var lastErr error
 	delivered := 0
 	for _, cid := range chats {
@@ -254,7 +255,18 @@ func (n *Notifier) SendTestMessage(ctx context.Context, carpoolID int64) error {
 	if cp != nil {
 		cpName = cp.Name
 	}
-	msg := fmt.Sprintf("[agy-scout] 车队「%s」Telegram 通知测试成功！\n时间: %s", cpName, time.Now().In(n.loc).Format("2006-01-02 15:04:05"))
+	ver := strings.TrimSpace(version.Version)
+	if ver == "" {
+		ver = "dev"
+	} else if !strings.HasPrefix(strings.ToLower(ver), "v") {
+		ver = "v" + ver
+	}
+	msg := fmt.Sprintf(
+		"✅ <b>AGY Scout · 通知测试成功</b>\n车队：<code>%s</code> · <code>%s</code>\n<blockquote>时间：<code>%s</code>\nTelegram Bot 通道与 HTML 排版校验已就绪。</blockquote>\n<i>💡 发送 /help 查看全部指令</i>",
+		tgEsc(cpName),
+		tgEsc(ver),
+		tgEsc(time.Now().In(n.loc).Format("2006-01-02 15:04:05")),
+	)
 	var lastErr error
 	sent := 0
 	for _, cid := range chats {
@@ -313,6 +325,7 @@ func (n *Notifier) SendDigest(ctx context.Context, carpoolID int64, manual bool)
 		ruleKey += ":manual"
 	}
 
+	plainText := tgSanitizeAlertLog(text)
 	var claimID int64
 	if !manual {
 		id, claimed, err := n.store.TryClaimAlertEventContext(ctx, storage.AlertEvent{
@@ -320,7 +333,7 @@ func (n *Notifier) SendDigest(ctx context.Context, carpoolID int64, manual bool)
 			RuleKey:    ruleKey,
 			Severity:   "info",
 			Title:      "每日汇总报告",
-			Message:    text,
+			Message:    plainText,
 			TargetChat: strings.Join(chats, ","),
 			SentAt:     nowUTC.Format(time.RFC3339Nano),
 		}, nowUTC.Add(-20*time.Hour))
@@ -368,7 +381,7 @@ func (n *Notifier) SendDigest(ctx context.Context, carpoolID int64, manual bool)
 			RuleKey:    ruleKey,
 			Severity:   "info",
 			Title:      "每日汇总报告",
-			Message:    text,
+			Message:    plainText,
 			TargetChat: strings.Join(sentChats, ","),
 			SentAt:     nowUTC.Format(time.RFC3339Nano),
 		})
@@ -389,26 +402,76 @@ func (n *Notifier) FormatDigestTextContext(ctx context.Context, carpoolID int64)
 	if err != nil {
 		return "", err
 	}
+	nowUTC := time.Now().UTC()
+	dateStr := nowUTC.In(n.loc).Format("2006-01-02")
+
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("【agy-scout 日报】%s (%s)\n", rep.Carpool.Name, time.Now().In(n.loc).Format("2006-01-02")))
-	for _, p := range rep.Pools {
-		name := pricing.PoolDisplayName(p.Pool)
-		if p.HasOfficialSnapshot {
-			b.WriteString(fmt.Sprintf("- %s 今日已用 $%.2f | 官方剩余 %.1f%%\n", name, p.SpentUSD, p.OfficialRemainingPct))
-		} else {
-			b.WriteString(fmt.Sprintf("- %s 今日已用 $%.2f | 参考额度 $%.2f\n", name, p.SpentUSD, p.EffectiveCapUSD))
+	b.WriteString(fmt.Sprintf("📊 <b>AGY Scout · 每日简报</b>\n车队：<code>%s</code> · %s\n", tgEsc(rep.Carpool.Name), dateStr))
+
+	b.WriteString("<blockquote>")
+	for i, p := range rep.Pools {
+		if i > 0 {
+			b.WriteString("\n")
 		}
+		poolDot := "🔵"
+		if p.Pool == pricing.PoolClaudeGPT {
+			poolDot = "🟠"
+		}
+		name := pricing.PoolDisplayName(p.Pool)
+		b.WriteString(fmt.Sprintf("%s <b>%s</b> · 今日 <code>$%.2f</code>\n", poolDot, tgEsc(name), p.SpentUSD))
+
+		weekP := p
+		if byWin, ok := rep.AllPoolSummaries[p.Pool]; ok {
+			if wp, ok2 := byWin["7d"]; ok2 {
+				weekP = wp
+			}
+		}
+		remPct := weekP.RemainingPct
+		pctLabel := "参考剩"
+		if weekP.HasOfficialSnapshot {
+			remPct = weekP.OfficialRemainingPct
+			pctLabel = "官方剩"
+		}
+		b.WriteString(fmt.Sprintf("   <code>%s</code> %s <b>%.1f%%</b>", tgProgressBar(remPct, 10), pctLabel, remPct))
+		if weekP.ResetTime != "" {
+			cd, abs := tgFormatCountdownCN(weekP.ResetTime, nowUTC, n.loc)
+			if abs != "" {
+				b.WriteString(fmt.Sprintf(" · %s (%s)", tgEsc(cd), tgEsc(abs)))
+			} else if cd != "" {
+				b.WriteString(fmt.Sprintf(" · %s", tgEsc(cd)))
+			}
+		}
+		b.WriteString("\n")
 	}
-	b.WriteString("\n成员今日消费排行:\n")
+	b.WriteString("</blockquote>\n")
+
+	totalToday := 0.0
+	for _, m := range rep.Members {
+		totalToday += m.TotalSpent
+	}
+	b.WriteString(fmt.Sprintf("\n🏆 <b>今日成员消费排行</b>（合计 <code>$%.2f</code>）\n", totalToday))
 	if len(rep.Members) == 0 {
-		b.WriteString("- 暂无成员\n")
+		b.WriteString("• 暂无成员用量记录\n")
 	}
 	for i, m := range rep.Members {
 		if i >= 10 {
 			break
 		}
-		b.WriteString(fmt.Sprintf("%d. %s: $%.2f (Gemini $%.2f / 3P $%.2f)\n", i+1, m.Member.Name, m.TotalSpent, m.GeminiSpent, m.ClaudeSpent))
+		share := 0.0
+		if totalToday > 0 {
+			share = (m.TotalSpent / totalToday) * 100.0
+		}
+		b.WriteString(fmt.Sprintf("%s <b>%s</b> · <code>$%.2f</code> (%.1f%%)\n   └ G <code>$%.2f</code> · 3P <code>$%.2f</code>\n",
+			tgRankMedal(i), tgEsc(m.Member.Name), m.TotalSpent, share, m.GeminiSpent, m.ClaudeSpent))
 	}
+	if len(rep.UnconfiguredModels) > 0 {
+		escaped := make([]string, 0, len(rep.UnconfiguredModels))
+		for _, m := range rep.UnconfiguredModels {
+			escaped = append(escaped, "<code>"+tgEsc(m)+"</code>")
+		}
+		b.WriteString("\n🧩 未定价模型：" + strings.Join(escaped, ", ") + "\n")
+	}
+	b.WriteString("\n<i>💡 发送 /status 查看实时水位 · /me 查看个人额度</i>")
 	return b.String(), nil
 }
 
@@ -443,27 +506,54 @@ func (n *Notifier) SendMessageContext(ctx context.Context, botToken, chatID, tex
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	status, rawBody, err := n.postSendMessage(ctx, botToken, chatID, text, "HTML")
+	if err != nil {
+		return err
+	}
+	if status == http.StatusOK {
+		return nil
+	}
+	if status == http.StatusBadRequest && strings.Contains(strings.ToLower(rawBody), "parse entities") {
+		plain := tgStripHTML(text)
+		status2, rawBody2, err2 := n.postSendMessage(ctx, botToken, chatID, plain, "")
+		if err2 != nil {
+			return err2
+		}
+		if status2 == http.StatusOK {
+			return nil
+		}
+		return redactTokenError(fmt.Errorf("Telegram API 错误 (%d): %s", status2, strings.TrimSpace(rawBody2)), botToken)
+	}
+	return redactTokenError(fmt.Errorf("Telegram API 错误 (%d): %s", status, strings.TrimSpace(rawBody)), botToken)
+}
+
+func (n *Notifier) postSendMessage(ctx context.Context, botToken, chatID, text, parseMode string) (int, string, error) {
 	url := fmt.Sprintf("%s/bot%s/sendMessage", n.apiBase, botToken)
-	body, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"chat_id":                  chatID,
 		"text":                     text,
 		"disable_web_page_preview": true,
-	})
+	}
+	if parseMode != "" {
+		payload["parse_mode"] = parseMode
+	}
+	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return redactTokenError(err, botToken)
+		return 0, "", redactTokenError(err, botToken)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := n.httpClient.Do(req)
 	if err != nil {
-		return redactTokenError(err, botToken)
+		return 0, "", redactTokenError(err, botToken)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return redactTokenError(fmt.Errorf("Telegram API 错误 (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw))), botToken)
+	if resp.StatusCode == http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return resp.StatusCode, "", nil
 	}
-	return nil
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, string(raw), nil
 }
 
 type tgUpdateResponse struct {
@@ -653,46 +743,70 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 	switch cmd {
 	case "/help", "/start":
 		return strings.Join([]string{
-			"agy-scout Telegram 指令：",
-			"/status [车队名] - 查看双池 5h/7d/30d 水位、重置倒计时与规则状态",
-			"/me [车队名] - 查看我绑定的个人配额与规则进度",
-			"/members [车队名] - 查看成员在线状态与设备数",
-			"/official <gemini|3p> <5h|7d> <0-100> [车队名] - 录入官方剩余%",
-			"/digest [车队名] - 获取今日汇总报告",
-			"/mute <30m|2h|24h|off> [车队名] - 管理员静音控制",
+			"📖 <b>AGY Scout · 指令手册</b>",
+			"<blockquote>",
+			"• <code>/status [车队名]</code> — 双池 5h/7d/30d 水位、重置倒计时与规则状态",
+			"• <code>/me [车队名]</code> — 查看个人绑定额度与规则进度",
+			"• <code>/members [车队名]</code> — 查看成员在线状态与设备数",
+			"• <code>/official &lt;gemini|3p&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code> — 录入官方剩余%",
+			"• <code>/digest [车队名]</code> — 获取今日汇总简报",
+			"• <code>/mute &lt;30m|2h|24h|off&gt; [车队名]</code> — 管理员静音控制",
+			"</blockquote>",
 		}, "\n")
 
 	case "/status":
 		cp, _, _, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "))
 		if errMsg != "" {
-			return errMsg
+			return tgEsc(errMsg)
 		}
 		rep, err := n.engine.EvaluateCarpoolContext(ctx, cp.ID, "7d")
 		if err != nil {
-			return "获取状态失败: " + err.Error()
+			return "获取状态失败: " + tgEsc(err.Error())
 		}
 		nowUTC := time.Now().UTC()
 		var b strings.Builder
-		b.WriteString(fmt.Sprintf("【%s】双池配额状态\n", cp.Name))
-		for _, pool := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
-			b.WriteString(fmt.Sprintf("▸ %s\n", pricing.PoolDisplayName(pool)))
+		b.WriteString(fmt.Sprintf("📈 <b>AGY Scout · 实时水位</b>\n车队：<code>%s</code>\n", tgEsc(cp.Name)))
+		b.WriteString("<blockquote>")
+		for idx, pool := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
+			if idx > 0 {
+				b.WriteString("\n")
+			}
+			poolDot := "🔵"
+			if pool == pricing.PoolClaudeGPT {
+				poolDot = "🟠"
+			}
+			b.WriteString(fmt.Sprintf("%s <b>%s</b>\n", poolDot, tgEsc(pricing.PoolDisplayName(pool))))
 			for _, wk := range []string{"5h", "7d", "30d"} {
 				p := rep.AllPoolSummaries[pool][wk]
-				line := fmt.Sprintf("  %s: $%.2f / $%.2f (%s)", wk, p.SpentUSD, p.EffectiveCapUSD, p.CapSource)
+				remPct := p.RemainingPct
 				if p.HasOfficialSnapshot {
-					line += fmt.Sprintf(" | 官方剩余 %.1f%%", p.OfficialRemainingPct)
+					remPct = p.OfficialRemainingPct
+				}
+				line := fmt.Sprintf("  <b>%s</b> <code>%s</code> <b>%.1f%%</b> · <code>$%.2f/$%.2f</code>",
+					tgEsc(wk), tgProgressBar(remPct, 8), remPct, p.SpentUSD, p.EffectiveCapUSD)
+				if p.HasOfficialSnapshot {
+					line += " (官方)"
 				}
 				if p.ResetTime != "" {
-					line += " | 重置:" + formatCountdownShort(p.ResetTime, nowUTC)
+					cd, abs := tgFormatCountdownCN(p.ResetTime, nowUTC, n.loc)
+					if abs != "" {
+						line += fmt.Sprintf("\n     ⏱ %s (%s)", tgEsc(cd), tgEsc(abs))
+					} else if cd != "" {
+						line += fmt.Sprintf("\n     ⏱ %s", tgEsc(cd))
+					}
 				}
 				b.WriteString(line + "\n")
 			}
 		}
-		b.WriteString("\n成员消耗与规则:\n")
+		b.WriteString("</blockquote>\n")
+		b.WriteString("\n👥 <b>成员消耗与规则</b>\n")
 		for _, m := range rep.Members {
-			b.WriteString(fmt.Sprintf("• %s (%s): $%.2f\n", m.Member.Name, memberOnlineLabel(m.Member.LastHeartbeatAt, nowUTC), m.TotalSpent))
+			b.WriteString(fmt.Sprintf("• <b>%s</b> (%s) · <code>$%.2f</code>\n",
+				tgEsc(m.Member.Name), tgOnlineBadge(m.Member.LastHeartbeatAt, nowUTC), m.TotalSpent))
 			for _, rs := range m.RuleStatuses {
-				b.WriteString(fmt.Sprintf("   - %s: %.1f%% [%s]\n", rs.Name, rs.UsedPct, rs.Status))
+				rIcon, _ := tgSeverityMeta(rs.Status)
+				b.WriteString(fmt.Sprintf("   └ %s %s: <code>%.1f%%</code> [%s]\n",
+					rIcon, tgEsc(rs.Name), rs.UsedPct, tgEsc(rs.Status)))
 			}
 		}
 		return b.String()
@@ -700,24 +814,32 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 	case "/me":
 		cp, _, member, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "))
 		if errMsg != "" {
-			return errMsg
+			return tgEsc(errMsg)
 		}
 		if member == nil {
-			return "你的 Telegram ID (" + fromID + ") 尚未绑定到该车队的已启用成员。"
+			return "你的 Telegram ID (" + tgEsc(fromID) + ") 尚未绑定到该车队的已启用成员。"
 		}
 		rep, err := n.engine.EvaluateCarpoolContext(ctx, cp.ID, "7d")
 		if err != nil {
-			return "评估失败: " + err.Error()
+			return "评估失败: " + tgEsc(err.Error())
 		}
 		for _, me := range rep.Members {
 			if me.Member.ID == member.ID {
 				var b strings.Builder
-				b.WriteString(fmt.Sprintf("【%s】%s 个人额度\n", cp.Name, member.Name))
+				b.WriteString(fmt.Sprintf("👤 <b>%s · 个人额度</b>\n车队：<code>%s</code>\n", tgEsc(member.Name), tgEsc(cp.Name)))
+				b.WriteString("<blockquote>")
 				for _, q := range me.Quotas {
-					b.WriteString(fmt.Sprintf("- %s %s: $%.2f / $%.2f (%.1f%%)\n", pricing.PoolDisplayName(q.Pool), q.WindowKey, q.SpentUSD, q.CapUSD, q.UsedPct))
+					b.WriteString(fmt.Sprintf("• <b>%s %s</b> · <code>$%.2f / $%.2f</code>\n   <code>%s</code> 已用 <b>%.1f%%</b>\n",
+						tgEsc(pricing.PoolDisplayName(q.Pool)), tgEsc(q.WindowKey), q.SpentUSD, q.CapUSD, tgProgressBar(q.UsedPct, 10), q.UsedPct))
 				}
-				for _, rs := range me.RuleStatuses {
-					b.WriteString(fmt.Sprintf("  规则「%s」: %.1f%% [%s]\n", rs.Name, rs.UsedPct, rs.Status))
+				b.WriteString("</blockquote>")
+				if len(me.RuleStatuses) > 0 {
+					b.WriteString("\n🛡️ <b>规则状态</b>\n")
+					for _, rs := range me.RuleStatuses {
+						rIcon, _ := tgSeverityMeta(rs.Status)
+						b.WriteString(fmt.Sprintf("• %s %s: <code>%.1f%%</code> [%s]\n",
+							rIcon, tgEsc(rs.Name), rs.UsedPct, tgEsc(rs.Status)))
+					}
 				}
 				return b.String()
 			}
@@ -727,24 +849,25 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 	case "/members":
 		cp, _, _, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "))
 		if errMsg != "" {
-			return errMsg
+			return tgEsc(errMsg)
 		}
 		members, err := n.store.ListMembersContext(ctx, cp.ID)
 		if err != nil {
-			return "读取成员失败: " + err.Error()
+			return "读取成员失败: " + tgEsc(err.Error())
 		}
 		nowUTC := time.Now().UTC()
 		var b strings.Builder
-		b.WriteString(fmt.Sprintf("【%s】成员列表 (%d)\n", cp.Name, len(members)))
+		b.WriteString(fmt.Sprintf("👥 <b>%s · 成员列表 (%d)</b>\n<blockquote>", tgEsc(cp.Name), len(members)))
 		for _, m := range members {
-			b.WriteString(fmt.Sprintf("- %s (%s) | %s | 设备:%d | 匹配:%s\n",
-				m.Name, m.Email, memberOnlineLabel(m.LastHeartbeatAt, nowUTC), m.DeviceCount, m.AccountMatchStatus))
+			b.WriteString(fmt.Sprintf("• <b>%s</b> (<code>%s</code>)\n   %s · 设备 %d · 匹配 %s\n",
+				tgEsc(m.Name), tgEsc(m.Email), tgOnlineBadge(m.LastHeartbeatAt, nowUTC), m.DeviceCount, tgEsc(m.AccountMatchStatus)))
 		}
+		b.WriteString("</blockquote>")
 		return b.String()
 
 	case "/official":
 		if len(args) < 3 {
-			return "用法: /official <gemini|3p> <5h|7d> <0-100> [车队名]"
+			return "用法: <code>/official &lt;gemini|3p&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code>"
 		}
 		poolArg := strings.ToLower(args[0])
 		winArg := strings.ToLower(args[1])
@@ -767,7 +890,7 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 		}
 		cp, cfg, member, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args[3:], " "))
 		if errMsg != "" {
-			return errMsg
+			return tgEsc(errMsg)
 		}
 		authorizedWriter := (chatID != "" && (chatID == strings.TrimSpace(cfg.AdminChatID) || chatID == strings.TrimSpace(cfg.GroupChatID))) ||
 			(isPrivate && member != nil && member.Enabled)
@@ -786,31 +909,32 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 			RemainingFraction: pct / 100.0,
 			ObservedAt:        time.Now().UTC().Format(time.RFC3339Nano),
 		}, storage.QuotaSourceTG, reporterID); err != nil {
-			return "写入快照失败: " + err.Error()
+			return "写入快照失败: " + tgEsc(err.Error())
 		}
 		if n.engine != nil {
 			n.engine.TriggerAsyncCheck(cp.ID)
 		}
-		return fmt.Sprintf("已录入【%s】%s 官方剩余 %.1f%%（来源: tg）并触发额度评估。", cp.Name, bucket, pct)
+		return fmt.Sprintf("✅ <b>已录入官方余量</b>\n车队：<code>%s</code>\n<blockquote>桶位：<code>%s</code>\n官方剩余：<b>%.1f%%</b> <code>%s</code>\n来源：<code>tg</code> · 已触发额度评估</blockquote>",
+			tgEsc(cp.Name), tgEsc(bucket), pct, tgProgressBar(pct, 10))
 
 	case "/digest":
 		cp, _, _, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "))
 		if errMsg != "" {
-			return errMsg
+			return tgEsc(errMsg)
 		}
 		txt, err := n.FormatDigestTextContext(ctx, cp.ID)
 		if err != nil {
-			return "生成日报失败: " + err.Error()
+			return "生成日报失败: " + tgEsc(err.Error())
 		}
 		return txt
 
 	case "/mute":
 		if len(args) < 1 {
-			return "用法: /mute <30m|2h|24h|off> [车队名]"
+			return "用法: <code>/mute &lt;30m|2h|24h|off&gt; [车队名]</code>"
 		}
 		cp, cfg, member, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args[1:], " "))
 		if errMsg != "" {
-			return errMsg
+			return tgEsc(errMsg)
 		}
 		isAdmin := (chatID != "" && chatID == strings.TrimSpace(cfg.AdminChatID)) ||
 			(fromID != "" && fromID == strings.TrimSpace(cfg.AdminChatID)) ||
@@ -826,9 +950,9 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 				return ""
 			}
 			if err := n.store.UpdateTelegramMutedUntilContext(ctx, cp.ID, ""); err != nil {
-				return "解除静音失败: " + err.Error()
+				return "解除静音失败: " + tgEsc(err.Error())
 			}
-			return fmt.Sprintf("已解除【%s】告警静音。", cp.Name)
+			return fmt.Sprintf("🔔 <b>已解除告警静音</b>\n车队：<code>%s</code>", tgEsc(cp.Name))
 		case "30m":
 			d = 30 * time.Minute
 		case "2h":
@@ -843,9 +967,10 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 		}
 		until := time.Now().UTC().Add(d)
 		if err := n.store.UpdateTelegramMutedUntilContext(ctx, cp.ID, until.Format(time.RFC3339)); err != nil {
-			return "保存静音配置失败: " + err.Error()
+			return "保存静音配置失败: " + tgEsc(err.Error())
 		}
-		return fmt.Sprintf("已将【%s】告警静音 %s（至 %s）。", cp.Name, durStr, until.In(n.loc).Format("01-02 15:04"))
+		return fmt.Sprintf("🔇 <b>已静音告警 %s</b>\n车队：<code>%s</code> · 至 <code>%s</code>",
+			tgEsc(durStr), tgEsc(cp.Name), tgEsc(until.In(n.loc).Format("01-02 15:04")))
 
 	default:
 		return "未知指令，发送 /help 查看可用命令。"
@@ -862,48 +987,6 @@ func (n *Notifier) handleCommand(ctx context.Context, botToken string, msg *tgMe
 	if reply != "" && ctx.Err() == nil {
 		_ = n.SendMessageContext(ctx, botToken, chatID, reply)
 	}
-}
-
-func memberOnlineLabel(lastHB string, nowUTC time.Time) string {
-	s := strings.TrimSpace(lastHB)
-	if s == "" {
-		return "never"
-	}
-	t, err := time.Parse(time.RFC3339Nano, s)
-	if err != nil {
-		t, err = time.Parse(time.RFC3339, s)
-		if err != nil {
-			return "never"
-		}
-	}
-	age := nowUTC.Sub(t.UTC())
-	if age < 0 || age <= 10*time.Minute {
-		return "online"
-	}
-	if age <= 2*time.Hour {
-		return "recent"
-	}
-	return "offline"
-}
-
-func formatCountdownShort(resetISO string, nowUTC time.Time) string {
-	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(resetISO))
-	if err != nil {
-		t, err = time.Parse(time.RFC3339, strings.TrimSpace(resetISO))
-		if err != nil {
-			return resetISO
-		}
-	}
-	diff := t.UTC().Sub(nowUTC)
-	if diff <= 0 {
-		return "即将重置"
-	}
-	h := int(diff.Hours())
-	m := int(diff.Minutes()) % 60
-	if h >= 24 {
-		return fmt.Sprintf("%dd%dh", h/24, h%24)
-	}
-	return fmt.Sprintf("%dh%dm", h, m)
 }
 
 func selectChats(cfg *storage.TelegramConfig, target string) []string {

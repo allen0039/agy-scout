@@ -33,6 +33,7 @@ import { PANEL_CSS } from './panel-styles.ts'
 import {
   DEFAULT_SETTINGS,
   formatOfficialQuotaSummary,
+  PLUGIN_VERSION,
   STORAGE_AUTH_KEY,
   STORAGE_PANEL_PREFS_KEY,
   type MemberCard,
@@ -1237,4 +1238,52 @@ test('formatResetCountdown 覆盖 9 种边界且 renderSharedPoolHero 输出双�
   )
   assert.ok(fallbackHtml.includes('实时校准'))
   assert.ok(!fallbackHtml.includes('aq-hero-reset-stack'))
+})
+
+test('renderTopBar 渲染版本徽标与防挤压双行顶栏结构', async () => {
+  const { renderTopBar } = await import('./panel.ts')
+  const snap: WorkerStatusSnapshot = {
+    settings: { ...DEFAULT_SETTINGS },
+    connection: {
+      status: 'connected',
+      error: '',
+      serverUrl: 'https://scout.example.com',
+      carpoolName: '默认拼车车队',
+      memberName: 'Alice',
+      memberEmail: 'alice@gmail.com',
+      memberRole: 'member',
+      tokenPrefix: 'agys_dev_1234...',
+      strictAccountMatch: true,
+      paused: false,
+      lastScanAt: '',
+      lastSyncAt: '',
+      lastDashboardAt: ''
+    },
+    detectedAccount: { masked: 'al***@gmail.com', source: 'orca_log', matchStatus: 'matched' },
+    stats: { filesDiscovered: 1, pendingUsage: 0, syncedUsageTotal: 5, filteredCount: 0 },
+    dashboard: null,
+    dashboardWindow: '7d',
+    dashboardPool: 'all',
+    dashboardError: ''
+  }
+
+  const html = renderTopBar(snap)
+  assert.ok(html.includes(`v${PLUGIN_VERSION}`), '必须渲染插件版本徽标')
+  assert.ok(html.includes('aq-ver-badge'), '必须包含 .aq-ver-badge 类')
+  assert.ok(html.includes('aq-topbar-row-brand'), '必须包含首行品牌容器')
+  assert.ok(html.includes('aq-topbar-row-actions'), '必须包含次行操作栏容器')
+  assert.ok(html.includes('aq-btn-wide'), '上传官方余量按钮必须使用 aq-btn-wide')
+  assert.ok(html.includes('默认拼车车队'), '必须渲染车队名')
+  assert.ok(PANEL_CSS.includes('.aq-topbar-row-brand'))
+  assert.ok(PANEL_CSS.includes('.aq-topbar-row-actions'))
+  assert.ok(PANEL_CSS.includes('.aq-ver-badge'))
+  assert.ok(PANEL_CSS.includes('.aq-btn-wide'))
+  assert.ok(PANEL_CSS.includes('max-width: min(190px, 55%)'))
+
+  const unconfHtml = renderTopBar({
+    ...snap,
+    connection: { ...snap.connection, status: 'unconfigured', carpoolName: '' }
+  })
+  assert.ok(unconfHtml.includes(`v${PLUGIN_VERSION}`))
+  assert.ok(!unconfHtml.includes('aq-btn-wide'), '未配置态不渲染上传官方余量按钮')
 })

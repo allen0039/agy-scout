@@ -3,6 +3,7 @@
   const U = window.ScoutUtils;
   const state = {
     auth: null,
+    serverVersion: "",
     authGeneration: 0,
     carpoolGeneration: 0,
     fetchController: null,
@@ -80,12 +81,33 @@
     applyTheme(next);
   }
 
+  function renderServerVersion(ver) {
+    const raw = typeof ver === "string" ? ver.trim() : "";
+    if (raw) {
+      state.serverVersion = raw;
+    }
+    const effective = state.serverVersion;
+    const text = effective ? (/^[vV]/.test(effective) ? effective : "v" + effective) : "";
+    for (const id of ["login-version-badge", "server-version-badge"]) {
+      const el = $(id);
+      if (!el) continue;
+      if (text) {
+        el.textContent = text;
+        el.classList.remove("hidden");
+      } else {
+        el.textContent = "";
+        el.classList.add("hidden");
+      }
+    }
+  }
+
   async function init() {
     state.themeMode = loadThemePreference();
     applyTheme(state.themeMode);
     bindEvents();
     try {
       const me = await U.api("/api/auth/me");
+      renderServerVersion(me && me.version);
       if (me.authenticated) {
         state.auth = me;
         state.currentCarpool = me.carpool;
@@ -274,6 +296,7 @@
           await U.api("/api/carpool/enter", { method: "POST", body: { code: val } });
         }
         const me = await U.api("/api/auth/me");
+        renderServerVersion(me && me.version);
         state.auth = me;
         state.currentCarpool = me.carpool;
         $("login-secret").value = "";

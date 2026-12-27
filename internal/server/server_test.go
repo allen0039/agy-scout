@@ -53,6 +53,22 @@ func TestSecurityAndAuthBoundaries(t *testing.T) {
 		t.Fatalf("bind-self should be removed, got %d", rBind.Code)
 	}
 
+	// 1b. GET /api/auth/me exposes non-empty version before login
+	rMeAnon := doJSONReq(srv, http.MethodGet, "/api/auth/me", nil, nil, "")
+	if rMeAnon.Code != http.StatusOK {
+		t.Fatalf("me (unauthenticated) expected 200, got %d", rMeAnon.Code)
+	}
+	var meAnon struct {
+		Authenticated bool   `json:"authenticated"`
+		Version       string `json:"version"`
+	}
+	if err := json.Unmarshal(rMeAnon.Body.Bytes(), &meAnon); err != nil {
+		t.Fatalf("decode me anon: %v", err)
+	}
+	if meAnon.Authenticated || strings.TrimSpace(meAnon.Version) == "" {
+		t.Fatalf("expected unauthenticated with non-empty version, got %+v", meAnon)
+	}
+
 	// 2. Viewer session via carpool code is read-only & cannot call /api/admin/*
 	rEnter := doJSONReq(srv, http.MethodPost, "/api/carpool/enter", map[string]any{"code": boot.DefaultCarpoolCode}, nil, "")
 	if rEnter.Code != http.StatusOK {
@@ -66,6 +82,20 @@ func TestSecurityAndAuthBoundaries(t *testing.T) {
 	}
 	if viewerCookie == nil {
 		t.Fatalf("expected session cookie %s", sessionCookieName)
+	}
+	rMeAuth := doJSONReq(srv, http.MethodGet, "/api/auth/me", nil, viewerCookie, "")
+	if rMeAuth.Code != http.StatusOK {
+		t.Fatalf("me (authenticated) expected 200, got %d", rMeAuth.Code)
+	}
+	var meAuth struct {
+		Authenticated bool   `json:"authenticated"`
+		Version       string `json:"version"`
+	}
+	if err := json.Unmarshal(rMeAuth.Body.Bytes(), &meAuth); err != nil {
+		t.Fatalf("decode me auth: %v", err)
+	}
+	if !meAuth.Authenticated || strings.TrimSpace(meAuth.Version) == "" {
+		t.Fatalf("expected authenticated with non-empty version, got %+v", meAuth)
 	}
 	rDash := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=30d&pool=all", nil, viewerCookie, "")
 	if rDash.Code != http.StatusOK {

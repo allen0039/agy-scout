@@ -32,6 +32,7 @@ import {
   DEFAULT_SETTINGS,
   normalizeDisplayMode,
   normalizeEmail,
+  PLUGIN_VERSION,
   type DashboardPool,
   type DashboardWindow,
   type DisplayMode,
@@ -364,8 +365,8 @@ async function handleOpenWebDashboard(): Promise<void> {
   }
 }
 
-/** 极简 1 行顶栏：仅保留品牌 + 绿点车队胶囊 + 3 个紧凑操作按钮。 */
-function renderTopBar(snap: WorkerStatusSnapshot): string {
+/** 双行防挤压顶栏：首行品牌 + 版本徽标 + 车队状态胶囊，次行等比均衡操作按钮。 */
+export function renderTopBar(snap: WorkerStatusSnapshot): string {
   const conn = snap.connection
   const badge = formatConnectionBadge(conn.status, conn.paused)
   const pillLabel =
@@ -377,19 +378,22 @@ function renderTopBar(snap: WorkerStatusSnapshot): string {
 
   return `
     <header class="aq-topbar">
-      <div class="aq-brand-wrap">
-        <span class="aq-brand">AGY Scout</span>
+      <div class="aq-topbar-row-brand">
+        <div class="aq-brand-group">
+          <span class="aq-brand">AGY Scout</span>
+          <span class="aq-ver-badge aq-num" title="${esc(`插件版本 v${PLUGIN_VERSION}`)}">v${esc(PLUGIN_VERSION)}</span>
+        </div>
         <span class="aq-pill tone-${badge.tone}" title="${esc(pillTitle)}">
           <span class="aq-pill-dot"></span>
           <span class="aq-pill-text">${esc(pillLabel)}</span>
         </span>
       </div>
-      <div class="aq-header-actions">
+      <div class="aq-topbar-row-actions">
         ${
           conn.status !== 'unconfigured'
             ? `<button
                 type="button"
-                class="aq-btn-icon"
+                class="aq-btn-icon aq-btn-wide"
                 data-action="sync-official"
                 title="单次只读采集 agy usage --json 并上传官方剩余百分比与重置时间"
                 ${uiState.syncingOfficial ? 'disabled' : ''}
