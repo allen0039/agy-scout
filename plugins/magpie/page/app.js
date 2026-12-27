@@ -52,6 +52,7 @@
     formHydrated: false,
     hasCarpoolCode: false,
     refreshTimer: null,
+    countdownTimer: null,
     savingConfig: false,
     syncingOfficial: false,
     openingDashboard: false,
@@ -509,6 +510,28 @@
     if (Number.isNaN(d.getTime())) return '';
     const pad = (n) => String(n).padStart(2, '0');
     return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function fmtResetCountdown(iso, nowMs = Date.now()) {
+    if (!iso || !String(iso).trim()) return '';
+    const targetMs = Date.parse(iso);
+    if (Number.isNaN(targetMs)) return '';
+    const diffMs = targetMs - nowMs;
+    if (diffMs <= 0) return '即将重置';
+    if (diffMs < 60_000) return '不足1分钟后重置';
+    const totalMins = Math.floor(diffMs / 60_000);
+    const days = Math.floor(totalMins / 1440);
+    const hours = Math.floor((totalMins % 1440) / 60);
+    const mins = totalMins % 60;
+    let body = '';
+    if (days >= 1) {
+      body = hours > 0 ? `${days}天 ${hours}小时` : `${days}天`;
+    } else if (hours >= 1) {
+      body = mins > 0 ? `${hours}小时 ${mins}分钟` : `${hours}小时`;
+    } else {
+      body = `${mins}分钟`;
+    }
+    return `${body}后重置`;
   }
 
   function sourceLabel(src) {
@@ -1199,7 +1222,7 @@
   `;
   }
 
-  function formatPoolMetaSummary(poolData) {
+  function formatPoolMetaSummary(poolData, nowMs = Date.now()) {
     const p = poolData || {};
     const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined);
     const isLowSample = Boolean(p.implied_pool_low_sample);
@@ -1218,7 +1241,18 @@
         ? ` · 自 ${fmtResetShort(p.effective_cycle_start)} 起算`
         : '';
     const srcTxt = hasOfficial ? (p.quota_source === 'manual_official' ? ' · 手填' : ' · CLI') : '';
-    const resetTxt = hasOfficial && p.official_reset_at ? ` · 重置 ${fmtResetShort(p.official_reset_at)}` : '';
+    let resetTxt = '';
+    if (hasOfficial && p.official_reset_at) {
+      const cd = fmtResetCountdown(p.official_reset_at, nowMs);
+      const abs = fmtResetShort(p.official_reset_at);
+      if (cd && abs) {
+        resetTxt = ` · ${cd} (${abs})`;
+      } else if (abs) {
+        resetTxt = ` · 重置 ${abs}`;
+      } else if (cd) {
+        resetTxt = ` · ${cd}`;
+      }
+    }
     return `已报 ${fmtUSD(p.cost_usd)} · 参考 ${fmtUSD(refCap)} · ${impliedTxt}${cycleStartTxt}${resetTxt}${srcTxt}`;
   }
 
@@ -1783,17 +1817,67 @@
     }
   }
 
+  function refreshPoolMetaCountdowns() {
+    if (typeof document === 'undefined' || document.hidden || state.activeTab !== TAB_DASHBOARD) return;
+    if (!state.lastDashboardResp || !state.lastDashboardResp.configured) return;
+    const contentEl = byId('dashboard-content');
+    if (!contentEl || contentEl.classList.contains('hidden')) return;
+    const pools = state.lastDashboardResp.dashboard?.team?.pools;
+    if (!pools) return;
+    const updateOne = (poolData, metaId) => {
+      if (!poolData) return;
+      const metaEl = byId(metaId);
+      if (!metaEl) return;
+      const metaText = formatPoolMetaSummary(poolData);
+      metaEl.textContent = metaText;
+      metaEl.title = metaText;
+    };
+    updateOne(pools.gemini, 'pool-gemini-meta');
+    updateOne(pools.claude_gpt, 'pool-claude-meta');
+  }
+
+  function startTimers() {
+    if (!state.refreshTimer) {
+      state.refreshTimer = setInterval(() => {
+        if (!document.hidden) {
+          refreshAll().catch(() => {});
+        }
+      }, 20000);
+    }
+    if (!state.countdownTimer) {
+      state.countdownTimer = setInterval(refreshPoolMetaCountdowns, 60000);
+    }
+  }
+
+  function cleanupTimers() {
+    if (state.refreshTimer) {
+      clearInterval(state.refreshTimer);
+      state.refreshTimer = null;
+    }
+    if (state.countdownTimer) {
+      clearInterval(state.countdownTimer);
+      state.countdownTimer = null;
+    }
+  }
+
   function init() {
     state.displayMode = loadDisplayMode();
     applyHostTheme(window.location?.search || '', document);
     bindEvents();
     syncDisplayModeButtons(state.displayMode);
     refreshAll({ retryOnConnectError: true }).catch(() => {});
-    state.refreshTimer = setInterval(() => {
-      if (!document.hidden) {
-        refreshAll().catch(() => {});
+    startTimers();
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshPoolMetaCountdowns();
+    });
+    window.addEventListener('pageshow', (event) => {
+      if (event && event.persisted) {
+        startTimers();
+        refreshPoolMetaCountdowns();
       }
-    }, 20000);
+    });
+    window.addEventListener('pagehide', cleanupTimers);
+    window.addEventListener('beforeunload', cleanupTimers);
   }
 
   const exportedHelpers = {
@@ -1824,6 +1908,7 @@
     resolveMemberDisplayMetrics,
     resolveMemberPoolDisplay,
     renderMemberCard,
+    fmtResetCountdown,
     formatPoolMetaSummary,
   };
 

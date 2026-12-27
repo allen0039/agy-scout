@@ -449,6 +449,28 @@ export function formatResetShort(isoString?: string): string {
   return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+export function formatResetCountdown(isoString?: string, nowMs: number = Date.now()): string {
+  if (!isoString || !isoString.trim()) return ''
+  const targetMs = Date.parse(isoString)
+  if (Number.isNaN(targetMs)) return ''
+  const diffMs = targetMs - nowMs
+  if (diffMs <= 0) return '即将重置'
+  if (diffMs < 60_000) return '不足1分钟后重置'
+  const totalMins = Math.floor(diffMs / 60_000)
+  const days = Math.floor(totalMins / 1440)
+  const hours = Math.floor((totalMins % 1440) / 60)
+  const mins = totalMins % 60
+  let body = ''
+  if (days >= 1) {
+    body = hours > 0 ? `${days}天 ${hours}小时` : `${days}天`
+  } else if (hours >= 1) {
+    body = mins > 0 ? `${hours}小时 ${mins}分钟` : `${hours}小时`
+  } else {
+    body = `${mins}分钟`
+  }
+  return `${body}后重置`
+}
+
 /** 格式化池子卡片单行底部说明（兼容手动起算时间与 <5% 低样本保护，保持单行不撑高面板）。 */
 export function formatPoolFootLine(
   pool: PoolSummary | undefined,

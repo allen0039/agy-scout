@@ -64,16 +64,30 @@
     return String(Math.round(n));
   }
 
-  function fmtCountdown(iso) {
-    if (!iso) return "未知";
-    const diff = Date.parse(iso) - Date.now();
-    if (!isFinite(diff)) return iso;
-    if (diff <= 0) return "即将重置";
-    const mins = Math.floor(diff / 60000);
-    const h = Math.floor(mins / 60);
-    const m = mins % 60;
-    if (h >= 24) return Math.floor(h / 24) + "d " + (h % 24) + "h";
-    return h + "h " + m + "m";
+  function fmtCountdown(iso, nowMs = Date.now()) {
+    if (!iso || !String(iso).trim()) return "未知";
+    const targetMs = Date.parse(iso);
+    if (!isFinite(targetMs)) return iso;
+    const diffMs = targetMs - nowMs;
+    if (diffMs <= 0) return "即将重置";
+    if (diffMs < 60000) return "不足1分钟后";
+    const totalMins = Math.floor(diffMs / 60000);
+    const days = Math.floor(totalMins / 1440);
+    const hours = Math.floor((totalMins % 1440) / 60);
+    const mins = totalMins % 60;
+    let body = "";
+    if (days >= 1) body = hours > 0 ? days + "天 " + hours + "小时" : days + "天";
+    else if (hours >= 1) body = mins > 0 ? hours + "小时 " + mins + "分钟" : hours + "小时";
+    else body = mins + "分钟";
+    return body + "后";
+  }
+
+  function fmtResetShort(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return pad(d.getMonth() + 1) + "/" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
   }
 
   function poolLabel(p) {
@@ -91,5 +105,5 @@
     toast._t = setTimeout(() => box.classList.add("hidden"), 2800);
   }
 
-  window.ScoutUtils = { el, clear, api, fmtUSD, fmtPct, fmtTokens, fmtCountdown, poolLabel, toast };
+  window.ScoutUtils = { el, clear, api, fmtUSD, fmtPct, fmtTokens, fmtCountdown, fmtResetShort, poolLabel, toast };
 })();

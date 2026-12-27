@@ -1806,3 +1806,54 @@ test('双池独立展示与校准状态透传（7d + all + remaining 实测场�
   assert.equal(cZero.used_pct, 0);
   assert.equal(cZero.remaining_pct, 100);
 });
+
+test('fmtResetCountdown 覆盖 9 种边界且 formatPoolMetaSummary 同时展示倒计时与绝对时间', async () => {
+  const appSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page/app.js'),
+    'utf8',
+  );
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Buffer,
+    TextDecoder,
+    globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+  assert.ok(helpers && typeof helpers.fmtResetCountdown === 'function');
+
+  const nowMs = Date.parse('2026-12-27T12:00:00Z');
+  assert.equal(helpers.fmtResetCountdown('', nowMs), '');
+  assert.equal(helpers.fmtResetCountdown('not-a-date', nowMs), '');
+  assert.equal(helpers.fmtResetCountdown('2026-12-27T11:59:59Z', nowMs), '即将重置');
+  assert.equal(helpers.fmtResetCountdown('2026-12-27T12:00:00Z', nowMs), '即将重置');
+  assert.equal(helpers.fmtResetCountdown('2026-12-27T12:00:30Z', nowMs), '不足1分钟后重置');
+  assert.equal(helpers.fmtResetCountdown('2026-12-27T12:41:00Z', nowMs), '41分钟后重置');
+  assert.equal(helpers.fmtResetCountdown('2026-12-27T14:00:00Z', nowMs), '2小时后重置');
+  assert.equal(helpers.fmtResetCountdown('2026-12-27T13:41:00Z', nowMs), '1小时 41分钟后重置');
+  assert.equal(helpers.fmtResetCountdown('2026-12-30T12:00:00Z', nowMs), '3天后重置');
+  assert.equal(helpers.fmtResetCountdown('2026-12-31T03:00:00Z', nowMs), '3天 15小时后重置');
+
+  const meta = helpers.formatPoolMetaSummary(
+    {
+      official_available: true,
+      official_remaining_pct: 70,
+      official_reset_at: '2026-12-31T03:00:00Z',
+      cost_usd: 100,
+      reference_cap_usd: 2400,
+      effective_cap_usd: 2000,
+      quota_source: 'official_agy_usage',
+    },
+    nowMs,
+  );
+  assert.ok(meta.includes('3天 15小时后重置 ('), `expected countdown + abs paren in: ${meta}`);
+  assert.ok(meta.includes('重置 '), `expected 重置 keyword in: ${meta}`);
+  assert.match(meta, /\(\d{2}\/\d{2} \d{2}:\d{2}\)/);
+});

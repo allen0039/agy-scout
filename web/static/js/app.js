@@ -490,6 +490,7 @@
       const subText = p.has_official_snapshot
         ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照"))
         : "尚无官方快照";
+      const resetAbs = p.reset_time ? U.fmtResetShort(p.reset_time) : "";
       const resetText = p.reset_time ? U.fmtCountdown(p.reset_time) : "无快照";
 
       poolBox.appendChild(U.el("div", { class: "card pool-card" }, [
@@ -518,9 +519,14 @@
             U.el("span", { class: "pool-stat-label", text: "有效池" }),
             U.el("span", { class: "pool-stat-val", text: U.fmtUSD(p.effective_cap_usd) }),
           ]),
-          U.el("div", { class: "pool-stat-item" }, [
+          U.el("div", { class: "pool-stat-item", title: resetAbs ? ("重置时间：" + resetAbs) : "" }, [
             U.el("span", { class: "pool-stat-label", text: "重置" }),
-            U.el("span", { class: "pool-stat-val", text: resetText }),
+            U.el("span", {
+              class: "pool-stat-val",
+              text: resetText,
+              "data-reset-iso": p.reset_time ? p.reset_time : null,
+            }),
+            resetAbs ? U.el("span", { class: "pool-stat-sub", text: resetAbs }) : null,
           ]),
         ]),
       ]));
@@ -1668,5 +1674,38 @@
     }
   }
 
-  document.addEventListener("DOMContentLoaded", init);
+  let countdownTimer = null;
+  function refreshCountdowns() {
+    if (document.hidden) return;
+    document.querySelectorAll("[data-reset-iso]").forEach((el) => {
+      const iso = el.dataset && el.dataset.resetIso;
+      if (iso) el.textContent = U.fmtCountdown(iso);
+    });
+  }
+  function stopCountdownTimer() {
+    if (countdownTimer !== null) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+  }
+  function startCountdownTimer() {
+    if (countdownTimer !== null) return;
+    countdownTimer = setInterval(refreshCountdowns, 60000);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshCountdowns();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event && event.persisted) {
+      startCountdownTimer();
+      refreshCountdowns();
+    }
+  });
+  window.addEventListener("pagehide", stopCountdownTimer);
+  window.addEventListener("beforeunload", stopCountdownTimer);
+  document.addEventListener("DOMContentLoaded", () => {
+    startCountdownTimer();
+    init();
+  });
 })();

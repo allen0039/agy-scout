@@ -741,9 +741,10 @@ button, input, select {
 
 .aq-hero-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   min-width: 0;
 }
 
@@ -799,6 +800,33 @@ button, input, select {
   font-family: var(--aq-mono);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.aq-hero-reset-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  margin-left: auto;
+  text-align: right;
+  flex-shrink: 0;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.aq-hero-reset-cd {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--aq-secondary-fg);
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.aq-hero-reset-abs {
+  font-size: 10px;
+  color: var(--aq-muted-fg);
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .aq-hero-body {

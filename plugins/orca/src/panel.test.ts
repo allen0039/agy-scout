@@ -13,6 +13,7 @@ import {
   formatPercent,
   formatPoolFootLine,
   formatRelativeTime,
+  formatResetCountdown,
   formatSelfFocusTitle,
   formatTokensCompact,
   formatUsd,
@@ -1173,4 +1174,67 @@ test('双池独立展示与校准状态透传（7d + all + remaining 实测场�
   assert.equal(Number.isFinite(cZero.used_pct), true)
   assert.equal(cZero.used_pct, 0)
   assert.equal(cZero.remaining_pct, 100)
+})
+
+test('formatResetCountdown 覆盖 9 种边界且 renderSharedPoolHero 输出双行倒计时堆栈与实时校准回退', async () => {
+  const { renderSharedPoolHero } = await import('./panel.ts')
+  const nowMs = Date.parse('2026-12-27T12:00:00Z')
+  assert.equal(formatResetCountdown('', nowMs), '')
+  assert.equal(formatResetCountdown('not-a-date', nowMs), '')
+  assert.equal(formatResetCountdown('2026-12-27T11:59:59Z', nowMs), '即将重置')
+  assert.equal(formatResetCountdown('2026-12-27T12:00:00Z', nowMs), '即将重置')
+  assert.equal(formatResetCountdown('2026-12-27T12:00:30Z', nowMs), '不足1分钟后重置')
+  assert.equal(formatResetCountdown('2026-12-27T12:41:00Z', nowMs), '41分钟后重置')
+  assert.equal(formatResetCountdown('2026-12-27T14:00:00Z', nowMs), '2小时后重置')
+  assert.equal(formatResetCountdown('2026-12-27T13:41:00Z', nowMs), '1小时 41分钟后重置')
+  assert.equal(formatResetCountdown('2026-12-30T12:00:00Z', nowMs), '3天后重置')
+  assert.equal(formatResetCountdown('2026-12-31T03:00:00Z', nowMs), '3天 15小时后重置')
+
+  const gemWithReset = {
+    pool: 'gemini',
+    label: 'Gemini 池',
+    cost_usd: 100,
+    cap_usd: 2400,
+    usage_pct_of_cap: 4.17,
+    event_count: 10,
+    cap_5h_usd: 600,
+    cap_7d_usd: 2400,
+    official_available: true,
+    official_remaining_pct: 70,
+    official_used_pct: 30,
+    official_reset_at: '2026-12-31T03:00:00Z'
+  }
+  const claudeWithReset = {
+    pool: 'claude_gpt',
+    label: 'Claude & GPT 池',
+    cost_usd: 20,
+    cap_usd: 50,
+    usage_pct_of_cap: 40,
+    event_count: 5,
+    cap_5h_usd: 25,
+    cap_7d_usd: 50,
+    official_available: true,
+    official_remaining_pct: 60,
+    official_used_pct: 40,
+    official_reset_at: '2026-12-27T13:41:00Z'
+  }
+
+  const heroHtml = renderSharedPoolHero('all', gemWithReset, claudeWithReset, 4, 'remaining', nowMs)
+  assert.ok(heroHtml.includes('aq-hero-reset-stack'))
+  assert.ok(heroHtml.includes('data-reset-iso="2026-12-31T03:00:00Z"'))
+  assert.ok(heroHtml.includes('aq-hero-reset-cd'))
+  assert.ok(heroHtml.includes('3天 15小时后重置'))
+  assert.ok(heroHtml.includes('aq-hero-reset-abs'))
+  assert.ok(heroHtml.includes('1小时 41分钟后重置'))
+
+  const fallbackHtml = renderSharedPoolHero(
+    'gemini',
+    { ...gemWithReset, official_reset_at: '' },
+    undefined,
+    4,
+    'remaining',
+    nowMs
+  )
+  assert.ok(fallbackHtml.includes('实时校准'))
+  assert.ok(!fallbackHtml.includes('aq-hero-reset-stack'))
 })

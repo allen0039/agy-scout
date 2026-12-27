@@ -387,3 +387,30 @@ func TestMemberTelemetryHeartbeatAndPoolBreakdown(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatResetCountdown(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		iso  string
+		want string
+	}{
+		{"empty", "   ", "未知"},
+		{"invalid", "not-a-date", "not-a-date"},
+		{"past", now.Add(-time.Second).Format(time.RFC3339), "即将重置"},
+		{"zero", now.Format(time.RFC3339), "即将重置"},
+		{"30s", now.Add(30 * time.Second).Format(time.RFC3339), "不足1分钟后"},
+		{"41m", now.Add(41 * time.Minute).Format(time.RFC3339), "41分钟后"},
+		{"exact 2h", now.Add(2 * time.Hour).Format(time.RFC3339), "2小时后"},
+		{"1h 41m", now.Add(time.Hour + 41*time.Minute).Format(time.RFC3339), "1小时 41分钟后"},
+		{"exact 3d", now.Add(72 * time.Hour).Format(time.RFC3339), "3天后"},
+		{"3d 15h", now.Add((72 + 15) * time.Hour).Format(time.RFC3339), "3天 15小时后"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatResetCountdown(tc.iso, now); got != tc.want {
+				t.Fatalf("formatResetCountdown(%q) = %q, want %q", tc.iso, got, tc.want)
+			}
+		})
+	}
+}

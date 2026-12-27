@@ -1586,12 +1586,26 @@ func formatResetCountdown(resetISO string, nowUTC time.Time) string {
 	if diff <= 0 {
 		return "即将重置"
 	}
-	h := int(diff.Hours())
-	m := int(diff.Minutes()) % 60
-	if h >= 24 {
-		return fmt.Sprintf("%dd %dh 后", h/24, h%24)
+	if diff < time.Minute {
+		return "不足1分钟后"
 	}
-	return fmt.Sprintf("%dh %dm 后", h, m)
+	totalMins := int(diff / time.Minute)
+	days := totalMins / 1440
+	hours := (totalMins % 1440) / 60
+	mins := totalMins % 60
+	if days >= 1 {
+		if hours > 0 {
+			return fmt.Sprintf("%d天 %d小时后", days, hours)
+		}
+		return fmt.Sprintf("%d天后", days)
+	}
+	if hours >= 1 {
+		if mins > 0 {
+			return fmt.Sprintf("%d小时 %d分钟后", hours, mins)
+		}
+		return fmt.Sprintf("%d小时后", hours)
+	}
+	return fmt.Sprintf("%d分钟后", mins)
 }
 
 func sevLabel(sev string) string {

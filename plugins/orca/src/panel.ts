@@ -10,6 +10,7 @@ import {
   formatPercent,
   formatPoolFootLine,
   formatRelativeTime,
+  formatResetCountdown,
   formatResetShort,
   formatSelfFocusTitle,
   formatUsd,
@@ -82,6 +83,7 @@ const uiState = {
 
 let rootEl: HTMLDivElement | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
+let countdownTimer: ReturnType<typeof setInterval> | null = null
 let domAbortController: AbortController | null = null
 let autoRefreshController: PanelAutoRefreshController | null = null
 let pendingFilterRequest: { win: DashboardWindow; pool: DashboardPool } | null = null
@@ -633,12 +635,13 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
 }
 
 /** 渲染共享池真实水位主卡（Gemini 主池高亮，Claude 池以独立紧凑副条收于底部，支持剩余/已用双模式联动）。 */
-function renderSharedPoolHero(
+export function renderSharedPoolHero(
   pool: DashboardPool,
   geminiPool: PoolSummary | undefined,
   claudePool: PoolSummary | undefined,
   enabledMembers: number,
-  displayMode: DisplayMode
+  displayMode: DisplayMode,
+  nowMs: number = Date.now()
 ): string {
   const memberDivisor = Math.max(1, enabledMembers)
   const isClaudeOnly = pool === 'claude_gpt'
@@ -659,7 +662,9 @@ function renderSharedPoolHero(
       : 0
   const effectivePoolUsd = impliedUsd > 0 ? impliedUsd : (primaryPool?.effective_cap_usd ?? refCapUsd)
   const perMemberUsd = effectivePoolUsd > 0 ? effectivePoolUsd / memberDivisor : 0
-  const resetShort = hasOfficial ? formatResetShort(primaryPool?.official_reset_at) : ''
+  const resetIso = hasOfficial ? (primaryPool?.official_reset_at || '') : ''
+  const resetShort = formatResetShort(resetIso)
+  const resetCountdown = formatResetCountdown(resetIso, nowMs)
   const sourceLabel =
     primaryPool?.quota_source === 'manual_official' ? '手填校准' : 'CLI 校准'
   const heroFootText = formatPoolFootLine(
@@ -690,10 +695,20 @@ function renderSharedPoolHero(
         : ''
     const cCapPart = cImplied > 0 ? `算 ${formatUsdCompact(cImplied)}` : `参 ${formatUsdCompact(claudePool.cap_usd)}`
     const rightText = `${cDisp.subBadgePrefix} · ${formatUsd(claudePool.cost_usd)} / ${cCapPart}`
+    const cResetCd =
+      claudePool.official_available && claudePool.official_reset_at
+        ? formatResetCountdown(claudePool.official_reset_at, nowMs)
+        : ''
+    const cResetAbs =
+      claudePool.official_available && claudePool.official_reset_at
+        ? formatResetShort(claudePool.official_reset_at)
+        : ''
+    const cResetPart = cResetCd && cResetAbs ? `${cResetCd} (${cResetAbs})` : cResetCd || cResetAbs
     const subTitleParts = [
       'Claude & GPT 独立配额池',
       cCycleShort ? `自 ${cCycleShort} 起算` : '',
-      cLowSample ? '已用不足 5%，暂按参考池均摊' : ''
+      cLowSample ? '已用不足 5%，暂按参考池均摊' : '',
+      cResetPart
     ].filter(Boolean)
 
     return `
@@ -724,7 +739,12 @@ function renderSharedPoolHero(
         </div>
         ${
           hasOfficial
-            ? `<span class="aq-hero-reset aq-num">${esc(resetShort ? `${resetShort} 重置` : '实时校准')}</span>`
+            ? resetCountdown
+              ? `<div class="aq-hero-reset-stack" data-reset-iso="${esc(resetIso)}" title="${esc(resetShort ? `重置时间：${resetShort}` : resetCountdown)}">
+                  <span class="aq-hero-reset-cd">${esc(resetCountdown)}</span>
+                  ${resetShort ? `<span class="aq-hero-reset-abs aq-num">${esc(resetShort)}</span>` : ''}
+                </div>`
+              : `<span class="aq-hero-reset aq-num">实时校准</span>`
             : `<button
                 type="button"
                 class="aq-btn-ghost aq-btn-xs"
@@ -1287,10 +1307,26 @@ function bindEvents(signal: AbortSignal): void {
   )
 }
 
+function refreshCountdownNodes(): void {
+  if (!rootEl || document.hidden) return
+  rootEl.querySelectorAll<HTMLElement>('[data-reset-iso]').forEach((el) => {
+    const iso = el.dataset.resetIso
+    if (!iso) return
+    const cdEl = el.querySelector<HTMLElement>('.aq-hero-reset-cd')
+    if (cdEl) {
+      cdEl.textContent = formatResetCountdown(iso)
+    }
+  })
+}
+
 function cleanup(): void {
   autoRefreshController?.dispose()
   autoRefreshController = null
   pendingFilterRequest = null
+  if (countdownTimer) {
+    clearInterval(countdownTimer)
+    countdownTimer = null
+  }
   if (noticeTimer) {
     clearTimeout(noticeTimer)
     noticeTimer = null
@@ -1339,9 +1375,13 @@ function bootstrap(): void {
     'visibilitychange',
     () => {
       autoRefreshController?.handleVisibilityChange()
+      if (!document.hidden) {
+        refreshCountdownNodes()
+      }
     },
     { signal }
   )
+  countdownTimer = setInterval(refreshCountdownNodes, 60_000)
   window.addEventListener(
     'focus',
     () => {
