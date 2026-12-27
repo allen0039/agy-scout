@@ -398,8 +398,8 @@ PRAGMA user_version = 2;
 	defer store.Close()
 
 	var userVer int
-	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 3 {
-		t.Fatalf("expected user_version=3, got %d (err=%v)", userVer, err)
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer < 3 {
+		t.Fatalf("expected user_version>=3, got %d (err=%v)", userVer, err)
 	}
 
 	cps, err := store.ListCarpools()
@@ -423,5 +423,147 @@ PRAGMA user_version = 2;
 	got, _, err := store.RevealCarpoolCode(cps[0].ID)
 	if err != nil || got != newPlain {
 		t.Fatalf("RevealCarpoolCode after migration rotate got=%q err=%v want %q", got, err, newPlain)
+	}
+}
+
+func TestMigrateV3ToV4BackfillsOrchestratorPricing(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v3-to-v4-pricing.db")
+	store1, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	boot, err := store1.EnsureBootstrap("agy_own_v3_v4_test")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp1 := boot.DefaultCarpool
+	cp2, _, err := store1.CreateCarpool("自定义费率车队", 0)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+
+	// 模拟 v3 存量库状态
+	for _, pat := range []string{"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "gemini-flash-worker-agy"} {
+		if _, err := store1.db.Exec(`DELETE FROM model_pricing WHERE carpool_id=? AND model_pattern=?`, cp1.ID, pat); err != nil {
+			t.Fatalf("delete cp1 %s: %v", pat, err)
+		}
+	}
+	if _, err := store1.UpsertPricing(cp1.ID, pricing.ModelPrice{
+		ModelPattern:   "gemini-4-neon",
+		MatchType:      pricing.MatchTypePrefix,
+		Pool:           pricing.PoolGemini,
+		InputPrice:     3.33,
+		CacheReadPrice: 0.33,
+		OutputPrice:    16.66,
+		Note:           "自定义 Neon",
+		Enabled:        true,
+	}); err != nil {
+		t.Fatalf("upsert cp1 gemini-4-neon: %v", err)
+	}
+
+	if _, err := store1.UpsertPricing(cp2.ID, pricing.ModelPrice{
+		ModelPattern:   "gemini-pro-orchestrator-neon",
+		MatchType:      pricing.MatchTypeExact,
+		Pool:           pricing.PoolGemini,
+		InputPrice:     3.50,
+		CacheReadPrice: 0.20,
+		OutputPrice:    18.00,
+		Note:           "站长自定义 Neon Orchestrator",
+		Enabled:        false,
+	}); err != nil {
+		t.Fatalf("upsert cp2 gemini-pro-orchestrator-neon: %v", err)
+	}
+	for _, pat := range []string{"gemini-flash-worker-agy", "gemini-pro-orchestrator"} {
+		if _, err := store1.db.Exec(`DELETE FROM model_pricing WHERE carpool_id=? AND model_pattern=?`, cp2.ID, pat); err != nil {
+			t.Fatalf("delete cp2 %s: %v", pat, err)
+		}
+	}
+	if _, err := store1.db.Exec(`PRAGMA user_version = 3`); err != nil {
+		t.Fatalf("set user_version=3: %v", err)
+	}
+	_ = store1.Close()
+
+	// 重开触发 v3->v4 迁移
+	store2, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore migrate v3->v4: %v", err)
+	}
+	var userVer int
+	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 4 {
+		t.Fatalf("expected user_version=4, got %d (err=%v)", userVer, err)
+	}
+
+	toMap := func(list []pricing.ModelPrice) map[string]pricing.ModelPrice {
+		m := make(map[string]pricing.ModelPrice, len(list))
+		for _, p := range list {
+			m[p.ModelPattern] = p
+		}
+		return m
+	}
+
+	prices1, err := store2.ListPricing(cp1.ID)
+	if err != nil {
+		t.Fatalf("ListPricing cp1: %v", err)
+	}
+	map1 := toMap(prices1)
+	wantDefaults := map[string]struct {
+		in, cache, out float64
+	}{
+		"gemini-pro-orchestrator-neon": {3.00, 0.15, 15.00},
+		"gemini-pro-orchestrator":      {12.00, 0.60, 60.00},
+		"gemini-flash-worker-agy":      {1.50, 0.075, 7.50},
+	}
+	for pat, w := range wantDefaults {
+		got, ok := map1[pat]
+		if !ok {
+			t.Fatalf("cp1 missing backfilled %s", pat)
+		}
+		if got.MatchType != pricing.MatchTypePrefix || got.Pool != pricing.PoolGemini || !got.Enabled ||
+			got.InputPrice != w.in || got.CacheReadPrice != w.cache || got.OutputPrice != w.out {
+			t.Fatalf("cp1 backfilled %s mismatch: %+v", pat, got)
+		}
+	}
+	neon1, ok := map1["gemini-4-neon"]
+	if !ok || neon1.InputPrice != 3.33 || neon1.CacheReadPrice != 0.33 || neon1.OutputPrice != 16.66 || neon1.Note != "自定义 Neon" {
+		t.Fatalf("cp1 custom gemini-4-neon overwritten: %+v", neon1)
+	}
+
+	prices2, err := store2.ListPricing(cp2.ID)
+	if err != nil {
+		t.Fatalf("ListPricing cp2: %v", err)
+	}
+	map2 := toMap(prices2)
+	customOrch, ok := map2["gemini-pro-orchestrator-neon"]
+	if !ok || customOrch.MatchType != pricing.MatchTypeExact || customOrch.Pool != pricing.PoolGemini ||
+		customOrch.InputPrice != 3.50 || customOrch.CacheReadPrice != 0.20 || customOrch.OutputPrice != 18.00 ||
+		customOrch.Note != "站长自定义 Neon Orchestrator" || customOrch.Enabled {
+		t.Fatalf("cp2 custom gemini-pro-orchestrator-neon overwritten: %+v", customOrch)
+	}
+	for _, pat := range []string{"gemini-flash-worker-agy", "gemini-pro-orchestrator"} {
+		w := wantDefaults[pat]
+		got, ok := map2[pat]
+		if !ok || got.MatchType != pricing.MatchTypePrefix || got.Pool != pricing.PoolGemini || !got.Enabled ||
+			got.InputPrice != w.in || got.CacheReadPrice != w.cache || got.OutputPrice != w.out {
+			t.Fatalf("cp2 backfilled %s mismatch: %+v", pat, got)
+		}
+	}
+
+	// 验证管理员在 v4 后主动删除条目不会被下次重启复活
+	if _, err := store2.db.Exec(`DELETE FROM model_pricing WHERE carpool_id=? AND model_pattern='gemini-pro-orchestrator'`, cp1.ID); err != nil {
+		t.Fatalf("delete cp1 gemini-pro-orchestrator: %v", err)
+	}
+	_ = store2.Close()
+
+	store3, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore reopen v4: %v", err)
+	}
+	defer store3.Close()
+	prices3, err := store3.ListPricing(cp1.ID)
+	if err != nil {
+		t.Fatalf("ListPricing cp1 after reopen: %v", err)
+	}
+	if _, exists := toMap(prices3)["gemini-pro-orchestrator"]; exists {
+		t.Fatalf("deleted gemini-pro-orchestrator must not be resurrected at v4")
 	}
 }

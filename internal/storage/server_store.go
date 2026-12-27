@@ -588,6 +588,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_lookup ON alert_events(carpool_id, r
 			return err
 		}
 	}
+	if userVer < 4 {
+		if err := s.migrateV3ToV4(); err != nil {
+			return err
+		}
+	}
 
 	// 校验外键完整性
 	rows, err := s.db.Query(`PRAGMA foreign_key_check`)
@@ -916,6 +921,67 @@ func (s *ServerStore) migrateV2ToV3() error {
 	}
 
 	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 3`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV3ToV4 为存量车队一次性无损补齐新增的 Orchestrator 默认模型费率（绝不覆盖站长已自定义单价），并推进 PRAGMA user_version = 4。
+func (s *ServerStore) migrateV3ToV4() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	targets := map[string]struct{}{
+		"gemini-pro-orchestrator-neon": {},
+		"gemini-pro-orchestrator":      {},
+		"gemini-flash-worker-agy":      {},
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, p := range pricing.DefaultPrices() {
+		pattern := strings.ToLower(strings.TrimSpace(p.ModelPattern))
+		if _, ok := targets[pattern]; !ok {
+			continue
+		}
+		enabledInt := 0
+		if p.Enabled {
+			enabledInt = 1
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO model_pricing(
+				carpool_id, model_pattern, match_type, pool, input_price, cache_read_price, output_price, note, enabled, updated_at
+			)
+			SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM carpools
+		`, pattern, pricing.NormalizeMatchType(p.MatchType), pricing.NormalizePool(p.Pool),
+			p.InputPrice, p.CacheReadPrice, p.OutputPrice, p.Note, enabledInt, now); err != nil {
+			return fmt.Errorf("补齐默认模型费率 %s 失败: %w", pattern, err)
+		}
+	}
+
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		return fkErr
+	}
+	if hasViolation {
+		return errors.New("v3->v4 迁移后外键完整性校验失败 (foreign_key_check)，已回滚")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 4`); err != nil {
 		return err
 	}
 	return tx.Commit()

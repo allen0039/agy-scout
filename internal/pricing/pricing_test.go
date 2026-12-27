@@ -80,3 +80,49 @@ func TestDefaultPricesEnabled(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultPricesOrchestratorModels(t *testing.T) {
+	cat := NewCatalog(DefaultPrices())
+
+	cases := []struct {
+		model       string
+		wantPattern string
+		wantIn      float64
+		wantCache   float64
+		wantOut     float64
+	}{
+		{"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-neon", 3.00, 0.15, 15.00},
+		{"gemini-pro-orchestrator-neon-high", "gemini-pro-orchestrator-neon", 3.00, 0.15, 15.00},
+		{"gemini-pro-orchestrator", "gemini-pro-orchestrator", 12.00, 0.60, 60.00},
+		{"gemini-pro-orchestrator-high", "gemini-pro-orchestrator", 12.00, 0.60, 60.00},
+		{"gemini-flash-worker-agy", "gemini-flash-worker-agy", 1.50, 0.075, 7.50},
+		{"gemini-flash-worker-agy-high", "gemini-flash-worker-agy", 1.50, 0.075, 7.50},
+	}
+	for _, tc := range cases {
+		rp := cat.Resolve(tc.model)
+		if rp.Unconfigured {
+			t.Fatalf("model %s should be configured, got %+v", tc.model, rp)
+		}
+		if rp.ModelPattern != tc.wantPattern || rp.MatchType != MatchTypePrefix || rp.Pool != PoolGemini {
+			t.Fatalf("model %s resolved metadata mismatch: got %+v want pattern=%s prefix gemini", tc.model, rp, tc.wantPattern)
+		}
+		if rp.InputPrice != tc.wantIn || rp.CacheReadPrice != tc.wantCache || rp.OutputPrice != tc.wantOut {
+			t.Fatalf("model %s resolved price mismatch: got %+v want %.3f/%.3f/%.3f", tc.model, rp, tc.wantIn, tc.wantCache, tc.wantOut)
+		}
+	}
+
+	costCases := []struct {
+		model string
+		want  float64
+	}{
+		{"gemini-pro-orchestrator-neon", 10.8},
+		{"gemini-pro-orchestrator", 43.2},
+		{"gemini-flash-worker-agy", 5.4},
+	}
+	for _, tc := range costCases {
+		got := CalculateCostUSD(1_000_000, 2_000_000, 500_000, cat.Resolve(tc.model))
+		if math.Abs(got-tc.want) > 1e-9 {
+			t.Fatalf("model %s cost got %v, want %v", tc.model, got, tc.want)
+		}
+	}
+}
