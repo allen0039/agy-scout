@@ -365,28 +365,25 @@ async function handleOpenWebDashboard(): Promise<void> {
   }
 }
 
-/** 双行防挤压顶栏：首行品牌 + 版本徽标 + 车队状态胶囊，次行等比均衡操作按钮。 */
+/** 紧凑单/双行自适应顶栏：状态圆点 + 品牌 + 版本徽标 + 紧凑操作按钮。 */
 export function renderTopBar(snap: WorkerStatusSnapshot): string {
   const conn = snap.connection
   const badge = formatConnectionBadge(conn.status, conn.paused)
-  const pillLabel =
-    conn.status === 'connected' && !conn.paused && conn.carpoolName ? conn.carpoolName : badge.label
-  const pillTitle =
-    conn.status === 'connected' && conn.memberEmail
-      ? `${pillLabel} · ${conn.memberEmail}`
-      : pillLabel
+  const dotParts = [
+    conn.status === 'connected' && conn.carpoolName ? conn.carpoolName : '',
+    badge.label,
+    conn.memberEmail ? conn.memberEmail : ''
+  ].filter(Boolean)
+  const dotTitle = dotParts.join(' · ')
 
   return `
     <header class="aq-topbar">
       <div class="aq-topbar-row-brand">
         <div class="aq-brand-group">
+          <span class="aq-status-dot tone-${badge.tone}" title="${esc(dotTitle)}" aria-label="${esc(dotTitle)}"></span>
           <span class="aq-brand">AGY Scout</span>
           <span class="aq-ver-badge aq-num" title="${esc(`插件版本 v${PLUGIN_VERSION}`)}">v${esc(PLUGIN_VERSION)}</span>
         </div>
-        <span class="aq-pill tone-${badge.tone}" title="${esc(pillTitle)}">
-          <span class="aq-pill-dot"></span>
-          <span class="aq-pill-text">${esc(pillLabel)}</span>
-        </span>
       </div>
       <div class="aq-topbar-row-actions">
         ${
@@ -399,7 +396,7 @@ export function renderTopBar(snap: WorkerStatusSnapshot): string {
                 ${uiState.syncingOfficial ? 'disabled' : ''}
               >
                 <span class="${uiState.syncingOfficial ? 'aq-spin' : ''}">${SVG.gauge}</span>
-                <span>${uiState.syncingOfficial ? '上传中…' : '上传官方余量'}</span>
+                <span>${uiState.syncingOfficial ? '上传中…' : '官方余量'}</span>
               </button>`
             : ''
         }
@@ -424,6 +421,22 @@ export function renderTopBar(snap: WorkerStatusSnapshot): string {
         </button>
       </div>
     </header>
+  `
+}
+
+/** 顶栏下方紧凑套餐条：仅当存在 plan_name 时渲染。 */
+export function renderPlanStrip(snap: WorkerStatusSnapshot): string {
+  const planName = typeof snap.dashboard?.plan_name === 'string' ? snap.dashboard.plan_name.trim() : ''
+  if (!planName) return ''
+  const isConfigured = snap.dashboard?.plan_source === 'configured'
+  const sourceNote = isConfigured ? '车主已配置套餐名称' : '按当前 Gemini 实测 7d 容量自动推算'
+  const planTitle = `${planName} · ${sourceNote}`
+  const carpoolName = snap.connection.status === 'connected' ? (snap.connection.carpoolName || '') : ''
+  return `
+    <div class="aq-plan-strip" title="${esc(planTitle)}">
+      <span class="aq-plan-name" title="${esc(planTitle)}">✦ ${esc(planName)}</span>
+      ${carpoolName ? `<span class="aq-plan-carpool" title="${esc(carpoolName)}">${esc(carpoolName)}</span>` : ''}
+    </div>
   `
 }
 
@@ -669,8 +682,17 @@ export function renderSharedPoolHero(
   const resetIso = hasOfficial ? (primaryPool?.official_reset_at || '') : ''
   const resetShort = formatResetShort(resetIso)
   const resetCountdown = formatResetCountdown(resetIso, nowMs)
-  const sourceLabel =
-    primaryPool?.quota_source === 'manual_official' ? '手填校准' : 'CLI 校准'
+  const isTodayCalibrated =
+    !hasOfficial &&
+    (primaryPool?.window === 'today' || (primaryPool as unknown as Record<string, unknown> | undefined)?.window_key === 'today') &&
+    primaryPool?.cap_source === 'calibrated'
+  const sourceLabel = hasOfficial
+    ? primaryPool?.quota_source === 'manual_official'
+      ? '手填校准'
+      : 'CLI 校准'
+    : isTodayCalibrated
+      ? '实测日均'
+      : '静态参考'
   const heroFootText = formatPoolFootLine(
     primaryPool,
     hasOfficial,
@@ -708,8 +730,12 @@ export function renderSharedPoolHero(
         ? formatResetShort(claudePool.official_reset_at)
         : ''
     const cResetPart = cResetCd && cResetAbs ? `${cResetCd} (${cResetAbs})` : cResetCd || cResetAbs
+    const isClaudeToday =
+      !claudePool.official_available &&
+      (claudePool.window === 'today' || (claudePool as unknown as Record<string, unknown>).window_key === 'today')
     const subTitleParts = [
       'Claude & GPT 独立配额池',
+      isClaudeToday ? (claudePool.cap_source === 'calibrated' ? '周池实测 ÷ 7 推算' : '周池参考 ÷ 7') : '',
       cCycleShort ? `自 ${cCycleShort} 起算` : '',
       cLowSample ? '已用不足 5%，暂按参考池均摊' : '',
       cResetPart
@@ -737,8 +763,8 @@ export function renderSharedPoolHero(
         <div class="aq-hero-title-wrap">
           <span class="aq-pool-dot ${primaryDotTone}"></span>
           <span class="aq-hero-title">${esc(primaryLabel)}</span>
-          <span class="aq-mini-pill ${hasOfficial ? 'tone-ok' : 'tone-muted'}">
-            ${esc(hasOfficial ? sourceLabel : '静态参考')}
+          <span class="aq-mini-pill ${hasOfficial || isTodayCalibrated ? 'tone-ok' : 'tone-muted'}">
+            ${esc(sourceLabel)}
           </span>
         </div>
         ${
@@ -776,7 +802,18 @@ export function renderSharedPoolHero(
               <span class="aq-hero-cap-val aq-num">${esc(impliedUsd > 0 ? `≈ ${formatUsdCompact(perMemberUsd)}` : formatUsdCompact(perMemberUsd))}</span>
             </div>
           `
-              : `
+              : isTodayCalibrated
+                ? `
+            <div class="aq-hero-cap-item" title="按周池实测满池 ÷ 7 推算今日日均上限">
+              <span class="aq-hero-cap-label">实测日均</span>
+              <span class="aq-hero-cap-val aq-num">${esc(`≈ ${formatUsdCompact(effectivePoolUsd)}`)}</span>
+            </div>
+            <div class="aq-hero-cap-item" title="按当前 ${memberDivisor} 位在车成员均摊日均上限">
+              <span class="aq-hero-cap-label">人均日均</span>
+              <span class="aq-hero-cap-val aq-num">${esc(`≈ ${formatUsdCompact(perMemberUsd)}`)}</span>
+            </div>
+          `
+                : `
             <div class="aq-hero-cap-item">
               <span class="aq-hero-cap-label">全车已报</span>
               <span class="aq-hero-cap-val aq-num">${esc(formatUsd(costUsd))}</span>
@@ -820,7 +857,7 @@ export function renderSelfFocusStrip(
   const q = resolveMemberDisplayState(selfCard, displayMode)
   const dualG = selfCard.pool_quotas?.gemini
   const dualC = selfCard.pool_quotas?.claude_gpt
-  if (pool === 'all' && win !== 'today' && dualG && dualC) {
+  if (pool === 'all' && dualG && dualC) {
     const gDisp = resolvePoolQuotaDisplay(dualG, displayMode, 'gemini')
     const cDisp = resolvePoolQuotaDisplay(dualC, displayMode, 'claude_gpt')
     const capText = `G ${gDisp.isCalibrated ? '实测≈' : '参'}${formatUsdCompact(dualG.cap_usd)} · 3P ${cDisp.isCalibrated ? '实测≈' : '参'}${formatUsdCompact(dualC.cap_usd)}`
@@ -920,7 +957,7 @@ export function renderMemberCard(
   const teamBarW = clampProgressPct(q.teamSharePct)
   const dualG = member.pool_quotas?.gemini
   const dualC = member.pool_quotas?.claude_gpt
-  const isDual = pool === 'all' && win !== 'today' && Boolean(dualG && dualC)
+  const isDual = pool === 'all' && Boolean(dualG && dualC)
 
   const rules = Array.isArray((member as unknown as Record<string, unknown>).rule_statuses)
     ? ((member as unknown as Record<string, unknown>).rule_statuses as Array<Record<string, unknown>>)
@@ -1191,6 +1228,7 @@ function render(): void {
   rootEl.innerHTML = `
     <div class="aq-app">
       ${renderTopBar(snap)}
+      ${renderPlanStrip(snap)}
       ${renderAlertStrip(snap)}
       ${
         uiState.notice

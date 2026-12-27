@@ -483,14 +483,14 @@ func TestMigrateV3ToV4BackfillsOrchestratorPricing(t *testing.T) {
 	}
 	_ = store1.Close()
 
-	// 重开触发 v3->v4 迁移
+	// 重开触发 v3->v4->v5 迁移
 	store2, err := OpenServerStore(dbPath)
 	if err != nil {
-		t.Fatalf("OpenServerStore migrate v3->v4: %v", err)
+		t.Fatalf("OpenServerStore migrate v3->v5: %v", err)
 	}
 	var userVer int
-	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 4 {
-		t.Fatalf("expected user_version=4, got %d (err=%v)", userVer, err)
+	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 5 {
+		t.Fatalf("expected user_version=5, got %d (err=%v)", userVer, err)
 	}
 
 	toMap := func(list []pricing.ModelPrice) map[string]pricing.ModelPrice {
@@ -565,5 +565,59 @@ func TestMigrateV3ToV4BackfillsOrchestratorPricing(t *testing.T) {
 	}
 	if _, exists := toMap(prices3)["gemini-pro-orchestrator"]; exists {
 		t.Fatalf("deleted gemini-pro-orchestrator must not be resurrected at v4")
+	}
+}
+
+func TestCarpoolPlanNameMigrationAndUpdate(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "plan_test.db")
+	store, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	var ver int
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if ver != 5 {
+		t.Fatalf("expected user_version=5, got %d", ver)
+	}
+
+	cp, _, err := store.CreateCarpool("套餐测试车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	if cp.PlanName != "" {
+		t.Fatalf("expected empty default plan_name, got %q", cp.PlanName)
+	}
+
+	// Set plan name and verify 64-rune truncation
+	longName := strings.Repeat("超", 70)
+	updated, err := store.UpdateCarpoolSettingsWithPlan(cp.ID, cp.Name, longName, 4, "", true)
+	if err != nil {
+		t.Fatalf("UpdateCarpoolSettingsWithPlan: %v", err)
+	}
+	if len([]rune(updated.PlanName)) != 64 {
+		t.Fatalf("expected 64 runes after truncation, got %d", len([]rune(updated.PlanName)))
+	}
+
+	// 5-arg UpdateCarpoolSettings preserves existing plan_name
+	preserved, err := store.UpdateCarpoolSettings(cp.ID, "新名字", 5, "", true)
+	if err != nil {
+		t.Fatalf("UpdateCarpoolSettings: %v", err)
+	}
+	if preserved.PlanName != updated.PlanName {
+		t.Fatalf("expected plan_name preserved via 5-arg UpdateCarpoolSettings, got %q", preserved.PlanName)
+	}
+
+	// Clear plan_name to empty string
+	cleared, err := store.UpdateCarpoolSettingsWithPlan(cp.ID, "新名字", "   ", 5, "", true)
+	if err != nil {
+		t.Fatalf("UpdateCarpoolSettingsWithPlan clear: %v", err)
+	}
+	if cleared.PlanName != "" {
+		t.Fatalf("expected cleared plan_name, got %q", cleared.PlanName)
 	}
 }

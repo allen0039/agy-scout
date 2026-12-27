@@ -376,4 +376,24 @@ func TestTelegramHTMLFormattingFallbackAndEscaping(t *testing.T) {
 	if !strings.Contains(tagEvents[0].Message, "literal & Co") {
 		t.Fatalf("expected preserved plain text literal & Co in DB message, got:\n%s", tagEvents[0].Message)
 	}
+
+	// 7. Plan name is HTML-escaped in digest and /status
+	cpPlan, _, _ := store.CreateCarpool("PlanPool", 0)
+	_, _ = store.UpdateCarpoolSettingsWithPlan(cpPlan.ID, "PlanPool", "Ultra <20x> & Family", 0, "", true)
+	_, _ = store.UpdateTelegramConfig(cpPlan.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "555:PLANTOK",
+		AdminChatID: "99",
+	})
+	planDigest, err := n.FormatDigestTextContext(ctx, cpPlan.ID)
+	if err != nil {
+		t.Fatalf("FormatDigestTextContext plan: %v", err)
+	}
+	if !strings.Contains(planDigest, "✦ <i>Ultra &lt;20x&gt; &amp; Family</i>") {
+		t.Fatalf("expected escaped plan_name in digest, got:\n%s", planDigest)
+	}
+	statusReply := n.HandleCommandText(ctx, "555:PLANTOK", "99", "private", "99", "/status")
+	if !strings.Contains(statusReply, "✦ <i>Ultra &lt;20x&gt; &amp; Family</i>") {
+		t.Fatalf("expected escaped plan_name in /status reply, got:\n%s", statusReply)
+	}
 }

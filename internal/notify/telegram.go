@@ -406,7 +406,11 @@ func (n *Notifier) FormatDigestTextContext(ctx context.Context, carpoolID int64)
 	dateStr := nowUTC.In(n.loc).Format("2006-01-02")
 
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("📊 <b>AGY Scout · 每日简报</b>\n车队：<code>%s</code> · %s\n", tgEsc(rep.Carpool.Name), dateStr))
+	planSuffix := ""
+	if strings.TrimSpace(rep.ResolvedPlanName) != "" {
+		planSuffix = fmt.Sprintf(" · ✦ <i>%s</i>", tgEsc(strings.TrimSpace(rep.ResolvedPlanName)))
+	}
+	b.WriteString(fmt.Sprintf("📊 <b>AGY Scout · 每日简报</b>\n车队：<code>%s</code>%s · %s\n", tgEsc(rep.Carpool.Name), planSuffix, dateStr))
 
 	b.WriteString("<blockquote>")
 	for i, p := range rep.Pools {
@@ -765,7 +769,11 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 		}
 		nowUTC := time.Now().UTC()
 		var b strings.Builder
-		b.WriteString(fmt.Sprintf("📈 <b>AGY Scout · 实时水位</b>\n车队：<code>%s</code>\n", tgEsc(cp.Name)))
+		planSuffix := ""
+		if strings.TrimSpace(rep.ResolvedPlanName) != "" {
+			planSuffix = fmt.Sprintf(" · ✦ <i>%s</i>", tgEsc(strings.TrimSpace(rep.ResolvedPlanName)))
+		}
+		b.WriteString(fmt.Sprintf("📈 <b>AGY Scout · 实时水位</b>\n车队：<code>%s</code>%s\n", tgEsc(cp.Name), planSuffix))
 		b.WriteString("<blockquote>")
 		for idx, pool := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
 			if idx > 0 {

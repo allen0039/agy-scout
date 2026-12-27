@@ -137,10 +137,12 @@ button, input, select {
   min-width: 0;
 }
 
-/* 双行防挤压顶栏 */
+/* 自适应单/双行紧凑顶栏 */
 .aq-topbar {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
   gap: 6px;
   padding: 2px 1px;
   min-width: 0;
@@ -150,21 +152,36 @@ button, input, select {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  width: 100%;
+  width: auto;
+  flex: 0 1 auto;
 }
 
 .aq-brand-group {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   flex-shrink: 0;
 }
 
+.aq-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--aq-muted-fg);
+}
+
+.aq-status-dot.tone-ok { background: var(--aq-ok); }
+.aq-status-dot.tone-warn { background: var(--aq-warn); }
+.aq-status-dot.tone-err { background: var(--aq-err); }
+.aq-status-dot.tone-info { background: var(--aq-accent); }
+.aq-status-dot.tone-muted { background: var(--aq-muted-fg); }
+
 .aq-brand {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.015em;
   white-space: nowrap;
@@ -189,22 +206,75 @@ button, input, select {
 .aq-topbar-row-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
-  width: 100%;
+  gap: 4px;
+  width: auto;
+  flex: 0 0 auto;
   min-width: 0;
 }
 
 .aq-topbar-row-actions .aq-btn-icon {
-  flex: 1 1 0;
-  height: 28px;
+  flex: 0 0 auto;
+  height: 26px;
   min-width: 0;
-  padding: 0 8px;
+  padding: 0 7px;
   justify-content: center;
   overflow: hidden;
 }
 
-.aq-topbar-row-actions .aq-btn-icon.aq-btn-wide {
-  flex: 1.45 1 0;
+@container (max-width: 334px) {
+  .aq-topbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .aq-topbar-row-brand {
+    width: 100%;
+  }
+  .aq-topbar-row-actions {
+    width: 100%;
+    gap: 6px;
+  }
+  .aq-topbar-row-actions .aq-btn-icon {
+    flex: 1 1 0;
+    height: 28px;
+  }
+  .aq-topbar-row-actions .aq-btn-icon.aq-btn-wide {
+    flex: 1.35 1 0;
+  }
+}
+
+/* 顶栏下方套餐名紧凑信息条 */
+.aq-plan-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--aq-accent-soft);
+  border: 1px solid var(--aq-border);
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.aq-plan-name {
+  color: var(--aq-fg);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.aq-plan-carpool {
+  color: var(--aq-secondary-fg);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+  max-width: 45%;
 }
 
 /* 徽标 / 状态胶囊 */

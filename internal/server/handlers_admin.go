@@ -123,10 +123,11 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request, 
 
 func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
 	var req struct {
-		Name               string `json:"name"`
-		MaxSeats           int    `json:"max_seats"`
-		BoundAccounts      string `json:"bound_accounts"`
-		StrictAccountMatch *bool  `json:"strict_account_match"`
+		Name               string  `json:"name"`
+		PlanName           *string `json:"plan_name"`
+		MaxSeats           int     `json:"max_seats"`
+		BoundAccounts      string  `json:"bound_accounts"`
+		StrictAccountMatch *bool   `json:"strict_account_match"`
 	}
 	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
 		writeError(w, status, msg)
@@ -140,7 +141,13 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if name == "" {
 		name = auth.Carpool.Name
 	}
-	cp, err := s.store.UpdateCarpoolSettings(auth.CarpoolID, name, req.MaxSeats, req.BoundAccounts, strict)
+	var cp *storage.Carpool
+	var err error
+	if req.PlanName != nil {
+		cp, err = s.store.UpdateCarpoolSettingsWithPlan(auth.CarpoolID, name, *req.PlanName, req.MaxSeats, req.BoundAccounts, strict)
+	} else {
+		cp, err = s.store.UpdateCarpoolSettings(auth.CarpoolID, name, req.MaxSeats, req.BoundAccounts, strict)
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

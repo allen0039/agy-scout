@@ -219,6 +219,7 @@
       "pool-cards", "team-distribution", "member-cards", "members-tbody",
       "pool-settings-container", "matrix-tbody", "rules-tbody",
       "pricing-tbody", "alerts-tbody", "pricing-unconfigured",
+      "plan-preset-chips",
     ]) {
       const node = $(id);
       if (node) U.clear(node);
@@ -227,9 +228,15 @@
       const node = $(id);
       if (node) node.classList.add("hidden");
     }
-    for (const id of ["tg-token", "tg-group-chat", "tg-admin-chat", "tg-muted-until", "cp-name", "cp-max-seats", "cp-bound-accounts"]) {
+    for (const id of ["tg-token", "tg-group-chat", "tg-admin-chat", "tg-muted-until", "cp-name", "cp-plan-name", "cp-max-seats", "cp-bound-accounts"]) {
       const node = $(id);
       if (node) node.value = "";
+    }
+    const planBadge = $("plan-badge");
+    if (planBadge) {
+      planBadge.textContent = "";
+      planBadge.removeAttribute("title");
+      planBadge.classList.add("hidden");
     }
     invalidateCodeOperations();
     state.switchingCarpool = false;
@@ -312,8 +319,14 @@
       showLogin();
     });
 
-    $("btn-refresh").addEventListener("click", () => refreshActiveTab());
-    $("btn-manual-official").addEventListener("click", openManualOfficialModal);
+    $("btn-refresh").addEventListener("click", () => {
+      if (state.switchingCarpool) return;
+      refreshActiveTab();
+    });
+    $("btn-manual-official").addEventListener("click", () => {
+      if (state.switchingCarpool) return;
+      openManualOfficialModal();
+    });
     for (const id of ["btn-theme-toggle", "btn-login-theme-toggle"]) {
       const btn = $(id);
       if (btn) btn.addEventListener("click", cycleTheme);
@@ -321,6 +334,7 @@
 
     document.querySelectorAll("#window-tabs .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (state.switchingCarpool) return;
         document.querySelectorAll("#window-tabs .seg-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.windowKey = btn.dataset.window;
@@ -330,6 +344,7 @@
 
     document.querySelectorAll("#display-mode-tabs .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (state.switchingCarpool) return;
         document.querySelectorAll("#display-mode-tabs .seg-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.displayMode = btn.dataset.display;
@@ -338,12 +353,14 @@
     });
 
     $("pool-filter").addEventListener("change", (e) => {
+      if (state.switchingCarpool) return;
       state.poolFilter = e.target.value;
       loadDashboard();
     });
 
     document.querySelectorAll("#owner-tabs .tab-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (state.switchingCarpool) return;
         document.querySelectorAll("#owner-tabs .tab-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.activeTab = btn.dataset.tab;
@@ -367,9 +384,34 @@
       const tok = currentTokens();
       closeModal();
       sel.disabled = true;
+      const clearPlanUI = () => {
+        const planBadgeSw = $("plan-badge");
+        if (planBadgeSw) {
+          planBadgeSw.textContent = "";
+          planBadgeSw.removeAttribute("title");
+          planBadgeSw.classList.add("hidden");
+        }
+        const planInputSw = $("cp-plan-name");
+        if (planInputSw) planInputSw.value = "";
+        const presetBoxSw = $("plan-preset-chips");
+        if (presetBoxSw) presetBoxSw.replaceChildren();
+      };
+      const setControlsDisabled = (disabled) => {
+        for (const cid of ["btn-refresh", "btn-manual-official", "pool-filter"]) {
+          const el = $(cid);
+          if (el) el.disabled = disabled;
+        }
+        document.querySelectorAll("#window-tabs .seg-btn, #display-mode-tabs .seg-btn, #owner-tabs .tab-btn").forEach((b) => {
+          b.disabled = disabled;
+        });
+      };
+      clearPlanUI();
+      setControlsDisabled(true);
       try {
         await scopedFetch("/api/owner/switch-carpool", { method: "POST", body: { carpool_id: id } }, tok);
+        if (isStaleToken(tok)) return;
         await loadCarpools(tok);
+        if (isStaleToken(tok)) return;
         await refreshActiveTab();
         if (!isStaleToken(tok)) U.toast("已切换车队");
       } catch (err) {
@@ -377,6 +419,7 @@
         U.toast("切换车队失败: " + err.message);
       } finally {
         sel.disabled = false;
+        setControlsDisabled(false);
         if (!isStaleToken(tok)) {
           state.switchingCarpool = false;
           if (state.currentCarpool) sel.value = String(state.currentCarpool.id);
@@ -453,7 +496,23 @@
       throw err;
     }
     if (isStaleToken(tok)) return;
+    if (state.currentCarpool && data.carpool && Number(data.carpool.id) !== Number(state.currentCarpool.id)) {
+      return;
+    }
     state.currentCarpool = data.carpool;
+    const planBadgeEl = $("plan-badge");
+    if (planBadgeEl) {
+      const pName = typeof data.plan_name === "string" ? data.plan_name.trim() : "";
+      if (pName) {
+        planBadgeEl.textContent = "✦ " + pName;
+        planBadgeEl.title = pName + " · " + (data.plan_source === "configured" ? "车主已配置套餐名称" : "按当前 Gemini 实测 7d 容量自动推算");
+        planBadgeEl.classList.remove("hidden");
+      } else {
+        planBadgeEl.textContent = "";
+        planBadgeEl.removeAttribute("title");
+        planBadgeEl.classList.add("hidden");
+      }
+    }
     const banner = $("unconfigured-banner");
     const unc = data.unconfigured_models || [];
     if (unc.length > 0) {
@@ -503,8 +562,9 @@
       const poolTone = p.pool === "claude_gpt" ? "claude_gpt" : "gemini";
       const fillTone = usedPct >= 90 ? "critical" : (usedPct >= 75 ? "warn" : poolTone);
       const dotCls = usedPct >= 90 ? "critical" : poolTone;
-      const badgeCls = p.cap_source === "calibrated" ? "pill ok" : "pill";
-      const badgeText = p.cap_source === "calibrated" ? "官方校准" : "参考容量";
+      const isTodayCalibrated = p.window_key === "today" && !p.has_official_snapshot && p.cap_source === "calibrated";
+      const badgeCls = (p.cap_source === "calibrated" || isTodayCalibrated) ? "pill ok" : "pill";
+      const badgeText = isTodayCalibrated ? "实测日均" : (p.cap_source === "calibrated" ? "官方校准" : "参考容量");
       const filledCells = Math.round(displayPct / 5);
       const cells = [];
       for (let i = 0; i < 20; i++) {
@@ -512,7 +572,7 @@
       }
       const subText = p.has_official_snapshot
         ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照"))
-        : "尚无官方快照";
+        : (isTodayCalibrated ? "周池实测 ÷ 7 推算" : "尚无官方快照");
       const resetAbs = p.reset_time ? U.fmtResetShort(p.reset_time) : "";
       const resetText = p.reset_time ? U.fmtCountdown(p.reset_time) : "无快照";
 
@@ -683,7 +743,6 @@
       const delta = summedSpend > 0 && benchPct > 0 ? (teamSharePct - benchPct) : 0;
 
       const quotas = (me.quotas || []).filter((q) => {
-        if (state.windowKey === "today") return false;
         if (q.window_key !== state.windowKey) return false;
         if (state.poolFilter !== "all" && q.pool !== state.poolFilter) return false;
         return true;
@@ -1070,9 +1129,38 @@
     const tok = currentTokens();
     const s = await scopedFetch("/api/admin/settings", {}, tok);
     if (isStaleToken(tok)) return;
+    if (state.currentCarpool && s.carpool && Number(s.carpool.id) !== Number(state.currentCarpool.id)) {
+      return;
+    }
     state.currentCarpool = s.carpool;
     renderCarpoolCodeBar(state.currentCarpool);
     $("cp-name").value = s.carpool.name;
+    const planInput = $("cp-plan-name");
+    if (planInput) planInput.value = s.carpool.plan_name || "";
+    const presetBox = $("plan-preset-chips");
+    if (presetBox) {
+      U.clear(presetBox);
+      const presets = [
+        "Google 家庭组 Ultra 20x",
+        "Google AI Ultra",
+        "Google AI Pro",
+        "Team Standard",
+        "Team Premium",
+        "清空（自动推算）",
+      ];
+      for (const label of presets) {
+        const isClear = label === "清空（自动推算）";
+        presetBox.appendChild(U.el("button", {
+          type: "button",
+          class: "plan-chip",
+          text: label,
+          onclick: () => {
+            const inp = $("cp-plan-name");
+            if (inp) inp.value = isClear ? "" : label;
+          },
+        }));
+      }
+    }
     $("cp-max-seats").value = s.carpool.max_seats;
     $("cp-bound-accounts").value = s.carpool.bound_accounts || "";
     $("cp-strict").checked = Boolean(s.carpool.strict_account_match);
@@ -1110,12 +1198,14 @@
 
   async function saveCarpoolSettings(e) {
     e.preventDefault();
+    if (state.switchingCarpool) return;
     const tok = currentTokens();
     try {
       await scopedFetch("/api/admin/settings", {
         method: "PUT",
         body: {
           name: $("cp-name").value.trim(),
+          plan_name: $("cp-plan-name") ? $("cp-plan-name").value.trim() : "",
           max_seats: Number($("cp-max-seats").value || 0),
           bound_accounts: $("cp-bound-accounts").value.trim(),
           strict_account_match: $("cp-strict").checked,

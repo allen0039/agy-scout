@@ -1142,3 +1142,159 @@ test('后台轮询仅在真正上传新 usage 且距上次拉取超 5s 时顺带
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+function assertStrictJsonValue(value: unknown, pathLabel = '$'): void {
+  if (value === null) return
+  const t = typeof value
+  if (t === 'boolean' || t === 'string') return
+  if (t === 'number') {
+    assert.ok(Number.isFinite(value as number), `non-finite number at ${pathLabel}: ${String(value)}`)
+    return
+  }
+  if (t === 'undefined' || t === 'function' || t === 'symbol' || t === 'bigint') {
+    assert.fail(`non-JSON value (${t}) at ${pathLabel}`)
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertStrictJsonValue(value[i], `${pathLabel}[${i}]`)
+    }
+    return
+  }
+  if (t === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      assertStrictJsonValue(v, `${pathLabel}.${k}`)
+    }
+  }
+}
+
+test('quota.fetchDashboard 返回值严格通过 JSON-RPC 校验（4 窗口 × 3 池无 undefined/NaN/Infinity）', async () => {
+  const dir = makeTempDir('agy-orca-jsonrpc-')
+  try {
+    const fake = createFakeServer()
+    const host = mockHost({
+      settings: {
+        serverUrl: 'https://quota.example.com',
+        carpoolCode: 'AGYS-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com'
+      }
+    })
+    const activate = createWorkerActivation({
+      transport: fake.transport,
+      sourceRoots: [],
+      appStoragePath: path.join(dir, 'missing.json'),
+      stateFilePath: path.join(dir, 'state.json'),
+      autoStartBackground: false
+    })
+    const worker = await mountWorker({ default: activate, deactivate }, { host })
+    try {
+      await worker.request('quota.syncNow')
+      for (const w of ['5h', '7d', 'today', '30d'] as const) {
+        for (const p of ['all', 'gemini', 'claude_gpt'] as const) {
+          const snap = await worker.request('quota.fetchDashboard', { window: w, pool: p })
+          assertStrictJsonValue(snap, `fetchDashboard(${w},${p})`)
+        }
+      }
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('sanitizeForJsonRpc、normalizeDashboardDTO 与 buildBroadcastSnapshot 严格过滤非法 JSON 值与溢出', async () => {
+  const { normalizeDashboardDTO, finiteNum } = await import('./api-client.ts')
+  const { sanitizeForJsonRpc } = await import('./protocol.ts')
+
+  // finiteNum handles symbol, bigint, NaN, ±Infinity without throwing
+  assert.equal(finiteNum(Symbol('x'), 7), 7)
+  assert.equal(finiteNum(1n, 7), 7)
+  assert.equal(finiteNum(Infinity, 0), 0)
+  assert.equal(finiteNum(-Infinity, 0), 0)
+  assert.equal(finiteNum(NaN, 0), 0)
+
+  const makeEightValueFixture = () => ({
+    keep: 'ok',
+    u: undefined,
+    n: NaN,
+    posInf: Infinity,
+    negInf: -Infinity,
+    fn: () => {},
+    bi: 1n,
+    sym: Symbol('x'),
+    overflow: 1e308 + 1e308,
+    arr: [undefined, NaN, Infinity, -Infinity, () => {}, 1n, Symbol('x'), 1e308 + 1e308, 'tail']
+  })
+  const expectedCleanedFixture = {
+    keep: 'ok',
+    n: 0,
+    posInf: 0,
+    negInf: 0,
+    overflow: 0,
+    arr: [null, 0, 0, 0, null, null, null, 0, 'tail']
+  }
+
+  // 1. Direct sanitizeForJsonRpc
+  const cleaned = sanitizeForJsonRpc(makeEightValueFixture()) as Record<string, unknown>
+  assertStrictJsonValue(cleaned, 'sanitizeForJsonRpc')
+  assert.deepEqual(cleaned, expectedCleanedFixture)
+  for (const dropped of ['u', 'fn', 'bi', 'sym']) {
+    assert.equal(dropped in cleaned, false, `expected key ${dropped} omitted`)
+  }
+
+  // 2. normalizeDashboardDTO non-pools passthrough path
+  const passthrough = normalizeDashboardDTO(makeEightValueFixture() as unknown as Record<string, unknown>, '7d', 'all')
+  assertStrictJsonValue(passthrough, 'normalizeDashboardDTO(passthrough)')
+  assert.deepEqual(passthrough, expectedCleanedFixture)
+
+  // 3. normalizeDashboardDTO pools path with 8-value fixture + two-finite-operand overflow
+  const dirtyDash = {
+    ...makeEightValueFixture(),
+    window: '7d',
+    pool_filter: 'all',
+    pools: [
+      { pool: 'gemini', window_key: '7d', spent_usd: 1e308, effective_cap_usd: 1e308, reference_cap_usd: 1e308, used_pct: NaN, remaining_pct: Infinity, has_official_snapshot: false },
+      { pool: 'claude_gpt', window_key: '7d', spent_usd: 1e308, effective_cap_usd: 1e308, reference_cap_usd: 1e308, used_pct: -Infinity, remaining_pct: Symbol('x'), has_official_snapshot: false }
+    ],
+    members: [
+      {
+        member: { id: 1, name: 'Alice', email: 'alice@gmail.com', role: 'admin', enabled: true, device_count: 1, share_weight: 1n },
+        gemini_spent_usd: 1e308,
+        claude_spent_usd: 1e308,
+        total_spent_usd: 1e308 + 1e308,
+        quotas: [],
+        rule_statuses: []
+      }
+    ]
+  }
+  const normalized = normalizeDashboardDTO(dirtyDash as unknown as Record<string, unknown>, '7d', 'all')
+  assertStrictJsonValue(normalized, 'normalizeDashboardDTO(overflow)')
+  assert.equal((normalized.team as Record<string, unknown>).total_cost_usd, 0)
+  assert.equal((normalized.team as Record<string, unknown>).pool_cap_usd, 0)
+  assert.equal(normalized.overflow, 0)
+  assert.deepEqual(normalized.arr, expectedCleanedFixture.arr)
+  for (const dropped of ['u', 'fn', 'bi', 'sym']) {
+    assert.equal(dropped in normalized, false, `expected key ${dropped} omitted in pools path`)
+  }
+
+  // 4. buildBroadcastSnapshot with 8-value fixture + computed overflowing aggregate
+  const snap = buildBroadcastSnapshot({
+    settings: { serverUrl: '', carpoolCode: '', email: '', syncIntervalSec: 15, paused: false, statusBarEnabled: false, syncOfficialQuota: false },
+    connection: { status: 'connected', error: '', serverUrl: '', carpoolName: '', memberName: '', memberEmail: '', memberRole: '', tokenPrefix: '', strictAccountMatch: true, paused: false, lastScanAt: '', lastSyncAt: '', lastDashboardAt: '' },
+    detectedAccount: { masked: '', source: '', matchStatus: 'unconfigured' },
+    stats: { filesDiscovered: 0, pendingUsage: 0, syncedUsageTotal: 0, filteredCount: 0 },
+    dashboard: { ...dirtyDash, team: { total_cost_usd: 1e308 + 1e308 } } as unknown as DashboardResponse,
+    dashboardWindow: '7d',
+    dashboardPool: 'all',
+    displayMode: 'remaining',
+    dashboardError: ''
+  })
+  assertStrictJsonValue(snap, 'buildBroadcastSnapshot(dirty)')
+  const bDash = snap.dashboard as unknown as Record<string, unknown>
+  assert.equal((bDash.team as Record<string, unknown>).total_cost_usd, 0)
+  assert.equal(bDash.overflow, 0)
+  assert.deepEqual(bDash.arr, expectedCleanedFixture.arr)
+  for (const dropped of ['u', 'fn', 'bi', 'sym']) {
+    assert.equal(dropped in bDash, false, `expected key ${dropped} omitted in broadcast snapshot`)
+  }
+})

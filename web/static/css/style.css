@@ -380,6 +380,42 @@ html, body {
   color: var(--indigo-text);
 }
 
+.plan-pill {
+  background: var(--indigo-soft);
+  border-color: var(--border);
+  color: var(--indigo-text);
+  font-weight: 600;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.plan-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.plan-chip {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.plan-chip:hover {
+  background: var(--indigo-soft);
+  border-color: var(--border-strong, var(--border));
+  color: var(--indigo-text);
+}
+
 /* Primary owner navigation tabs */
 .primary-tabs {
   display: flex;

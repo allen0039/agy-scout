@@ -25,6 +25,7 @@ import {
   normalizeServerUrl,
   normalizeSettings,
   PLUGIN_VERSION,
+  sanitizeForJsonRpc,
   STATUS_BAR_ITEM_ID,
   STORAGE_AUTH_KEY,
   STORAGE_PANEL_PREFS_KEY,
@@ -142,34 +143,37 @@ function parseCachedAuth(raw: unknown): CachedAuthRecord {
 
 /** 构造严格小于 240 KiB 的广播快照，确保永不触发 Orca panels.post 256 KiB 限制。 */
 export function buildBroadcastSnapshot(snapshot: WorkerStatusSnapshot): WorkerStatusSnapshot {
-  const serialized = JSON.stringify(snapshot)
+  const safeSnapshot = sanitizeForJsonRpc(snapshot)
+  const serialized = JSON.stringify(safeSnapshot)
   if (Buffer.byteLength(serialized, 'utf8') <= MAX_BROADCAST_SNAPSHOT_BYTES) {
-    return snapshot
+    return safeSnapshot
   }
-  if (!snapshot.dashboard) return snapshot
+  if (!safeSnapshot.dashboard) return safeSnapshot
   const compactDashboard: DashboardResponse = {
-    ...snapshot.dashboard,
-    models: snapshot.dashboard.models?.slice(0, 12),
-    members: snapshot.dashboard.members.map((m) => ({
+    ...safeSnapshot.dashboard,
+    ...(Array.isArray(safeSnapshot.dashboard.models)
+      ? { models: safeSnapshot.dashboard.models.slice(0, 12) }
+      : {}),
+    members: safeSnapshot.dashboard.members.map((m) => ({
       ...m,
-      models: m.models?.slice(0, 4)
+      ...(Array.isArray(m.models) ? { models: m.models.slice(0, 4) } : {})
     }))
   }
-  const compact: WorkerStatusSnapshot = {
-    ...snapshot,
+  const compact: WorkerStatusSnapshot = sanitizeForJsonRpc({
+    ...safeSnapshot,
     dashboard: compactDashboard
-  }
+  })
   if (Buffer.byteLength(JSON.stringify(compact), 'utf8') <= MAX_BROADCAST_SNAPSHOT_BYTES) {
     return compact
   }
-  return {
+  return sanitizeForJsonRpc({
     ...compact,
     dashboard: {
       ...compactDashboard,
       models: [],
       members: compactDashboard.members.map((m) => ({ ...m, models: [] }))
     }
-  }
+  })
 }
 
 function formatIsoNow(nowMs: () => number): string {
@@ -1118,7 +1122,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         } else if (!lastScanAt && deps.autoStartBackground !== false) {
           void runSyncCycle({ fetchDashboard: true, onlyIfMissingDashboard: true })
         }
-        return buildBroadcastSnapshot(buildSnapshot()) as unknown as JsonValue
+        return sanitizeForJsonRpc(buildBroadcastSnapshot(buildSnapshot())) as unknown as JsonValue
       })
     )
 
@@ -1129,7 +1133,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
             ? (input as unknown as SaveSettingsInput)
             : {}
         const snap = await applySettingsUpdate(patch)
-        return snap as unknown as JsonValue
+        return sanitizeForJsonRpc(snap) as unknown as JsonValue
       })
     )
 
@@ -1240,14 +1244,14 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     disposables.push(
       orca.panels.handle('quota.syncNow', async () => {
         await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
-        return buildBroadcastSnapshot(buildSnapshot()) as unknown as JsonValue
+        return sanitizeForJsonRpc(buildBroadcastSnapshot(buildSnapshot())) as unknown as JsonValue
       })
     )
 
     disposables.push(
       orca.panels.handle('quota.syncOfficialQuota', async () => {
         const res = await runManualOfficialQuotaSync()
-        return res as unknown as JsonValue
+        return sanitizeForJsonRpc(res) as unknown as JsonValue
       })
     )
 
@@ -1265,7 +1269,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         }
         await ensureJoined(true, grantToken)
         await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
-        return buildBroadcastSnapshot(buildSnapshot()) as unknown as JsonValue
+        return sanitizeForJsonRpc(buildBroadcastSnapshot(buildSnapshot())) as unknown as JsonValue
       })
     )
 
@@ -1288,7 +1292,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         await updateStatusBar()
         const snap = buildBroadcastSnapshot(buildSnapshot())
         broadcastState()
-        return snap as unknown as JsonValue
+        return sanitizeForJsonRpc(snap) as unknown as JsonValue
       })
     )
 
@@ -1303,7 +1307,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         await persistPanelPrefs(dashboardWindow, dashboardPool, nextMode)
         const snap = buildBroadcastSnapshot(buildSnapshot())
         broadcastState()
-        return snap as unknown as JsonValue
+        return sanitizeForJsonRpc(snap) as unknown as JsonValue
       })
     )
 
@@ -1313,7 +1317,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         stateStore.resetForRescan(false)
         stateStore.save()
         await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
-        return buildBroadcastSnapshot(buildSnapshot()) as unknown as JsonValue
+        return sanitizeForJsonRpc(buildBroadcastSnapshot(buildSnapshot())) as unknown as JsonValue
       })
     )
 
@@ -1325,7 +1329,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
             : {}
         const nextPaused = typeof obj.paused === 'boolean' ? obj.paused : !settings.paused
         const snap = await applySettingsUpdate({ paused: nextPaused })
-        return snap as unknown as JsonValue
+        return sanitizeForJsonRpc(snap) as unknown as JsonValue
       })
     )
 

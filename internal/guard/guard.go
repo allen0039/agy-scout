@@ -133,6 +133,8 @@ type MemberEvaluation struct {
 // EvaluationReport 聚合一个车队在指定时刻的完整风控与额度快照。
 type EvaluationReport struct {
 	Carpool            storage.Carpool                   `json:"carpool"`
+	ResolvedPlanName   string                            `json:"plan_name,omitempty"`
+	PlanSource         string                            `json:"plan_source,omitempty"`
 	EvaluatedAt        string                            `json:"evaluated_at"`
 	WindowKey          string                            `json:"window_key"`
 	Pools              []PoolSummary                     `json:"pools"`
@@ -733,19 +735,26 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 			}
 
 			refCap := ps.Cap7dUSD
+			effCap := refCap
+			capSource := "reference"
 			switch wk {
 			case "5h":
 				refCap = ps.Cap5hUSD
+				effCap = refCap
 			case "30d":
 				refCap = ps.Cap30dUSD
 				if refCap <= 0 {
 					refCap = ps.Cap7dUSD * 4
 				}
+				effCap = refCap
 			case "today":
 				refCap = ps.Cap7dUSD / 7.0
+				effCap = refCap
+				if weekSum, ok := allPoolSummaries[pool]["7d"]; ok && weekSum.CapSource == "calibrated" && weekSum.rawEffectiveCapUSD > 0 {
+					effCap = weekSum.rawEffectiveCapUSD / 7.0
+					capSource = "calibrated"
+				}
 			}
-			effCap := refCap
-			capSource := "reference"
 			hasSnap := false
 			offRemPct := 100.0
 			offSrc := ""
@@ -840,7 +849,11 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	}
 
 	resolveMemberQuota := func(m storage.Member, pool, wk string) (pct float64, source string, capUSD float64) {
-		k := fmt.Sprintf("%d|%s|%s", m.ID, pool, wk)
+		ovWK := wk
+		if ovWK == "today" {
+			ovWK = "7d"
+		}
+		k := fmt.Sprintf("%d|%s|%s", m.ID, pool, ovWK)
 		if ov, ok := overrideMap[k]; ok {
 			pct = ov
 			source = "override"
@@ -949,9 +962,9 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 			}
 		}
 
-		quotas := make([]MemberQuotaSummary, 0, 6)
+		quotas := make([]MemberQuotaSummary, 0, 8)
 		for _, pool := range poolList {
-			for _, wk := range []string{"5h", "7d", "30d"} {
+			for _, wk := range []string{"5h", "7d", "30d", "today"} {
 				sum := allPoolSummaries[pool][wk]
 				ws, _ := parseRFC3339(sum.WindowStart)
 				we, _ := parseRFC3339(sum.WindowEnd)
@@ -1120,8 +1133,24 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 		allPoolSummaries[pricing.PoolClaudeGPT][selectedWK],
 	}
 
+	resolvedPlanName := strings.TrimSpace(cp.PlanName)
+	planSource := ""
+	if resolvedPlanName != "" {
+		planSource = "configured"
+	} else if gem7d, ok := allPoolSummaries[pricing.PoolGemini]["7d"]; ok && gem7d.CapSource == "calibrated" && gem7d.rawEffectiveCapUSD > 0 {
+		if gem7d.rawEffectiveCapUSD >= 250 {
+			resolvedPlanName = "Google AI Ultra（推算）"
+			planSource = "inferred"
+		} else if gem7d.rawEffectiveCapUSD >= 40 {
+			resolvedPlanName = "Google AI Pro（推算）"
+			planSource = "inferred"
+		}
+	}
+
 	return &EvaluationReport{
 		Carpool:            *cp,
+		ResolvedPlanName:   resolvedPlanName,
+		PlanSource:         planSource,
 		EvaluatedAt:        nowUTC.Format(time.RFC3339),
 		WindowKey:          selectedWK,
 		Pools:              selectedPools,
@@ -1194,6 +1223,9 @@ func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 			continue
 		}
 		for _, q := range me.Quotas {
+			if q.WindowKey == "today" {
+				continue
+			}
 			if q.Status == "ok" {
 				continue
 			}

@@ -1584,13 +1584,43 @@ test('normalizeDashboardDTO 正确处理真实服务端 DTO（4 窗口 × 3 池�
     }
   }
 
-  // Today window does NOT leak a gemini-only calendar_day rule onto pool='all' or 'claude_gpt'
+  // Today window synthesizes 1/7 daily quotas from 7d when server omits today quotas, and keeps exact-pool calendar_day rule override
   const normTodayAll = normalizeDashboardDTO({ ...fixture, window: 'today', pool_filter: 'all' }, 'today', 'all');
-  assert.equal(normTodayAll.members[0].quota_cap_usd, 0);
+  assert.ok(Math.abs(normTodayAll.members[0].pool_quotas.gemini.cap_usd - 500 / 7) < 0.01);
+  assert.ok(Math.abs(normTodayAll.members[0].quota_cap_usd - 500 / 7) < 0.01);
   const normTodayClaude = normalizeDashboardDTO({ ...fixture, window: 'today', pool_filter: 'claude_gpt' }, 'today', 'claude_gpt');
   assert.equal(normTodayClaude.members[0].quota_cap_usd, 0);
   const normTodayGem = normalizeDashboardDTO({ ...fixture, window: 'today', pool_filter: 'gemini' }, 'today', 'gemini');
   assert.equal(normTodayGem.members[0].quota_cap_usd, 175); // 500 * 35% exact-pool match only!
+
+  // formatPoolMetaSummary shows 周池实测 ÷ 7 on calibrated today pool without official snapshot
+  const todayCalSummary = helpers.formatPoolMetaSummary({
+    window: 'today',
+    official_available: false,
+    cap_source: 'calibrated',
+    cost_usd: 12.5,
+    reference_cap_usd: 342.86,
+    effective_cap_usd: 46.67,
+  });
+  assert.ok(todayCalSummary.includes('周池实测 ÷ 7'), `expected 周池实测 ÷ 7 in: ${todayCalSummary}`);
+  const todayRefSummary = helpers.formatPoolMetaSummary({
+    window: 'today',
+    official_available: false,
+    cap_source: 'reference',
+    cost_usd: 1.2,
+    reference_cap_usd: 7.14,
+    effective_cap_usd: 7.14,
+  });
+  assert.ok(todayRefSummary.includes('静态参考'), `expected 静态参考 in: ${todayRefSummary}`);
+
+  // CSS truncation rules exist inside the specific .badge-plan rule block
+  const magpieCss = fs.readFileSync(new URL('../page/style.css', import.meta.url), 'utf8');
+  const badgePlanMatch = magpieCss.match(/\.badge-plan\s*\{([^}]*)\}/);
+  assert.ok(badgePlanMatch, 'expected .badge-plan rule block in style.css');
+  const badgePlanBlock = badgePlanMatch[1];
+  for (const prop of ['max-width', 'min-width', 'overflow: hidden', 'text-overflow: ellipsis', 'white-space: nowrap']) {
+    assert.ok(badgePlanBlock.includes(prop), `expected ${prop} inside .badge-plan block: ${badgePlanBlock}`);
+  }
 
   // Telemetry, heartbeat_status, benchmark share_pct (never falling back to team_share_pct), top_models & metadata
   const teleFixture = {

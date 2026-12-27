@@ -559,3 +559,109 @@ func TestCarpoolRevealCodeEndpoint(t *testing.T) {
 		t.Fatalf("legacy carpool reveal-code expected 409, got %d body=%s", rLegacy.Code, rLegacy.Body.String())
 	}
 }
+
+func TestCarpoolPlanNameSettingsAndDashboard(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "plan_srv.db")
+	store, err := storage.OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	if _, err := store.EnsureBootstrap("agys_own_plan_test"); err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	srv := New(store)
+
+	rOwner := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "agys_own_plan_test"}, nil, "")
+	var ownerCookie *http.Cookie
+	for _, c := range rOwner.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
+		}
+	}
+	if ownerCookie == nil {
+		t.Fatalf("expected owner cookie")
+	}
+
+	// 1. Set plan_name via PUT /api/admin/settings
+	rSet := doJSONReq(srv, http.MethodPut, "/api/admin/settings", map[string]any{
+		"name":      "家庭车队",
+		"plan_name": "Google 家庭组 Ultra 20x",
+		"max_seats": 5,
+	}, ownerCookie, "")
+	if rSet.Code != http.StatusOK {
+		t.Fatalf("PUT /api/admin/settings expected 200, got %d body=%s", rSet.Code, rSet.Body.String())
+	}
+
+	// 2. True stale-AuthContext interleaving: capture old AuthContext, update plan_name directly in store, then invoke handleAdminUpdateSettings with omitted plan_name
+	cps, err := store.ListCarpools()
+	if err != nil || len(cps) == 0 {
+		t.Fatalf("ListCarpools: err=%v len=%d", err, len(cps))
+	}
+	staleCarpool := cps[0]
+	staleCarpool.PlanName = "Old Plan"
+	staleAuth := &AuthContext{
+		Role:      storage.SessionTypeOwner,
+		IsOwner:   true,
+		CarpoolID: staleCarpool.ID,
+		Carpool:   &staleCarpool,
+	}
+	if _, err := store.UpdateCarpoolSettingsWithPlan(staleCarpool.ID, staleCarpool.Name, "Concurrent New Plan", staleCarpool.MaxSeats, staleCarpool.BoundAccounts, staleCarpool.StrictAccountMatch); err != nil {
+		t.Fatalf("concurrent UpdateCarpoolSettingsWithPlan: %v", err)
+	}
+	staleBody := bytes.NewBufferString(`{"name":"并发改名车队","max_seats":7}`)
+	staleReq := httptest.NewRequest(http.MethodPut, "http://scout.local/api/admin/settings", staleBody)
+	staleReq.Header.Set("Content-Type", "application/json")
+	staleRec := httptest.NewRecorder()
+	srv.handleAdminUpdateSettings(staleRec, staleReq, staleAuth)
+	if staleRec.Code != http.StatusOK {
+		t.Fatalf("stale handleAdminUpdateSettings expected 200, got %d body=%s", staleRec.Code, staleRec.Body.String())
+	}
+
+	// Verify DB preserved Concurrent New Plan while updating name & max_seats
+	afterStale, err := store.GetCarpoolByID(staleCarpool.ID)
+	if err != nil || afterStale == nil {
+		t.Fatalf("GetCarpoolByID after stale update: err=%v cp=%+v", err, afterStale)
+	}
+	if afterStale.PlanName != "Concurrent New Plan" || afterStale.Name != "并发改名车队" || afterStale.MaxSeats != 7 {
+		t.Fatalf("stale auth overwrote plan_name or failed to update fields: %+v", afterStale)
+	}
+
+	// 3. GET /api/dashboard returns the concurrently updated plan_name
+	rDash := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool=all", nil, ownerCookie, "")
+	if rDash.Code != http.StatusOK {
+		t.Fatalf("GET /api/dashboard expected 200, got %d body=%s", rDash.Code, rDash.Body.String())
+	}
+	var dash struct {
+		PlanName   string `json:"plan_name"`
+		PlanSource string `json:"plan_source"`
+	}
+	if err := json.Unmarshal(rDash.Body.Bytes(), &dash); err != nil {
+		t.Fatalf("decode dashboard: %v", err)
+	}
+	if dash.PlanName != "Concurrent New Plan" || dash.PlanSource != "configured" {
+		t.Fatalf("unexpected plan fields after omitted update: %+v", dash)
+	}
+
+	// 4. Explicit empty string clears plan_name
+	rClear := doJSONReq(srv, http.MethodPut, "/api/admin/settings", map[string]any{
+		"name":      "家庭车队",
+		"plan_name": "",
+		"max_seats": 6,
+	}, ownerCookie, "")
+	if rClear.Code != http.StatusOK {
+		t.Fatalf("PUT /api/admin/settings clear plan_name expected 200, got %d body=%s", rClear.Code, rClear.Body.String())
+	}
+	rDash2 := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool=all", nil, ownerCookie, "")
+	var dash2 struct {
+		PlanName   string `json:"plan_name"`
+		PlanSource string `json:"plan_source"`
+	}
+	if err := json.Unmarshal(rDash2.Body.Bytes(), &dash2); err != nil {
+		t.Fatalf("decode dashboard2: %v", err)
+	}
+	if dash2.PlanName != "" || dash2.PlanSource != "" {
+		t.Fatalf("expected cleared plan_name, got %+v", dash2)
+	}
+}

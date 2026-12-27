@@ -196,6 +196,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		"pool_filter":         poolFilter,
 		"evaluated_at":        rep.EvaluatedAt,
 		"carpool":             rep.Carpool,
+		"plan_name":           rep.ResolvedPlanName,
+		"plan_source":         rep.PlanSource,
 		"pools":               pools,
 		"team_stats":          teamStats,
 		"members":             membersDTO,

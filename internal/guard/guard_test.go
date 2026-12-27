@@ -3,6 +3,7 @@ package guard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -413,4 +414,221 @@ func TestFormatResetCountdown(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTodayDailyQuotaOneSeventhOfWeekly(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("日均配额测试", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m, _, err := store.CreateMember(cp.ID, "bob@gmail.com", "Bob", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	if err := store.SetMemberQuotaOverrides(cp.ID, m.ID, []storage.MemberQuotaOverride{
+		{Pool: pricing.PoolClaudeGPT, WindowKey: "7d", QuotaPct: 50},
+	}); err != nil {
+		t.Fatalf("SetMemberQuotaOverrides: %v", err)
+	}
+
+	loc := DefaultLocation()
+	now := time.Now().UTC()
+	localNow := now.In(loc)
+	todayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc).UTC()
+	eventAt := todayStart
+	if now.Sub(todayStart) >= time.Minute {
+		eventAt = now.Add(-time.Minute)
+	}
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{
+			SessionHash:  "todaytest00000001",
+			StepIndex:    1,
+			CreatedAt:    eventAt.Format(time.RFC3339),
+			Model:        "claude-opus-5-5",
+			OutputTokens: 1_000_000,
+		},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshot(cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "3p-weekly",
+		RemainingFraction: 0.80,
+		ResetTime:         now.Add(5 * 24 * time.Hour).Format(time.RFC3339),
+		ObservedAt:        now.Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("UpsertQuotaSnapshot: %v", err)
+	}
+
+	disp := &captureDispatcher{}
+	eng := New(store, loc, disp)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	rep, err := eng.EvaluateCarpool(cp.ID, "today")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool today: %v", err)
+	}
+
+	gemToday := rep.AllPoolSummaries[pricing.PoolGemini]["today"]
+	gem7d := rep.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if gemToday.HasOfficialSnapshot {
+		t.Fatalf("expected gemini today HasOfficialSnapshot=false, got true")
+	}
+	if gemToday.CapSource != "reference" || math.Abs(gemToday.rawEffectiveCapUSD-gem7d.rawEffectiveCapUSD/7.0) > 0.01 {
+		t.Fatalf("expected uncalibrated gemini today cap = 7d/7, got today=%+v 7d=%+v", gemToday, gem7d)
+	}
+
+	claToday := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["today"]
+	cla7d := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	if claToday.HasOfficialSnapshot {
+		t.Fatalf("expected claude today HasOfficialSnapshot=false, got true")
+	}
+	if claToday.CapSource != "calibrated" || math.Abs(claToday.rawEffectiveCapUSD-cla7d.rawEffectiveCapUSD/7.0) > 0.01 {
+		t.Fatalf("expected calibrated claude today cap = 7d/7, got today=%+v 7d=%+v", claToday, cla7d)
+	}
+
+	var foundToday bool
+	var cap7d, capToday float64
+	for _, q := range rep.Members[0].Quotas {
+		if q.Pool == pricing.PoolClaudeGPT && q.WindowKey == "7d" {
+			cap7d = q.CapUSD
+		}
+		if q.Pool == pricing.PoolClaudeGPT && q.WindowKey == "today" {
+			foundToday = true
+			capToday = q.CapUSD
+			if q.QuotaSource != "override" || math.Abs(q.QuotaPct-50.0) > 0.01 {
+				t.Fatalf("expected today to inherit 7d override 50%%, got %+v", q)
+			}
+			if q.SpentUSD <= 0 || q.CapUSD <= 0 || q.UsedPct <= 0 || q.Status != "critical" {
+				t.Fatalf("expected non-zero critical today quota, got %+v", q)
+			}
+		}
+	}
+	if !foundToday || math.Abs(capToday-cap7d/7.0) > 0.05 {
+		t.Fatalf("expected member today cap = 7d cap / 7 (found=%v capToday=%.2f cap7d=%.2f)", foundToday, capToday, cap7d)
+	}
+
+	rules, err := store.ListLimitRules(cp.ID)
+	if err != nil {
+		t.Fatalf("ListLimitRules: %v", err)
+	}
+	var calDayRuleID int64
+	for _, r := range rules {
+		if r.Enabled && r.Pool == pricing.PoolClaudeGPT && r.WindowType == "calendar_day" {
+			calDayRuleID = r.ID
+			break
+		}
+	}
+	if calDayRuleID == 0 {
+		t.Fatalf("expected seeded enabled claude_gpt calendar_day rule")
+	}
+	wantCalDayKey := fmt.Sprintf("custom_limit_rule:%d:%d:critical", calDayRuleID, m.ID)
+
+	if _, err := eng.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("CheckAndAlert: %v", err)
+	}
+	sawCustomRuleAlert := false
+	for _, a := range disp.alerts {
+		if containsSubstr(a.RuleKey, "member_window_quota:") && containsSubstr(a.RuleKey, ":today:") {
+			t.Fatalf("unexpected default today quota alert emitted: %s", a.RuleKey)
+		}
+		if a.RuleKey == wantCalDayKey {
+			sawCustomRuleAlert = true
+		}
+	}
+	if !sawCustomRuleAlert {
+		t.Fatalf("expected exact custom calendar_day rule alert %q, got alerts=%+v", wantCalDayKey, disp.alerts)
+	}
+}
+
+func TestInferredPlanNameThresholds(t *testing.T) {
+	now := time.Now().UTC()
+	cases := []struct {
+		name        string
+		outputToks  int64
+		wantCapUSD  float64
+		wantPlan    string
+		wantSrc     string
+	}{
+		{"ultra exact 250", 62_500_000, 250.0, "Google AI Ultra（推算）", "inferred"},
+		{"pro just below 250", 62_250_000, 249.0, "Google AI Pro（推算）", "inferred"},
+		{"pro exact 40", 10_000_000, 40.0, "Google AI Pro（推算）", "inferred"},
+		{"empty just below 40", 9_750_000, 39.0, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := storage.OpenServerStore(":memory:")
+			if err != nil {
+				t.Fatalf("OpenServerStore: %v", err)
+			}
+			defer store.Close()
+			cp, _, err := store.CreateCarpool(tc.name, 4)
+			if err != nil {
+				t.Fatalf("CreateCarpool: %v", err)
+			}
+			// Seed exact $1.00 / 1M output token price for deterministic boundary math (25% used => cap = 4 * spend)
+			if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+				ModelPattern: "gemini-boundary-test",
+				MatchType:    pricing.MatchTypeExact,
+				Pool:         pricing.PoolGemini,
+				OutputPrice:  1.0,
+				Enabled:      true,
+			}); err != nil {
+				t.Fatalf("UpsertPricing: %v", err)
+			}
+			m, _, err := store.CreateMember(cp.ID, "u@gmail.com", "U", "", "", storage.RoleMember, 1, -1, -1)
+			if err != nil {
+				t.Fatalf("CreateMember: %v", err)
+			}
+			if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+				{
+					SessionHash:  "planinfer00000001",
+					StepIndex:    1,
+					CreatedAt:    now.Add(-5 * time.Minute).Format(time.RFC3339),
+					Model:        "gemini-boundary-test",
+					OutputTokens: tc.outputToks,
+				},
+			}, now); err != nil {
+				t.Fatalf("InsertUsageEvents: %v", err)
+			}
+			if err := store.UpsertQuotaSnapshot(cp.ID, scanner.OfficialQuotaRecord{
+				BucketID:          "gemini-weekly",
+				RemainingFraction: 0.75,
+				ResetTime:         now.Add(5 * 24 * time.Hour).Format(time.RFC3339),
+				ObservedAt:        now.Format(time.RFC3339),
+			}, storage.QuotaSourceCLI, m.ID); err != nil {
+				t.Fatalf("UpsertQuotaSnapshot: %v", err)
+			}
+			eng := New(store, DefaultLocation(), nil)
+			eng.SetNowFunc(func() time.Time { return now })
+			rep, err := eng.EvaluateCarpool(cp.ID, "7d")
+			if err != nil {
+				t.Fatalf("EvaluateCarpool: %v", err)
+			}
+			gotCap := rep.AllPoolSummaries[pricing.PoolGemini]["7d"].EffectiveCapUSD
+			if math.Abs(gotCap-tc.wantCapUSD) > 0.001 {
+				t.Fatalf("%s: got cap=%.4f, want cap=%.4f", tc.name, gotCap, tc.wantCapUSD)
+			}
+			if rep.ResolvedPlanName != tc.wantPlan || rep.PlanSource != tc.wantSrc {
+				t.Fatalf("%s: got plan=%q src=%q, want plan=%q src=%q", tc.name, rep.ResolvedPlanName, rep.PlanSource, tc.wantPlan, tc.wantSrc)
+			}
+		})
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
 }

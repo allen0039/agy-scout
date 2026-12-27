@@ -226,6 +226,7 @@ code {
   align-items: center;
   gap: 9px;
   min-width: 0;
+  max-width: 100%;
   flex: 1 1 auto;
 }
 
@@ -242,6 +243,8 @@ code {
   gap: 7px;
   flex-wrap: wrap;
   min-width: 0;
+  max-width: 100%;
+  flex: 1 1 auto;
 }
 
 .brand-title {
@@ -588,6 +591,19 @@ code {
 .badge-danger { background: var(--danger-soft); border-color: transparent; color: var(--danger-text); }
 .badge-gemini { background: var(--neutral-soft); border-color: var(--border); color: var(--text-secondary); }
 .badge-claude { background: var(--neutral-soft); border-color: var(--border); color: var(--text-secondary); }
+.badge-plan {
+  display: inline-block;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+  background: var(--neutral-soft);
+  border-color: var(--border);
+  color: var(--text);
+  font-weight: 600;
+}
 .badge-neutral { background: var(--neutral-soft); border-color: var(--border); color: var(--text-muted); }
 
 .dot {

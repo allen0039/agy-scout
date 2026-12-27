@@ -211,6 +211,8 @@ export interface DashboardResponse {
   role: string
   is_owner: boolean
   can_manage_carpool: boolean
+  plan_name?: string
+  plan_source?: string
   carpool?: DashboardCarpool | null
   current_member?: DashboardCurrentMember | null
   account_filter?: {
@@ -437,4 +439,39 @@ export function normalizeDashboardPool(raw: unknown): DashboardPool {
 
 export function normalizeDisplayMode(raw: unknown): DisplayMode {
   return raw === 'used' ? 'used' : 'remaining'
+}
+
+/** 递归清洗载荷为严格合法的 JSON-RPC 值：省略 undefined 键、NaN/Infinity 归零、丢弃 function/symbol/bigint。 */
+export function sanitizeForJsonRpc<T>(value: T): T {
+  const clean = (v: unknown): unknown => {
+    if (v === null) return null
+    const t = typeof v
+    if (t === 'number') {
+      return Number.isFinite(v as number) ? v : 0
+    }
+    if (t === 'string' || t === 'boolean') return v
+    if (t === 'undefined' || t === 'function' || t === 'symbol' || t === 'bigint') {
+      return undefined
+    }
+    if (Array.isArray(v)) {
+      const arr: unknown[] = []
+      for (const item of v) {
+        const cleaned = clean(item)
+        arr.push(cleaned !== undefined ? cleaned : null)
+      }
+      return arr
+    }
+    if (t === 'object') {
+      const out: Record<string, unknown> = {}
+      for (const [k, rawVal] of Object.entries(v as Record<string, unknown>)) {
+        const cleaned = clean(rawVal)
+        if (cleaned !== undefined) {
+          out[k] = cleaned
+        }
+      }
+      return out
+    }
+    return undefined
+  }
+  return clean(value) as T
 }

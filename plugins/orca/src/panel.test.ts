@@ -924,9 +924,10 @@ test('normalizeDashboardDTO 覆盖 4 窗口 × 3 池过滤、today 独立语义�
     }
   }
 
-  // Today window does NOT leak a claude_gpt-only calendar_day rule onto pool='all' or 'gemini'
+  // Today window synthesizes 1/7 daily quotas from 7d when server omits today quotas, and applies explicit calendar_day rule override only on exact pool match
   const normTodayAll = normalizeDashboardDTO({ ...fixture, window: 'today', pool_filter: 'all' }, 'today', 'all') as Record<string, any>
-  assert.equal(normTodayAll.members[0].quota_cap_usd, 0)
+  assert.equal(normTodayAll.members[0].pool_quotas.claude_gpt.cap_usd, 50 / 7)
+  assert.ok(Math.abs(normTodayAll.members[0].quota_cap_usd - 50 / 7) < 0.01)
   const normTodayGem = normalizeDashboardDTO({ ...fixture, window: 'today', pool_filter: 'gemini' }, 'today', 'gemini') as Record<string, any>
   assert.equal(normTodayGem.members[0].quota_cap_usd, 0)
   const normTodayClaude = normalizeDashboardDTO({ ...fixture, window: 'today', pool_filter: 'claude_gpt' }, 'today', 'claude_gpt') as Record<string, any>
@@ -1270,20 +1271,58 @@ test('renderTopBar 渲染版本徽标与防挤压双行顶栏结构', async () =
   const html = renderTopBar(snap)
   assert.ok(html.includes(`v${PLUGIN_VERSION}`), '必须渲染插件版本徽标')
   assert.ok(html.includes('aq-ver-badge'), '必须包含 .aq-ver-badge 类')
+  assert.ok(html.includes('aq-status-dot'), '必须渲染状态圆点')
   assert.ok(html.includes('aq-topbar-row-brand'), '必须包含首行品牌容器')
   assert.ok(html.includes('aq-topbar-row-actions'), '必须包含次行操作栏容器')
-  assert.ok(html.includes('aq-btn-wide'), '上传官方余量按钮必须使用 aq-btn-wide')
-  assert.ok(html.includes('默认拼车车队'), '必须渲染车队名')
+  assert.ok(html.includes('aq-btn-wide'), '官方余量按钮必须使用 aq-btn-wide')
+  assert.ok(html.includes('官方余量'), '必须使用紧凑按钮文案官方余量')
+  assert.ok(html.includes('默认拼车车队'), 'dot title 必须包含车队名')
   assert.ok(PANEL_CSS.includes('.aq-topbar-row-brand'))
   assert.ok(PANEL_CSS.includes('.aq-topbar-row-actions'))
   assert.ok(PANEL_CSS.includes('.aq-ver-badge'))
+  assert.ok(PANEL_CSS.includes('.aq-status-dot'))
   assert.ok(PANEL_CSS.includes('.aq-btn-wide'))
-  assert.ok(PANEL_CSS.includes('max-width: min(190px, 55%)'))
+  assert.ok(PANEL_CSS.includes('@container (max-width: 334px)'))
+
+  // Retained member email appears in dot tooltip even for error / connecting / unconfigured
+  for (const st of ['error', 'connecting', 'unconfigured'] as const) {
+    const stHtml = renderTopBar({
+      ...snap,
+      connection: { ...snap.connection, status: st, carpoolName: '应隐藏车队名', memberEmail: 'alice@gmail.com' }
+    })
+    assert.ok(stHtml.includes('alice@gmail.com'), `expected memberEmail in dot title for status=${st}`)
+    assert.ok(!stHtml.includes('应隐藏车队名'), `expected carpoolName hidden for status=${st}`)
+  }
+
+  // renderPlanStrip includes full planName in tooltip and carpoolName title
+  const { renderPlanStrip, renderSharedPoolHero } = await import('./panel.ts')
+  const longPlan = 'W'.repeat(64)
+  const planHtml = renderPlanStrip({
+    ...snap,
+    dashboard: { plan_name: longPlan, plan_source: 'configured' } as any
+  })
+  assert.ok(planHtml.includes(`title="${longPlan} · 车主已配置套餐名称"`))
+  assert.ok(planHtml.includes('title="默认拼车车队"'))
+
+  // Claude sub-row daily provenance tooltip on today window (both reference and calibrated)
+  for (const tc of [
+    { cap_source: 'reference', want: '周池参考 ÷ 7' },
+    { cap_source: 'calibrated', want: '周池实测 ÷ 7 推算' }
+  ] as const) {
+    const heroTodayHtml = renderSharedPoolHero(
+      'all',
+      { pool: 'gemini', window: 'today', cost_usd: 10, cap_usd: 342.86, effective_cap_usd: 46.67, cap_source: 'calibrated', usage_pct_of_cap: 21.4 } as any,
+      { pool: 'claude_gpt', window: 'today', cost_usd: 1, cap_usd: 7.14, effective_cap_usd: 7.14, cap_source: tc.cap_source, usage_pct_of_cap: 14.0 } as any,
+      4,
+      'remaining'
+    )
+    assert.ok(heroTodayHtml.includes(tc.want), `expected Claude today tooltip ${tc.want} for cap_source=${tc.cap_source}`)
+  }
 
   const unconfHtml = renderTopBar({
     ...snap,
     connection: { ...snap.connection, status: 'unconfigured', carpoolName: '' }
   })
   assert.ok(unconfHtml.includes(`v${PLUGIN_VERSION}`))
-  assert.ok(!unconfHtml.includes('aq-btn-wide'), '未配置态不渲染上传官方余量按钮')
+  assert.ok(!unconfHtml.includes('aq-btn-wide'), '未配置态不渲染官方余量按钮')
 })

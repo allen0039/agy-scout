@@ -54,6 +54,7 @@
           <strong class="brand-name">agy-scout</strong>
           <span id="server-version-badge" class="ver-badge mono hidden"></span>
           <span id="carpool-badge" class="pill"></span>
+          <span id="plan-badge" class="pill plan-pill hidden"></span>
           <select id="carpool-switcher" class="hidden" aria-label="切换车队"></select>
         </div>
         <div class="topbar-right">
@@ -127,6 +128,8 @@
             <form id="carpool-settings-form" class="form-grid">
               <label>车队名称 <input id="cp-name" required /></label>
               <label>人数上限 (0=不限) <input id="cp-max-seats" type="number" min="0" /></label>
+              <label class="span-2">当前套餐名称 <input id="cp-plan-name" maxlength="64" placeholder="如：Google 家庭组 Ultra 20x（留空按实测自动推算）" /></label>
+              <div id="plan-preset-chips" class="plan-preset-row span-2"></div>
               <label class="span-2">账号过滤白名单 (逗号分隔) <input id="cp-bound-accounts" placeholder="可选" /></label>
               <label class="checkbox"><input id="cp-strict" type="checkbox" /> 严格账号匹配</label>
               <button type="submit" class="btn primary sm">保存车队设置</button>

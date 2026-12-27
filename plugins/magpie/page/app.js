@@ -1049,7 +1049,7 @@
     const activePool = poolOverride ?? state.pool;
     const activeWindow = windowOverride ?? state.window;
     const dualPools =
-      activePool === 'all' && activeWindow !== 'today' && m?.pool_quotas?.gemini && m?.pool_quotas?.claude_gpt
+      activePool === 'all' && m?.pool_quotas?.gemini && m?.pool_quotas?.claude_gpt
         ? m.pool_quotas
         : null;
     const teamShareWidth = Math.min(100, Math.max(0, Number(m.team_share_pct || 0)));
@@ -1238,17 +1238,24 @@
   function formatPoolMetaSummary(poolData, nowMs = Date.now()) {
     const p = poolData || {};
     const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined);
+    const isToday = p.window === 'today' || p.window_key === 'today';
+    const isTodayCalibrated = isToday && !hasOfficial && p.cap_source === 'calibrated';
+    const isTodayReference = isToday && !hasOfficial && p.cap_source !== 'calibrated';
     const isLowSample = Boolean(p.implied_pool_low_sample);
     const refCap = p.reference_cap_usd ?? p.cap_usd;
     const effCap = p.implied_pool_usd && Number(p.implied_pool_usd) > 0 ? p.implied_pool_usd : p.effective_cap_usd;
     const impliedTxt =
-      !isLowSample && effCap && Number(effCap) > 0
-        ? `计算 ${fmtUSD(effCap)}`
-        : isLowSample
-          ? '已用不足 5%，暂按参考池'
-          : hasOfficial
-            ? '计算 待≥5%'
-            : '计算 待校准';
+      isTodayCalibrated
+        ? `周池实测 ÷ 7 (${fmtUSD(effCap)})`
+        : isTodayReference
+          ? '静态参考'
+          : !isLowSample && effCap && Number(effCap) > 0
+            ? `计算 ${fmtUSD(effCap)}`
+            : isLowSample
+              ? '已用不足 5%，暂按参考池'
+              : hasOfficial
+                ? '计算 待≥5%'
+                : '计算 待校准';
     const cycleStartTxt =
       p.cycle_start_is_override && p.effective_cycle_start
         ? ` · 自 ${fmtResetShort(p.effective_cycle_start)} 起算`
@@ -1279,6 +1286,13 @@
     loadingEl?.classList.add('hidden');
 
     if (!resp || !resp.configured || !resp.dashboard) {
+      const planPillEmpty = byId('plan-pill');
+      if (planPillEmpty) {
+        planPillEmpty.textContent = '';
+        planPillEmpty.removeAttribute('title');
+        planPillEmpty.removeAttribute('aria-label');
+        planPillEmpty.classList.add('hidden');
+      }
       emptyEl.classList.remove('hidden');
       contentEl.classList.add('hidden');
       metaEl.textContent = '完成连接配置后自动拉取全队进度';
@@ -1289,6 +1303,23 @@
     contentEl.classList.remove('hidden');
 
     const d = resp.dashboard;
+    const planPill = byId('plan-pill');
+    if (planPill) {
+      const planName = typeof d?.plan_name === 'string' ? d.plan_name.trim() : '';
+      if (planName) {
+        const isConfigured = d?.plan_source === 'configured';
+        const sourceNote = isConfigured ? '车主已配置套餐名称' : '按当前 Gemini 实测 7d 容量自动推算';
+        planPill.textContent = `✦ ${planName}`;
+        planPill.title = `${planName} · ${sourceNote}`;
+        planPill.setAttribute('aria-label', planName);
+        planPill.classList.remove('hidden');
+      } else {
+        planPill.textContent = '';
+        planPill.removeAttribute('title');
+        planPill.removeAttribute('aria-label');
+        planPill.classList.add('hidden');
+      }
+    }
     const team = d.team || {};
     const pools = team.pools || {};
     const gPool = pools.gemini || {};
@@ -1303,13 +1334,19 @@
       anyOfficial &&
       gPool.quota_source !== 'official_agy_usage' &&
       cPool.quota_source !== 'official_agy_usage';
+    const anyTodayCalibrated =
+      state.window === 'today' &&
+      !anyOfficial &&
+      (gPool.cap_source === 'calibrated' || cPool.cap_source === 'calibrated');
     const calBadge = byId('team-cal-badge');
     calBadge.textContent = anyOfficial
       ? anyManualOnly
         ? '手动填入官方 %'
         : '官方 agy 同步'
-      : '静态参考池';
-    calBadge.className = anyOfficial ? 'badge badge-ok' : 'badge badge-neutral';
+      : anyTodayCalibrated
+        ? '实测日均'
+        : '静态参考池';
+    calBadge.className = (anyOfficial || anyTodayCalibrated) ? 'badge badge-ok' : 'badge badge-neutral';
 
     const teamEffCal =
       team.effective_cap_source === 'calibrated' && Number(team.effective_pool_cap_usd || 0) > 0;

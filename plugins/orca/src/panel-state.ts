@@ -508,6 +508,12 @@ export function formatPoolFootLine(
       .join(' · ')
   }
 
+  if (pool?.window === 'today' && pool?.cap_source === 'calibrated') {
+    return [cycleTag, '按周池实测 ÷ 7', `参考 ${formatUsdCompact(refCapUsd)}`]
+      .filter(Boolean)
+      .join(' · ')
+  }
+
   if (cycleTag) {
     return `${cycleTag} · 已报 ${formatUsd(costUsd)}（${auxPctTxt}）`
   }
