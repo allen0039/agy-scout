@@ -1098,15 +1098,29 @@ test('双池独立展示与校准状态透传（7d + all + remaining 实测场�
   // 3. resolvePoolQuotaDisplay (remaining / used / warn / over)
   const gDisp = resolvePoolQuotaDisplay(mAll.pool_quotas.gemini, 'remaining', 'gemini')
   assert.equal(gDisp.label, 'Gemini 实测剩余')
+  assert.equal(gDisp.shortMetricLabel, 'G 实测剩')
   assert.equal(gDisp.valueText, '剩 70.0%')
   assert.equal(gDisp.tone, 'gemini')
+  const gRefDisp = resolvePoolQuotaDisplay({ ...mAll.pool_quotas.gemini, cap_source: 'reference' }, 'remaining', 'gemini')
+  assert.equal(gRefDisp.shortMetricLabel, 'G 参考剩')
+  const gRefUsed = resolvePoolQuotaDisplay({ ...mAll.pool_quotas.gemini, cap_source: 'reference' }, 'used', 'gemini')
+  assert.equal(gRefUsed.shortMetricLabel, 'G 参考用')
+
   const cDisp = resolvePoolQuotaDisplay(mAll.pool_quotas.claude_gpt, 'remaining', 'claude_gpt')
   assert.equal(cDisp.label, 'Claude 参考剩余')
+  assert.equal(cDisp.shortMetricLabel, 'C 参考剩')
   assert.equal(cDisp.valueText, '剩 100.0%')
   assert.equal(cDisp.tone, 'claude')
+  const cCalDisp = resolvePoolQuotaDisplay({ ...mAll.pool_quotas.claude_gpt, cap_source: 'calibrated' }, 'remaining', 'claude_gpt')
+  assert.equal(cCalDisp.shortMetricLabel, 'C 实测剩')
+  const cCalUsed = resolvePoolQuotaDisplay({ ...mAll.pool_quotas.claude_gpt, cap_source: 'calibrated' }, 'used', 'claude_gpt')
+  assert.equal(cCalUsed.shortMetricLabel, 'C 实测用')
+  const cRefUsed = resolvePoolQuotaDisplay(mAll.pool_quotas.claude_gpt, 'used', 'claude_gpt')
+  assert.equal(cRefUsed.shortMetricLabel, 'C 参考用')
 
   const gUsed = resolvePoolQuotaDisplay(mAll.pool_quotas.gemini, 'used', 'gemini')
   assert.equal(gUsed.label, 'Gemini 实测已用')
+  assert.equal(gUsed.shortMetricLabel, 'G 实测用')
   assert.equal(gUsed.valueText, '用 30.0%')
 
   const gWarn = resolvePoolQuotaDisplay({ ...mAll.pool_quotas.gemini, used_pct: 80, status: 'warn' }, 'remaining', 'gemini')
@@ -1148,8 +1162,15 @@ test('双池独立展示与校准状态透传（7d + all + remaining 实测场�
   assert.ok(html.includes('70.0%'), 'expected 70.0% in rendered HTML')
   assert.ok(html.includes('Claude 参考剩余'), 'expected Claude 参考剩余 in rendered HTML')
   assert.ok(html.includes('100.0%'), 'expected 100.0% in rendered HTML')
+  assert.ok(html.includes('G 实测≈') && html.includes('· C 参'), 'expected symmetric G 实测≈ · C 参 capText in rendered HTML')
+  assert.ok(html.includes('G 剩 ') && html.includes('· C 剩 '), 'expected symmetric G 剩 / C 剩 in rendered HTML')
+  assert.ok(!html.includes('3P'), 'must NOT contain 3P in rendered HTML')
   assert.ok(!html.includes('74.0%'), 'must NOT contain mixed 74.0%')
   assert.ok(!html.includes('$377'), 'must NOT contain mixed $377')
+
+  const usedHtml = renderDashboardArea({ ...snap, displayMode: 'used' })
+  assert.match(usedHtml, /G \$98\/\$327 · C \$0\/\$50/, 'expected symmetric used-mode G ... · C ... in rendered HTML')
+  assert.ok(!usedHtml.includes('3P'), 'must NOT contain 3P in rendered used-mode HTML')
 
   // 5. cap_usd: 0 边界兜底：无 NaN/Infinity，且回退 q.used_pct
   const zeroCapFixture = {

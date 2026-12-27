@@ -307,11 +307,11 @@ export function resolvePoolQuotaDisplay(
     poolKey === 'claude_gpt'
       ? isRemaining
         ? isCalibrated
-          ? '3P 实测剩'
-          : '3P 剩'
+          ? 'C 实测剩'
+          : 'C 参考剩'
         : isCalibrated
-          ? '3P 实测用'
-          : '3P 已用'
+          ? 'C 实测用'
+          : 'C 参考用'
       : isRemaining
         ? isCalibrated
           ? 'G 实测剩'

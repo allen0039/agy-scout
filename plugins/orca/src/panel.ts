@@ -860,7 +860,7 @@ export function renderSelfFocusStrip(
   if (pool === 'all' && dualG && dualC) {
     const gDisp = resolvePoolQuotaDisplay(dualG, displayMode, 'gemini')
     const cDisp = resolvePoolQuotaDisplay(dualC, displayMode, 'claude_gpt')
-    const capText = `G ${gDisp.isCalibrated ? '实测≈' : '参'}${formatUsdCompact(dualG.cap_usd)} · 3P ${cDisp.isCalibrated ? '实测≈' : '参'}${formatUsdCompact(dualC.cap_usd)}`
+    const capText = `G ${gDisp.isCalibrated ? '实测≈' : '参'}${formatUsdCompact(dualG.cap_usd)} · C ${cDisp.isCalibrated ? '实测≈' : '参'}${formatUsdCompact(dualC.cap_usd)}`
     const capTitle = `Gemini ${gDisp.isCalibrated ? '实测' : '参考'}均摊 ${formatUsd(dualG.cap_usd)}（参考 ${formatUsd(dualG.reference_cap_usd)}） · Claude ${cDisp.isCalibrated ? '实测' : '参考'}均摊 ${formatUsd(dualC.cap_usd)}（参考 ${formatUsd(dualC.reference_cap_usd)}）`
     const gTitle = gDisp.isRemaining
       ? gDisp.isOver
@@ -996,8 +996,8 @@ export function renderMemberCard(
       </div>
     `
     capShort = gDisp.isRemaining
-      ? `G ${dualG.used_pct >= 100 ? '超 ' + formatUsd(dualG.spent_usd - dualG.cap_usd) : '剩 ' + formatUsdCompact(dualG.remaining_usd)} · 3P ${dualC.used_pct >= 100 ? '超 ' + formatUsd(dualC.spent_usd - dualC.cap_usd) : '剩 ' + formatUsdCompact(dualC.remaining_usd)}`
-      : `G ${formatUsdCompact(dualG.spent_usd)}/${formatUsdCompact(dualG.cap_usd)} · 3P ${formatUsdCompact(dualC.spent_usd)}/${formatUsdCompact(dualC.cap_usd)}`
+      ? `G ${dualG.used_pct >= 100 ? '超 ' + formatUsd(dualG.spent_usd - dualG.cap_usd) : '剩 ' + formatUsdCompact(dualG.remaining_usd)} · C ${dualC.used_pct >= 100 ? '超 ' + formatUsd(dualC.spent_usd - dualC.cap_usd) : '剩 ' + formatUsdCompact(dualC.remaining_usd)}`
+      : `G ${formatUsdCompact(dualG.spent_usd)}/${formatUsdCompact(dualG.cap_usd)} · C ${formatUsdCompact(dualC.spent_usd)}/${formatUsdCompact(dualC.cap_usd)}`
     footTitle = `${gTooltip} | ${cTooltip}`
 
     if (

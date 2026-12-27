@@ -1807,6 +1807,8 @@ test('双池独立展示与校准状态透传（7d + all + remaining 实测场�
   assert.ok(cardHtml.includes('70.0%'), 'expected 70.0% in card HTML');
   assert.ok(cardHtml.includes('Claude 参考剩余额度'), 'expected Claude 参考剩余额度 in card HTML');
   assert.ok(cardHtml.includes('100.0%'), 'expected 100.0% in card HTML');
+  assert.ok(cardHtml.includes('G 实测≈') && cardHtml.includes('C 参'), 'expected G 实测≈ and C 参 in card HTML');
+  assert.ok(!cardHtml.includes('3P'), 'must NOT contain 3P in card HTML');
   assert.ok(!cardHtml.includes('74.0%'), 'must NOT contain mixed 74.0%');
   assert.ok(!cardHtml.includes('$377'), 'must NOT contain mixed $377');
 

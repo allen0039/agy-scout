@@ -797,11 +797,11 @@
         const displayVal = state.displayMode === "remaining" ? Math.max(0, 100 - Number(q.used_pct || 0)) : Number(q.used_pct || 0);
         const fillWidth = Math.max(0, Math.min(100, displayVal));
         const fillCls = q.status === "critical" ? "critical" : (q.status === "warn" ? "warn" : (q.pool === "claude_gpt" ? "claude_gpt" : "gemini"));
-        const shortLabel = (q.pool === "claude_gpt" ? "3P " : "Gemini ") + q.window_key;
+        const shortLabel = (q.pool === "claude_gpt" ? "C " : "G ") + q.window_key;
         const valText = (state.displayMode === "remaining" ? "剩 " : "用 ") + U.fmtPct(displayVal);
         barRows.push(U.el("div", {
           class: "mbar-row",
-          title: U.fmtUSD(q.spent_usd) + " / " + U.fmtUSD(q.cap_usd) + " · 份额 " + U.fmtPct(q.quota_pct),
+          title: (q.pool === "claude_gpt" ? "Claude & GPT " : "Gemini ") + q.window_key + " · " + U.fmtUSD(q.spent_usd) + " / " + U.fmtUSD(q.cap_usd) + " · 份额 " + U.fmtPct(q.quota_pct),
         }, [
           U.el("span", { class: "mbar-label", text: shortLabel }),
           U.el("div", { class: "mbar-track" }, [
@@ -1176,7 +1176,7 @@
         U.el("td", {}, [U.el("strong", { text: m.name }), U.el("div", { class: "hint", text: m.email })]),
         U.el("td", { text: m.tg_user_id || "-" }),
         U.el("td", { text: m.role }),
-        U.el("td", { text: "w=" + m.share_weight + " | G:" + m.share_gemini_pct + " 3P:" + m.share_3p_pct }),
+        U.el("td", { text: "w=" + m.share_weight + " | G:" + m.share_gemini_pct + " C:" + m.share_3p_pct }),
         U.el("td", { text: String(m.device_count) }),
         U.el("td", { text: m.enabled ? "启用" : "禁用" }),
         U.el("td", {}, [
@@ -1363,8 +1363,8 @@
       U.el("label", {}, ["Telegram User ID", tg]),
       U.el("label", {}, ["角色", role]),
       U.el("label", {}, ["权重", weight]),
-      U.el("label", {}, ["Gemini 份额% (-1=自动)", gp]),
-      U.el("label", {}, ["3P 份额% (-1=自动)", p3]),
+      U.el("label", { title: "Gemini 池份额百分比" }, ["G 份额% (-1=自动)", gp]),
+      U.el("label", { title: "Claude & GPT 池份额百分比" }, ["C 份额% (-1=自动)", p3]),
       U.el("label", { class: "checkbox" }, [enabled, "启用成员"]),
       U.el("button", { type: "submit", class: "btn primary", text: "保存" }),
     ]);

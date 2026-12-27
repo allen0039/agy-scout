@@ -112,9 +112,12 @@ func TestTelegramChatTypeIsolationMutePresetsAndContext(t *testing.T) {
 	if reply := n.HandleCommandText(ctx, "222:TOKENXYZ", "-77777", "group", "42", "/status"); !strings.Contains(reply, "无权访问") {
 		t.Fatalf("expected denial from unbound group even for bound member, got: %s", reply)
 	}
-	// P0-2: Private DM from Alice IS allowed and can write /official
+	// P0-2: Private DM from Alice IS allowed and can write /official (supports both new `c` and legacy `3p`)
+	if reply := n.HandleCommandText(ctx, "222:TOKENXYZ", "42", "private", "42", "/official c 5h 72"); !strings.Contains(reply, "72.0%") {
+		t.Fatalf("expected private DM /official c to succeed, got: %s", reply)
+	}
 	if reply := n.HandleCommandText(ctx, "222:TOKENXYZ", "42", "private", "42", "/official 3p 5h 72"); !strings.Contains(reply, "72.0%") {
-		t.Fatalf("expected private DM /official to succeed, got: %s", reply)
+		t.Fatalf("expected private DM /official 3p to succeed, got: %s", reply)
 	}
 	// P1-14: /mute strictly enforces preset allowlist
 	if reply := n.HandleCommandText(ctx, "222:TOKENXYZ", "-10099", "supergroup", "42", "/mute 45m"); !strings.Contains(reply, "30m / 2h / 24h / off") {
@@ -261,10 +264,13 @@ func TestTelegramHTMLFormattingFallbackAndEscaping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FormatDigestTextContext: %v", err)
 	}
-	for _, want := range []string{"<b>AGY Scout · 每日简报</b>", "<code>极光&lt;队&gt;&amp;1</code>", "72.0%", "▰", "▱", "🥇", "<b>Alice&lt;X&gt;&amp;Y</b>", "后 ("} {
+	for _, want := range []string{"<b>AGY Scout · 每日简报</b>", "<code>极光&lt;队&gt;&amp;1</code>", "72.0%", "▰", "▱", "🥇", "<b>Alice&lt;X&gt;&amp;Y</b>", "后 (", "G <code>$", "C <code>$"} {
 		if !strings.Contains(digestHTML, want) {
 			t.Fatalf("expected digest HTML to contain %q, got:\n%s", want, digestHTML)
 		}
+	}
+	if strings.Contains(digestHTML, "3P") {
+		t.Fatalf("expected digest HTML not to contain 3P, got:\n%s", digestHTML)
 	}
 
 	// Reset HTTP server handler to always succeed for SendDigest and SendTestMessage
@@ -310,7 +316,7 @@ func TestTelegramHTMLFormattingFallbackAndEscaping(t *testing.T) {
 
 	// Commands return well-formed escaped HTML
 	helpReply := n.HandleCommandText(ctx, "333:TOK", "77", "private", "77", "/help")
-	if !strings.Contains(helpReply, "<b>") || !strings.Contains(helpReply, "&lt;gemini|3p&gt;") {
+	if !strings.Contains(helpReply, "<b>") || !strings.Contains(helpReply, "&lt;g|c&gt;") {
 		t.Fatalf("unexpected /help HTML:\n%s", helpReply)
 	}
 	statusReply := n.HandleCommandText(ctx, "333:TOK", "77", "private", "77", "/status")

@@ -465,7 +465,7 @@ func (n *Notifier) FormatDigestTextContext(ctx context.Context, carpoolID int64)
 		if totalToday > 0 {
 			share = (m.TotalSpent / totalToday) * 100.0
 		}
-		b.WriteString(fmt.Sprintf("%s <b>%s</b> · <code>$%.2f</code> (%.1f%%)\n   └ G <code>$%.2f</code> · 3P <code>$%.2f</code>\n",
+		b.WriteString(fmt.Sprintf("%s <b>%s</b> · <code>$%.2f</code> (%.1f%%)\n   └ G <code>$%.2f</code> · C <code>$%.2f</code>\n",
 			tgRankMedal(i), tgEsc(m.Member.Name), m.TotalSpent, share, m.GeminiSpent, m.ClaudeSpent))
 	}
 	if len(rep.UnconfiguredModels) > 0 {
@@ -752,7 +752,7 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 			"• <code>/status [车队名]</code> — 双池 5h/7d/30d 水位、重置倒计时与规则状态",
 			"• <code>/me [车队名]</code> — 查看个人绑定额度与规则进度",
 			"• <code>/members [车队名]</code> — 查看成员在线状态与设备数",
-			"• <code>/official &lt;gemini|3p&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code> — 录入官方剩余%",
+			"• <code>/official &lt;g|c&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code> — 录入官方剩余%",
 			"• <code>/digest [车队名]</code> — 获取今日汇总简报",
 			"• <code>/mute &lt;30m|2h|24h|off&gt; [车队名]</code> — 管理员静音控制",
 			"</blockquote>",
@@ -875,7 +875,7 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 
 	case "/official":
 		if len(args) < 3 {
-			return "用法: <code>/official &lt;gemini|3p&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code>"
+			return "用法: <code>/official &lt;g|c&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code>"
 		}
 		poolArg := strings.ToLower(args[0])
 		winArg := strings.ToLower(args[1])
@@ -889,12 +889,12 @@ func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chat
 			bucket = "gemini-5h"
 		case (poolArg == "gemini" || poolArg == "g") && winArg == "7d":
 			bucket = "gemini-weekly"
-		case (poolArg == "3p" || poolArg == "claude" || poolArg == "claude_gpt") && winArg == "5h":
+		case (poolArg == "c" || poolArg == "3p" || poolArg == "claude" || poolArg == "claude_gpt") && winArg == "5h":
 			bucket = "3p-5h"
-		case (poolArg == "3p" || poolArg == "claude" || poolArg == "claude_gpt") && winArg == "7d":
+		case (poolArg == "c" || poolArg == "3p" || poolArg == "claude" || poolArg == "claude_gpt") && winArg == "7d":
 			bucket = "3p-weekly"
 		default:
-			return "参数无效，池子支持 gemini/3p，窗口支持 5h/7d。"
+			return "参数无效，池子支持 g/c（兼容 gemini/claude/3p），窗口支持 5h/7d。"
 		}
 		cp, cfg, member, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args[3:], " "))
 		if errMsg != "" {

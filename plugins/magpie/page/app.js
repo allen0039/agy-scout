@@ -1071,7 +1071,7 @@
       const gDm = resolveMemberPoolDisplay(g, displayMode, 'gemini');
       const cDm = resolveMemberPoolDisplay(c, displayMode, 'claude_gpt');
       const capTooltip = `Gemini ${gDm.isCalibrated ? '实测' : '参考'}均摊 ${fmtUSD(g.cap_usd)}（参考 ${fmtUSD(g.reference_cap_usd ?? g.cap_usd)}） · Claude ${cDm.isCalibrated ? '实测' : '参考'}均摊 ${fmtUSD(c.cap_usd)}（参考 ${fmtUSD(c.reference_cap_usd ?? c.cap_usd)}）`;
-      capPrimaryHTML = `<div class="member-cap num" title="${escapeHTML(capTooltip)}">G ${gDm.isCalibrated ? '实测≈' : '参'}${fmtUSD(g.cap_usd)} · 3P ${cDm.isCalibrated ? '实测≈' : '参'}${fmtUSD(c.cap_usd)}</div>`;
+      capPrimaryHTML = `<div class="member-cap num" title="${escapeHTML(capTooltip)}">G ${gDm.isCalibrated ? '实测≈' : '参'}${fmtUSD(g.cap_usd)} · C ${cDm.isCalibrated ? '实测≈' : '参'}${fmtUSD(c.cap_usd)}</div>`;
       personalProgressHTML = `
       <div class="dual-pool-stack">
         <div class="progress-wrap">
