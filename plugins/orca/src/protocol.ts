@@ -1,6 +1,6 @@
 // 面板与后台 Worker 共享的协议类型、配置默认值与规范化工具函数（纯跨环境实现，无 Node 依赖）。
 
-export const PLUGIN_VERSION = '0.1.13'
+export const PLUGIN_VERSION = '0.1.14'
 export const PANEL_ID = 'agy-scout'
 export const STATUS_BAR_ITEM_ID = 'agy-scout-status'
 
