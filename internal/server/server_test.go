@@ -1122,10 +1122,14 @@ func TestWebTitleAndFaviconAssets(t *testing.T) {
 		`<link rel="icon" type="image/svg+xml" href="/static/favicon.svg"`,
 		`<link rel="icon" href="/favicon.ico"`,
 		`<link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png"`,
+		`<img src="/static/favicon.svg"`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("GET / HTML missing %q", want)
 		}
+	}
+	if got := strings.Count(html, `src="/static/favicon.svg"`); got != 2 {
+		t.Fatalf("GET / HTML expected 2 brand-mark images using /static/favicon.svg, got %d", got)
 	}
 
 	// 2. /favicon.ico returns valid ICO payload
