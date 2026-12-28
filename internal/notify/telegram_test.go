@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -264,7 +265,7 @@ func TestTelegramHTMLFormattingFallbackAndEscaping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FormatDigestTextContext: %v", err)
 	}
-	for _, want := range []string{"<b>AGY Scout · 每日简报</b>", "<code>极光&lt;队&gt;&amp;1</code>", "72.0%", "▰", "▱", "🥇", "<b>Alice&lt;X&gt;&amp;Y</b>", "后 (", "G <code>$", "C <code>$"} {
+	for _, want := range []string{"<b>AGY Scout · 每日简报</b>", "<b>极光&lt;队&gt;&amp;1</b>", "72.0%", "▰", "▱", "🥇", "<b>Alice&lt;X&gt;&amp;Y</b>", "后 (", "G $", "C $"} {
 		if !strings.Contains(digestHTML, want) {
 			t.Fatalf("expected digest HTML to contain %q, got:\n%s", want, digestHTML)
 		}
@@ -595,5 +596,580 @@ func TestMemberPersonalBindingNotifyCallbacksDigestAndGetMe(t *testing.T) {
 	m1Unbound, _ := store.GetMemberByIDInCarpoolContext(ctx, cp.ID, m1.ID)
 	if m1Unbound.TGUserID != "" {
 		t.Fatalf("expected m1 tg_user_id cleared, got %q", m1Unbound.TGUserID)
+	}
+}
+
+func TestTelegramRedesignedACTemplates(t *testing.T) {
+	assertBalanced := func(t *testing.T, label, s string) {
+		t.Helper()
+		var stack []string
+		blockquoteDepth := 0
+		for i := 0; i < len(s); i++ {
+			if s[i] != '<' {
+				continue
+			}
+			rel := strings.IndexByte(s[i:], '>')
+			if rel < 0 {
+				t.Fatalf("%s: unterminated tag starting at byte %d:\n%s", label, i, s)
+			}
+			tag := s[i : i+rel+1]
+			i += rel
+			switch tag {
+			case "<b>", "<i>", "<code>", "<blockquote>", "<blockquote expandable>":
+				if strings.HasPrefix(tag, "<blockquote") {
+					blockquoteDepth++
+					if blockquoteDepth > 1 {
+						t.Fatalf("%s: nested %s is not allowed in Telegram HTML:\n%s", label, tag, s)
+					}
+				}
+				stack = append(stack, tag)
+			case "</b>", "</i>", "</code>", "</blockquote>":
+				if len(stack) == 0 {
+					t.Fatalf("%s: closing tag %s with empty stack:\n%s", label, tag, s)
+				}
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				switch tag {
+				case "</b>":
+					if top != "<b>" {
+						t.Fatalf("%s: </b> closes %s:\n%s", label, top, s)
+					}
+				case "</i>":
+					if top != "<i>" {
+						t.Fatalf("%s: </i> closes %s:\n%s", label, top, s)
+					}
+				case "</code>":
+					if top != "<code>" {
+						t.Fatalf("%s: </code> closes %s:\n%s", label, top, s)
+					}
+				case "</blockquote>":
+					if top != "<blockquote>" && top != "<blockquote expandable>" {
+						t.Fatalf("%s: </blockquote> closes %s:\n%s", label, top, s)
+					}
+					blockquoteDepth--
+				}
+			default:
+				t.Fatalf("%s: unexpected raw tag %q (dynamic text must be escaped):\n%s", label, tag, s)
+			}
+		}
+		if len(stack) != 0 {
+			t.Fatalf("%s: unclosed tags %v:\n%s", label, stack, s)
+		}
+		if blockquoteDepth != 0 {
+			t.Fatalf("%s: unbalanced blockquote depth %d:\n%s", label, blockquoteDepth, s)
+		}
+	}
+
+	// blockAfter 严格锚定标题所在行：标题行结束后换行必须紧接 openTag，
+	// 不允许跨过空行/其他章节去抓后面的 blockquote。
+	blockAfter := func(t *testing.T, s, heading, openTag string) (string, bool) {
+		t.Helper()
+		hi := strings.Index(s, heading)
+		if hi < 0 {
+			return "", false
+		}
+		rel := strings.IndexByte(s[hi:], '\n')
+		if rel < 0 {
+			return "", false
+		}
+		after := s[hi+rel+1:]
+		if !strings.HasPrefix(after, openTag) {
+			return "", false
+		}
+		ci := strings.Index(after, "</blockquote>")
+		if ci < 0 {
+			return "", false
+		}
+		return after[:ci+len("</blockquote>")], true
+	}
+
+	// tgFormatUSD
+	for _, tc := range []struct {
+		in   float64
+		want string
+	}{
+		{0, "$0.00"},
+		{12.345, "$12.35"},
+		{999.999, "$1,000"},
+		{2400, "$2,400"},
+		{2400.5, "$2,400.50"},
+		{1234567.89, "$1,234,567.89"},
+		{-5, "$0.00"},
+		{math.NaN(), "$0.00"},
+		{math.Inf(1), "$0.00"},
+		{math.Inf(-1), "$0.00"},
+	} {
+		if got := tgFormatUSD(tc.in); got != tc.want {
+			t.Fatalf("tgFormatUSD(%v) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// tgWindowTag
+	for _, tc := range []struct{ in, want string }{
+		{"today", "<code>今日</code>"},
+		{"5h", "<code>5h\u00a0\u00a0</code>"},
+		{"7d", "<code>7d\u00a0\u00a0</code>"},
+		{"30d", "<code>30d\u00a0</code>"},
+		{"<custom>&", "<code>&lt;custom&gt;&amp;</code>"},
+	} {
+		if got := tgWindowTag(tc.in); got != tc.want {
+			t.Fatalf("tgWindowTag(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// tgSortQuotas sorts by window order without mutating the input.
+	in := []guard.MemberQuotaSummary{
+		{WindowKey: "30d"}, {WindowKey: "today"}, {WindowKey: "7d"}, {WindowKey: "5h"},
+	}
+	before := append([]guard.MemberQuotaSummary(nil), in...)
+	sorted := tgSortQuotas(in)
+	wantOrder := []string{"today", "5h", "7d", "30d"}
+	for i, want := range wantOrder {
+		if sorted[i].WindowKey != want {
+			t.Fatalf("tgSortQuotas order[%d] = %q, want %q", i, sorted[i].WindowKey, want)
+		}
+	}
+	for i := range in {
+		if in[i].WindowKey != before[i].WindowKey {
+			t.Fatalf("tgSortQuotas mutated input at %d: %q -> %q", i, before[i].WindowKey, in[i].WindowKey)
+		}
+	}
+
+	// tgRuleStatusMeta never emits 🔵 or [ok].
+	for _, tc := range []struct{ in, emoji, label string }{
+		{"ok", "🟢", "正常"},
+		{" OK ", "🟢", "正常"},
+		{"warn", "🟡", "预警"},
+		{"critical", "🔴", "触限"},
+	} {
+		emoji, label := tgRuleStatusMeta(tc.in)
+		if emoji != tc.emoji || label != tc.label {
+			t.Fatalf("tgRuleStatusMeta(%q) = (%q,%q), want (%q,%q)", tc.in, emoji, label, tc.emoji, tc.label)
+		}
+		if emoji == "🔵" || strings.Contains(label, "[ok]") {
+			t.Fatalf("tgRuleStatusMeta(%q) leaked legacy ok rendering", tc.in)
+		}
+	}
+
+	loc := guard.DefaultLocation()
+	n := New(nil, nil, loc)
+	nowUTC := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+
+	poolSummaries := func(gemRemain, claRemain float64, todayGem float64) map[string]map[string]guard.PoolSummary {
+		return map[string]map[string]guard.PoolSummary{
+			"gemini": {
+				"7d":    {Pool: "gemini", WindowKey: "7d", RemainingPct: gemRemain, EffectiveCapUSD: 10, SpentUSD: 10 - gemRemain/10, ResetTime: nowUTC.Add(5 * time.Hour).Format(time.RFC3339)},
+				"today": {Pool: "gemini", WindowKey: "today", SpentUSD: todayGem},
+			},
+			"claude_gpt": {
+				"7d": {Pool: "claude_gpt", WindowKey: "7d", RemainingPct: claRemain, EffectiveCapUSD: 10, SpentUSD: 10 - claRemain/10},
+			},
+		}
+	}
+
+	baseRep := func() *guard.EvaluationReport {
+		return &guard.EvaluationReport{
+			Carpool:          storage.Carpool{ID: 1, Name: "星舰<队>"},
+			ResolvedPlanName: "Ultra <20x>",
+			Pools: []guard.PoolSummary{
+				{Pool: "gemini", WindowKey: "7d", RemainingPct: 72, EffectiveCapUSD: 10, SpentUSD: 2.8},
+				{Pool: "claude_gpt", WindowKey: "7d", RemainingPct: 55, EffectiveCapUSD: 10, SpentUSD: 4.5},
+				{Pool: "gemini", WindowKey: "today", SpentUSD: 1.25},
+			},
+			AllPoolSummaries: poolSummaries(72, 55, 1.25),
+		}
+	}
+
+	// Active Gemini + idle Claude + ok rules + one promotional alert rule.
+	rep := baseRep()
+	rep.Members = []guard.MemberEvaluation{{
+		Member:      storage.Member{ID: 7, Name: "Alice<X>"},
+		GeminiSpent: 1.25,
+		ClaudeSpent: 0,
+		TotalSpent:  1.25,
+		TopModels:   []guard.ModelBreakdown{{Model: "gemini-2.5<pro>", SpentUSD: 1.25, SharePct: 100}},
+		Quotas: []guard.MemberQuotaSummary{
+			{Pool: "gemini", WindowKey: "7d", CapUSD: 10, SpentUSD: 1.25, UsedPct: 12.5, Status: "ok"},
+			{Pool: "claude_gpt", WindowKey: "7d", CapUSD: 10, SpentUSD: 0, UsedPct: 0, Status: "ok"},
+		},
+		RuleStatuses: []guard.RuleStatus{
+			{Name: "每周<限>额", Status: "ok", UsedPct: 12.5},
+			{Name: "紧急规则", Status: "critical", UsedPct: 100},
+		},
+	}}
+	member := storage.Member{ID: 7, Name: "Alice<X>"}
+	out := n.FormatPersonalDigestText(rep, member, nowUTC)
+	assertBalanced(t, "personal digest", out)
+
+	if !strings.Contains(out, "📊 <b>我的额度</b>") {
+		t.Fatalf("expected active quota block, got:\n%s", out)
+	}
+	if !strings.Contains(out, "<blockquote expandable>") {
+		t.Fatalf("expected idle Claude + ok rules inside expandable block, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Claude &amp; GPT 池：全窗口空闲") {
+		t.Fatalf("expected idle Claude preview line, got:\n%s", out)
+	}
+	if !strings.Contains(out, "🟢 每周&lt;限&gt;额") {
+		t.Fatalf("expected escaped ok rule with green status in fold, got:\n%s", out)
+	}
+	if strings.Contains(out, "[ok]") {
+		t.Fatalf("personal digest must not contain [ok]:\n%s", out)
+	}
+	if strings.Contains(out, "<code>▰") || strings.Contains(out, "<code>▱") {
+		t.Fatalf("progress bars must not be wrapped in <code>:\n%s", out)
+	}
+	if !strings.Contains(out, "<code>gemini-2.5&lt;pro&gt;</code> (100%)") {
+		t.Fatalf("expected escaped TopModels inline, got:\n%s", out)
+	}
+	alertIdx := strings.Index(out, "🛡️ <b>风控预警</b>")
+	foldIdx := strings.Index(out, "<blockquote expandable>")
+	if alertIdx < 0 || foldIdx < 0 || alertIdx > foldIdx {
+		t.Fatalf("expected warning rule promoted outside fold, alertIdx=%d foldIdx=%d:\n%s", alertIdx, foldIdx, out)
+	}
+	if !strings.Contains(out, "🔴 紧急规则 · <b>100.0%</b>（触限）") {
+		t.Fatalf("expected warning rule line, got:\n%s", out)
+	}
+	if !strings.Contains(out, "星舰&lt;队&gt;") {
+		t.Fatalf("expected escaped carpool name, got:\n%s", out)
+	}
+	// Privacy: inferred ResolvedPlanName must never reach the personal digest.
+	if strings.Contains(out, "Ultra") || strings.Contains(out, "✦") {
+		t.Fatalf("personal digest leaked ResolvedPlanName: %s", out)
+	}
+
+	// Section membership: promoted alert outside the fold, idle/ok details only inside it.
+	alertBlock, ok := blockAfter(t, out, "🛡️ <b>风控预警</b>", "<blockquote>")
+	if !ok {
+		t.Fatalf("missing 风控预警 block:\n%s", out)
+	}
+	if !strings.Contains(alertBlock, "紧急规则") {
+		t.Fatalf("promoted rule missing from 风控预警 block:\n%s", alertBlock)
+	}
+	foldBlock, ok := blockAfter(t, out, "📎 <b>次要明细与风控</b>", "<blockquote expandable>")
+	if !ok {
+		t.Fatalf("missing expandable details block:\n%s", out)
+	}
+	if strings.Contains(foldBlock, "紧急规则") {
+		t.Fatalf("promoted rule duplicated inside expandable block:\n%s", foldBlock)
+	}
+	if !strings.Contains(foldBlock, "每周&lt;限&gt;额") {
+		t.Fatalf("ok rule missing from expandable block:\n%s", foldBlock)
+	}
+	activeBlock, ok := blockAfter(t, out, "📊 <b>我的额度</b>", "<blockquote>")
+	if !ok {
+		t.Fatalf("missing active quota block:\n%s", out)
+	}
+	if strings.Contains(activeBlock, "每周&lt;限&gt;额") || strings.Contains(activeBlock, "Claude &amp; GPT 池") {
+		t.Fatalf("idle pool/ok rule leaked into active block:\n%s", activeBlock)
+	}
+
+	// Configured plan metadata IS shown (escaped); inferred plan is not.
+	configured := baseRep()
+	configured.Carpool.PlanName = "Ultra <20x>"
+	configured.Members = rep.Members
+	configuredOut := n.FormatPersonalDigestText(configured, member, nowUTC)
+	assertBalanced(t, "configured plan digest", configuredOut)
+	if !strings.Contains(configuredOut, "✦ <i>Ultra &lt;20x&gt;</i>") {
+		t.Fatalf("expected escaped configured plan, got:\n%s", configuredOut)
+	}
+	inferred := baseRep()
+	inferred.ResolvedPlanName = "Google AI Ultra（推算）"
+	inferred.PlanSource = "inferred"
+	inferred.Members = rep.Members
+	inferredOut := n.FormatPersonalDigestText(inferred, member, nowUTC)
+	assertBalanced(t, "inferred plan digest", inferredOut)
+	if strings.Contains(inferredOut, "Google AI Ultra") || strings.Contains(inferredOut, "推算") {
+		t.Fatalf("inferred plan leaked into personal digest:\n%s", inferredOut)
+	}
+
+	// Two-member privacy: peer name, spend, cap and rule name never appear.
+	twoMember := baseRep()
+	twoMember.Members = append([]guard.MemberEvaluation{}, rep.Members...)
+	twoMember.Members = append(twoMember.Members, guard.MemberEvaluation{
+		Member:      storage.Member{ID: 8, Name: "BobSecret"},
+		GeminiSpent: 99.99,
+		TotalSpent:  99.99,
+		Quotas: []guard.MemberQuotaSummary{
+			{Pool: "gemini", WindowKey: "7d", CapUSD: 1234.56, SpentUSD: 99.99, UsedPct: 8.1, Status: "ok"},
+		},
+		RuleStatuses: []guard.RuleStatus{{Name: "BobRule", Status: "ok", UsedPct: 8.1}},
+	})
+	twoOut := n.FormatPersonalDigestText(twoMember, member, nowUTC)
+	assertBalanced(t, "two-member personal digest", twoOut)
+	for _, secret := range []string{"BobSecret", "99.99", "1,234", "BobRule"} {
+		if strings.Contains(twoOut, secret) {
+			t.Fatalf("personal digest leaked peer field %q:\n%s", secret, twoOut)
+		}
+	}
+
+	// Both pools idle still renders a clean expandable section.
+	idleRep := baseRep()
+	idleRep.Members = []guard.MemberEvaluation{{
+		Member: storage.Member{ID: 7, Name: "Alice<X>"},
+		Quotas: []guard.MemberQuotaSummary{
+			{Pool: "gemini", WindowKey: "today", CapUSD: 10, SpentUSD: 0, UsedPct: 0, Status: "ok"},
+			{Pool: "claude_gpt", WindowKey: "today", CapUSD: 10, SpentUSD: 0, UsedPct: 0, Status: "ok"},
+		},
+	}}
+	idleOut := n.FormatPersonalDigestText(idleRep, member, nowUTC)
+	assertBalanced(t, "idle personal digest", idleOut)
+	if !strings.Contains(idleOut, "<blockquote expandable>") || !strings.Contains(idleOut, "全窗口空闲") {
+		t.Fatalf("expected idle pools inside expandable block, got:\n%s", idleOut)
+	}
+	if strings.Contains(idleOut, "📊 <b>我的额度</b>") {
+		t.Fatalf("idle-only digest must not render active quota block, got:\n%s", idleOut)
+	}
+
+	// Missing/partial summaries must be explicit, never fabricated as 0%/$0.00.
+	partialStatus := tgRenderStatusPoolsCard(map[string]map[string]guard.PoolSummary{
+		"gemini": {
+			"7d": {Pool: "gemini", WindowKey: "7d", RemainingPct: 50, SpentUSD: 5, EffectiveCapUSD: 10},
+		},
+	}, nowUTC, loc)
+	assertBalanced(t, "partial /status pools", partialStatus)
+	if got := strings.Count(partialStatus, "暂无数据"); got != 5 {
+		t.Fatalf("/status missing windows: expected 5 暂无数据 rows, got %d:\n%s", got, partialStatus)
+	}
+	if !strings.Contains(partialStatus, "<b>50.0%</b>") {
+		t.Fatalf("/status known 7d row must render <b>50.0%%</b>:\n%s", partialStatus)
+	}
+	halves := strings.Split(partialStatus, tgDivider)
+	if len(halves) != 2 {
+		t.Fatalf("expected Gemini/Claude halves split by divider, got %d:\n%s", len(halves), partialStatus)
+	}
+	unavailable := map[string]string{
+		"gemini-5h":  "⚪ <code>5h\u00a0\u00a0</code> 暂无数据",
+		"gemini-30d": "⚪ <code>30d\u00a0</code> 暂无数据",
+	}
+	for name, want := range unavailable {
+		if !strings.Contains(halves[0], want) {
+			t.Fatalf("Gemini half missing %s row %q:\n%s", name, want, halves[0])
+		}
+	}
+	for _, want := range []string{
+		"⚪ <code>5h\u00a0\u00a0</code> 暂无数据",
+		"⚪ <code>7d\u00a0\u00a0</code> 暂无数据",
+		"⚪ <code>30d\u00a0</code> 暂无数据",
+	} {
+		if !strings.Contains(halves[1], want) {
+			t.Fatalf("Claude half missing row %q:\n%s", want, halves[1])
+		}
+	}
+	for _, bad := range []string{"🔴", "<b>0.0%</b>", "$0.00/$0.00"} {
+		if strings.Contains(partialStatus, bad) {
+			t.Fatalf("/status fabricated %q for missing windows:\n%s", bad, partialStatus)
+		}
+	}
+
+	missingWeek := tgRenderSharedPoolsCard(nil, map[string]map[string]guard.PoolSummary{
+		"gemini": {"today": {Pool: "gemini", WindowKey: "today", SpentUSD: 1.23}},
+	}, true, nowUTC, loc)
+	assertBalanced(t, "shared card missing week", missingWeek)
+	if !strings.Contains(missingWeek, "今日 <b>$1.23</b>") || !strings.Contains(missingWeek, "暂无周期水位数据") {
+		t.Fatalf("expected known today spend + missing week marker, got:\n%s", missingWeek)
+	}
+	if strings.Contains(missingWeek, "$0.00") {
+		t.Fatalf("shared card fabricated $0.00 for missing week:\n%s", missingWeek)
+	}
+
+	missingToday := tgRenderSharedPoolsCard(nil, map[string]map[string]guard.PoolSummary{
+		"gemini": {"7d": {Pool: "gemini", WindowKey: "7d", RemainingPct: 55, SpentUSD: 4.5, EffectiveCapUSD: 10}},
+	}, true, nowUTC, loc)
+	assertBalanced(t, "shared card missing today", missingToday)
+	if !strings.Contains(missingToday, "今日 暂无数据") || strings.Contains(missingToday, "今日 <b>$0.00</b>") {
+		t.Fatalf("expected 今日 暂无数据 instead of $0.00, got:\n%s", missingToday)
+	}
+
+	bothMissing := tgRenderSharedPoolsCard(nil, nil, true, nowUTC, loc)
+	if bothMissing != "<blockquote>• 暂无池水位数据</blockquote>" {
+		t.Fatalf("expected empty-pool fallback, got %q", bothMissing)
+	}
+
+	// tgSanitizeAlertLog strips expandable blockquote tags cleanly.
+	sanitized := tgSanitizeAlertLog("<blockquote expandable>hi <b>x</b>\n" + tgDivider + "</blockquote>")
+	if strings.ContainsAny(sanitized, "<>") || !strings.Contains(sanitized, "hi x") {
+		t.Fatalf("expected tag-free sanitized log, got %q", sanitized)
+	}
+
+	// Handler-level coverage: /status & /me with real engine data + a warn rule.
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, _ := store.CreateCarpool("星舰<b>队</b>", 0)
+	m1, _, _ := store.CreateMember(cp.ID, "alice@example.com", "Alice<X>", "", "901", storage.RoleAdmin, 1, -1, -1)
+	_, _, _ = store.CreateMember(cp.ID, "bob@example.com", "Bob2", "", "902", storage.RoleMember, 1, -1, -1)
+	_, _, _ = store.CreateMember(cp.ID, "carol@example.com", "Carol3", "", "903", storage.RoleMember, 1, -1, -1)
+	_, _, _ = store.CreateMember(cp.ID, "dave@example.com", "Dave4", "", "904", storage.RoleMember, 1, -1, -1)
+	_, _ = store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "999:ACTTOK",
+		AdminChatID: "901",
+	})
+	// 固定引擎时钟在 Asia/Shanghai 当日 14:00（UTC 06:00），避免跨零点导致的
+	// calendar_day 规则从 warn 退化为 ok 的时序抖动。
+	fixedNow := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	_, _ = store.InsertUsageEvents(cp.ID, m1.ID, []scanner.UsageRecord{
+		{SessionHash: "act1", StepIndex: 1, CreatedAt: fixedNow.Add(-5 * time.Minute).Format(time.RFC3339), Model: "gemini-4-neon", OutputTokens: 200000},
+	}, fixedNow)
+	if _, err := store.CreateLimitRule(cp.ID, storage.LimitRule{
+		MemberID:        m1.ID,
+		Name:            "每日<硬>限",
+		Pool:            "gemini",
+		WindowType:      "calendar_day",
+		Basis:           "member_quota",
+		ReferenceWindow: "7d",
+		WarnPct:         0.0001,
+		LimitPct:        0,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatalf("CreateLimitRule: %v", err)
+	}
+
+	eng := guard.New(store, loc, nil)
+	eng.SetNowFunc(func() time.Time { return fixedNow })
+	hn := New(store, eng, loc)
+	ctx := context.Background()
+
+	statusReply := hn.HandleCommandText(ctx, "999:ACTTOK", "901", "private", "901", "/status")
+	assertBalanced(t, "/status", statusReply)
+	if !strings.Contains(statusReply, "风控预警") || !strings.Contains(statusReply, "（预警）") {
+		t.Fatalf("expected promoted warn rule in /status, got:\n%s", statusReply)
+	}
+	if strings.Contains(statusReply, "[ok]") {
+		t.Fatalf("/status must not contain [ok]:\n%s", statusReply)
+	}
+	if !strings.Contains(statusReply, "Alice&lt;X&gt;") || !strings.Contains(statusReply, "每日&lt;硬&gt;限") {
+		t.Fatalf("expected escaped member/rule names in /status, got:\n%s", statusReply)
+	}
+	if !strings.Contains(statusReply, "<blockquote expandable>") {
+		t.Fatalf("expected member/rule details in expandable fold for /status, got:\n%s", statusReply)
+	}
+	statusAlert, ok := blockAfter(t, statusReply, "🛡️ <b>风控预警</b>", "<blockquote>")
+	if !ok || !strings.Contains(statusAlert, "每日&lt;硬&gt;限") {
+		t.Fatalf("promoted rule missing from /status 风控预警 block:\n%s", statusReply)
+	}
+	statusFold, ok := blockAfter(t, statusReply, "📎 <b>成员消耗与规则明细</b>", "<blockquote expandable>")
+	if !ok {
+		t.Fatalf("missing /status expandable member fold:\n%s", statusReply)
+	}
+	if strings.Contains(statusFold, "每日&lt;硬&gt;限") {
+		t.Fatalf("warn rule duplicated inside /status expandable fold:\n%s", statusFold)
+	}
+	if !strings.Contains(statusFold, "Alice&lt;X&gt;") {
+		t.Fatalf("expected member detail inside /status fold:\n%s", statusFold)
+	}
+
+	meReply := hn.HandleCommandText(ctx, "999:ACTTOK", "901", "private", "901", "/me")
+	assertBalanced(t, "/me", meReply)
+	if !strings.Contains(meReply, "风控预警") || !strings.Contains(meReply, "（预警）") {
+		t.Fatalf("expected promoted warn rule in /me, got:\n%s", meReply)
+	}
+	if strings.Contains(meReply, "[ok]") {
+		t.Fatalf("/me must not contain [ok]:\n%s", meReply)
+	}
+	if !strings.Contains(meReply, "Alice&lt;X&gt;") || !strings.Contains(meReply, "每日&lt;硬&gt;限") {
+		t.Fatalf("expected escaped member/rule names in /me, got:\n%s", meReply)
+	}
+	meAlert, ok := blockAfter(t, meReply, "🛡️ <b>风控预警</b>", "<blockquote>")
+	if !ok || !strings.Contains(meAlert, "每日&lt;硬&gt;限") {
+		t.Fatalf("promoted rule missing from /me 风控预警 block:\n%s", meReply)
+	}
+	meFold, ok := blockAfter(t, meReply, "📎 <b>次要明细与风控</b>", "<blockquote expandable>")
+	if !ok {
+		t.Fatalf("missing /me expandable details block:\n%s", meReply)
+	}
+	if strings.Contains(meFold, "每日&lt;硬&gt;限") {
+		t.Fatalf("warn rule duplicated inside /me expandable block:\n%s", meFold)
+	}
+	if !strings.Contains(meFold, "Claude &amp; GPT 池：全窗口空闲") {
+		t.Fatalf("expected idle Claude inside /me expandable block:\n%s", meFold)
+	}
+	meActive, ok := blockAfter(t, meReply, "📊 <b>我的额度</b>", "<blockquote>")
+	if !ok {
+		t.Fatalf("missing /me active quota block:\n%s", meReply)
+	}
+	if strings.Contains(meActive, "Claude &amp; GPT 池") {
+		t.Fatalf("idle Claude leaked into /me active quota block:\n%s", meActive)
+	}
+
+	// Team digest: >3 members puts Top3 in normal blockquote, ranks 4+ in expandable.
+	digest := hn.HandleCommandText(ctx, "999:ACTTOK", "901", "private", "901", "/digest")
+	assertBalanced(t, "/digest command", digest)
+	digestText, err := hn.FormatDigestTextContext(ctx, cp.ID)
+	if err != nil {
+		t.Fatalf("FormatDigestTextContext: %v", err)
+	}
+	assertBalanced(t, "team digest", digestText)
+	if !strings.Contains(digestText, "<blockquote expandable>") || !strings.Contains(digestText, "其余 1 位成员") {
+		t.Fatalf("expected ranks 4+ inside expandable fold, got:\n%s", digestText)
+	}
+	firstFold := strings.Index(digestText, "<blockquote expandable>")
+	if firstFold < 0 {
+		t.Fatalf("missing expandable fold:\n%s", digestText)
+	}
+	if !strings.Contains(digestText[:firstFold], "🥇") {
+		t.Fatalf("expected Top 3 before fold, got:\n%s", digestText)
+	}
+	topBlock, ok := blockAfter(t, digestText, "🏆 <b>今日消费排行</b>", "<blockquote>")
+	if !ok {
+		t.Fatalf("missing team digest Top 3 block:\n%s", digestText)
+	}
+	for _, name := range []string{"Alice&lt;X&gt;", "Bob2", "Carol3"} {
+		if !strings.Contains(topBlock, name) {
+			t.Fatalf("Top 3 block missing %q:\n%s", name, topBlock)
+		}
+	}
+	if strings.Contains(topBlock, "Dave4") {
+		t.Fatalf("rank 4 leaked into Top 3 block:\n%s", topBlock)
+	}
+	restFold, ok := blockAfter(t, digestText, "📎 <b>其余 1 位成员</b>", "<blockquote expandable>")
+	if !ok {
+		t.Fatalf("missing ranks 4+ expandable block:\n%s", digestText)
+	}
+	if !strings.Contains(restFold, "Dave4") {
+		t.Fatalf("expected Dave4 inside ranks 4+ block:\n%s", restFold)
+	}
+	for _, name := range []string{"Alice&lt;X&gt;", "Bob2", "Carol3"} {
+		if strings.Contains(restFold, name) {
+			t.Fatalf("Top 3 member %q duplicated in ranks 4+ block:\n%s", name, restFold)
+		}
+	}
+
+	// <=3 members has no expandable fold.
+	cpSmall, _, _ := store.CreateCarpool("小队", 0)
+	_, _, _ = store.CreateMember(cpSmall.ID, "s1@example.com", "Solo1", "", "911", storage.RoleMember, 1, -1, -1)
+	_, _, _ = store.CreateMember(cpSmall.ID, "s2@example.com", "Solo2", "", "912", storage.RoleMember, 1, -1, -1)
+	_, _ = store.UpdateTelegramConfig(cpSmall.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "912:SMALLTOK",
+		AdminChatID: "911",
+	})
+	smallDigest, err := hn.FormatDigestTextContext(ctx, cpSmall.ID)
+	if err != nil {
+		t.Fatalf("FormatDigestTextContext small: %v", err)
+	}
+	assertBalanced(t, "small team digest", smallDigest)
+	if strings.Contains(smallDigest, "<blockquote expandable>") {
+		t.Fatalf("<=3 members must not render expandable fold, got:\n%s", smallDigest)
+	}
+
+	// All four layouts: balanced non-nested HTML, no legacy [ok], unwrapped bars.
+	for name, s := range map[string]string{
+		"personal digest": out,
+		"team digest":     digestText,
+		"/status":         statusReply,
+		"/me":             meReply,
+	} {
+		assertBalanced(t, "final "+name, s)
+		if strings.Contains(s, "[ok]") {
+			t.Fatalf("%s must not contain [ok]:\n%s", name, s)
+		}
+		if strings.Contains(s, "<code>▰") || strings.Contains(s, "<code>▱") {
+			t.Fatalf("%s must not wrap progress bars in <code>:\n%s", name, s)
+		}
 	}
 }

@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/allen0039/agy-scout/internal/guard"
-	"github.com/allen0039/agy-scout/internal/pricing"
 	"github.com/allen0039/agy-scout/internal/scanner"
 	"github.com/allen0039/agy-scout/internal/storage"
 	"github.com/allen0039/agy-scout/internal/version"
@@ -518,86 +517,95 @@ func (n *Notifier) FormatDigestTextContext(ctx context.Context, carpoolID int64)
 	nowUTC := time.Now().UTC()
 	dateStr := nowUTC.In(n.loc).Format("2006-01-02")
 
-	var b strings.Builder
 	planSuffix := ""
 	if strings.TrimSpace(rep.ResolvedPlanName) != "" {
 		planSuffix = fmt.Sprintf(" · ✦ <i>%s</i>", tgEsc(strings.TrimSpace(rep.ResolvedPlanName)))
 	}
-	b.WriteString(fmt.Sprintf("📊 <b>AGY Scout · 每日简报</b>\n车队：<code>%s</code>%s · %s\n", tgEsc(rep.Carpool.Name), planSuffix, dateStr))
 
-	b.WriteString("<blockquote>")
-	for i, p := range rep.Pools {
-		if i > 0 {
-			b.WriteString("\n")
-		}
-		poolDot := "🔵"
-		if p.Pool == pricing.PoolClaudeGPT {
-			poolDot = "🟠"
-		}
-		name := pricing.PoolDisplayName(p.Pool)
-		b.WriteString(fmt.Sprintf("%s <b>%s</b> · 今日 <code>$%.2f</code>\n", poolDot, tgEsc(name), p.SpentUSD))
-
-		weekP := p
-		if byWin, ok := rep.AllPoolSummaries[p.Pool]; ok {
-			if wp, ok2 := byWin["7d"]; ok2 {
-				weekP = wp
-			}
-		}
-		remPct := weekP.RemainingPct
-		pctLabel := "参考剩"
-		if weekP.HasOfficialSnapshot {
-			remPct = weekP.OfficialRemainingPct
-			pctLabel = "官方剩"
-		}
-		b.WriteString(fmt.Sprintf("   <code>%s</code> %s <b>%.1f%%</b>", tgProgressBar(remPct, 10), pctLabel, remPct))
-		if weekP.ResetTime != "" {
-			cd, abs := tgFormatCountdownCN(weekP.ResetTime, nowUTC, n.loc)
-			if abs != "" {
-				b.WriteString(fmt.Sprintf(" · %s (%s)", tgEsc(cd), tgEsc(abs)))
-			} else if cd != "" {
-				b.WriteString(fmt.Sprintf(" · %s", tgEsc(cd)))
-			}
-		}
-		b.WriteString("\n")
-	}
-	b.WriteString("</blockquote>\n")
+	sections := make([]string, 0, 5)
+	sections = append(sections, fmt.Sprintf("📊 <b>AGY Scout · 每日简报</b>\n车队 <b>%s</b>%s · %s",
+		tgEsc(rep.Carpool.Name), planSuffix, dateStr))
+	sections = append(sections, "🌊 <b>共享池水位</b>\n"+
+		tgRenderSharedPoolsCard(rep.Pools, rep.AllPoolSummaries, true, nowUTC, n.loc))
 
 	totalToday := 0.0
 	for _, m := range rep.Members {
 		totalToday += m.TotalSpent
 	}
-	b.WriteString(fmt.Sprintf("\n🏆 <b>今日成员消费排行</b>（合计 <code>$%.2f</code>）\n", totalToday))
+	var rank strings.Builder
+	rank.WriteString(fmt.Sprintf("🏆 <b>今日消费排行</b> · 合计 <b>%s</b>", tgFormatUSD(totalToday)))
 	if len(rep.Members) == 0 {
-		b.WriteString("• 暂无成员用量记录\n")
-	}
-	for i, m := range rep.Members {
-		if i >= 10 {
-			break
+		rank.WriteString("\n<blockquote>• 暂无成员用量记录</blockquote>")
+	} else {
+		topEnd := min(3, len(rep.Members))
+		topLines := make([]string, 0, topEnd)
+		for i := 0; i < topEnd; i++ {
+			m := rep.Members[i]
+			share := 0.0
+			if totalToday > 0 {
+				share = (m.TotalSpent / totalToday) * 100.0
+			}
+			topLines = append(topLines, fmt.Sprintf("%s <b>%s</b> · <b>%s</b> (%.1f%%)\n   G %s · C %s",
+				tgRankMedal(i), tgEsc(m.Member.Name), tgFormatUSD(m.TotalSpent), share,
+				tgFormatUSD(m.GeminiSpent), tgFormatUSD(m.ClaudeSpent)))
 		}
-		share := 0.0
-		if totalToday > 0 {
-			share = (m.TotalSpent / totalToday) * 100.0
+		rank.WriteString("\n<blockquote>" + strings.Join(topLines, "\n") + "</blockquote>")
+
+		if len(rep.Members) > 3 {
+			endIdx := len(rep.Members)
+			if endIdx > 10 {
+				endIdx = 10
+			}
+			restTotal := 0.0
+			for i := 3; i < endIdx; i++ {
+				restTotal += rep.Members[i].TotalSpent
+			}
+			var exp strings.Builder
+			restCount := endIdx - 3
+			exp.WriteString(fmt.Sprintf("📎 <b>其余 %d 位成员</b> <i>（点击展开）</i>\n<blockquote expandable>", restCount))
+			exp.WriteString(fmt.Sprintf("\n第 4–%d 名合计 %s · 点击查看明细", endIdx, tgFormatUSD(restTotal)))
+			exp.WriteString("\n" + tgDivider)
+			for i := 3; i < endIdx; i++ {
+				m := rep.Members[i]
+				share := 0.0
+				if totalToday > 0 {
+					share = (m.TotalSpent / totalToday) * 100.0
+				}
+				exp.WriteString(fmt.Sprintf("\n%s <b>%s</b> · %s (%.1f%%) · G %s / C %s",
+					tgRankMedal(i), tgEsc(m.Member.Name), tgFormatUSD(m.TotalSpent), share,
+					tgFormatUSD(m.GeminiSpent), tgFormatUSD(m.ClaudeSpent)))
+			}
+			exp.WriteString("</blockquote>")
+			rank.WriteString("\n" + exp.String())
 		}
-		b.WriteString(fmt.Sprintf("%s <b>%s</b> · <code>$%.2f</code> (%.1f%%)\n   └ G <code>$%.2f</code> · C <code>$%.2f</code>\n",
-			tgRankMedal(i), tgEsc(m.Member.Name), m.TotalSpent, share, m.GeminiSpent, m.ClaudeSpent))
 	}
+	sections = append(sections, rank.String())
+
 	if len(rep.UnconfiguredModels) > 0 {
 		escaped := make([]string, 0, len(rep.UnconfiguredModels))
 		for _, m := range rep.UnconfiguredModels {
 			escaped = append(escaped, "<code>"+tgEsc(m)+"</code>")
 		}
-		b.WriteString("\n🧩 未定价模型：" + strings.Join(escaped, ", ") + "\n")
+		sections = append(sections, "🧩 未定价模型："+strings.Join(escaped, ", "))
 	}
-	b.WriteString("\n<i>💡 发送 /status 查看实时水位 · /me 查看个人额度</i>")
-	return b.String(), nil
+
+	sections = append(sections, "<i>💡 发送 /status 查看实时水位 · /me 查看个人额度</i>")
+	return strings.Join(sections, "\n\n"), nil
 }
 
 // FormatPersonalDigestText 生成仅含该成员个人消费/配额与共享池剩余水位的隐私日报（绝不泄露他人信息）。
 func (n *Notifier) FormatPersonalDigestText(rep *guard.EvaluationReport, member storage.Member, nowUTC time.Time) string {
 	dateStr := nowUTC.In(n.loc).Format("2006-01-02")
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("📬 <b>AGY Scout · 个人每日简报</b>\n车队：<code>%s</code> · 成员：<b>%s</b> · %s\n",
-		tgEsc(rep.Carpool.Name), tgEsc(member.Name), dateStr))
+	// 隐私：个人简报的套餐标签只能来源于车队配置的静态元数据，
+	// 绝不能使用 rep.ResolvedPlanName —— 它可能由团队聚合消费推算得出，
+	// 从而在官方快照前泄露其他成员的消费下界。
+	planSuffix := ""
+	if configuredPlan := strings.TrimSpace(rep.Carpool.PlanName); configuredPlan != "" {
+		planSuffix = fmt.Sprintf(" · ✦ <i>%s</i>", tgEsc(configuredPlan))
+	}
+	sections := make([]string, 0, 6)
+	sections = append(sections, fmt.Sprintf("📬 <b>AGY Scout · 个人每日简报</b>\n车队 <b>%s</b>%s · 成员 <b>%s</b> · %s",
+		tgEsc(rep.Carpool.Name), planSuffix, tgEsc(member.Name), dateStr))
 
 	var targetEval *guard.MemberEvaluation
 	for i := range rep.Members {
@@ -606,57 +614,25 @@ func (n *Notifier) FormatPersonalDigestText(rep *guard.EvaluationReport, member 
 			break
 		}
 	}
+	var expandableBlock string
 	if targetEval != nil {
-		b.WriteString(fmt.Sprintf("\n💸 <b>我的今日消费</b>：<code>$%.2f</code>（G <code>$%.2f</code> · C <code>$%.2f</code>）\n",
-			targetEval.TotalSpent, targetEval.GeminiSpent, targetEval.ClaudeSpent))
-		b.WriteString("<blockquote>")
-		for _, q := range targetEval.Quotas {
-			b.WriteString(fmt.Sprintf("• <b>%s %s</b> · <code>$%.2f/$%.2f</code>\n   <code>%s</code> 已用 <b>%.1f%%</b>\n",
-				tgEsc(pricing.PoolDisplayName(q.Pool)), tgEsc(q.WindowKey), q.SpentUSD, q.CapUSD, tgProgressBar(q.UsedPct, 8), q.UsedPct))
+		sections = append(sections, tgRenderSpendCard("今日消费", targetEval.TotalSpent, targetEval.GeminiSpent, targetEval.ClaudeSpent, targetEval.TopModels))
+		activeBlock, alertRulesBlock, expBlock := tgRenderMemberQuotaAndRules(targetEval)
+		expandableBlock = expBlock
+		if activeBlock != "" {
+			sections = append(sections, activeBlock)
 		}
-		b.WriteString("</blockquote>")
-		if len(targetEval.RuleStatuses) > 0 {
-			b.WriteString("\n🛡️ <b>我的规则进度</b>\n")
-			for _, rs := range targetEval.RuleStatuses {
-				rIcon, _ := tgSeverityMeta(rs.Status)
-				b.WriteString(fmt.Sprintf("• %s %s: <code>%.1f%%</code> [%s]\n",
-					rIcon, tgEsc(rs.Name), rs.UsedPct, tgEsc(rs.Status)))
-			}
+		if alertRulesBlock != "" {
+			sections = append(sections, alertRulesBlock)
 		}
 	}
-
-	b.WriteString("\n🏊 <b>共享池剩余水位</b>\n<blockquote>")
-	for i, poolKey := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
-		if i > 0 {
-			b.WriteString("\n")
-		}
-		weekP, ok := rep.AllPoolSummaries[poolKey]["7d"]
-		if !ok {
-			continue
-		}
-		remPct := weekP.RemainingPct
-		pctLabel := "参考剩"
-		if weekP.HasOfficialSnapshot {
-			remPct = weekP.OfficialRemainingPct
-			pctLabel = "官方剩"
-		}
-		poolDot := "🔵"
-		if poolKey == pricing.PoolClaudeGPT {
-			poolDot = "🟠"
-		}
-		b.WriteString(fmt.Sprintf("%s <b>%s</b>\n   <code>%s</code> %s <b>%.1f%%</b>",
-			poolDot, tgEsc(pricing.PoolDisplayName(poolKey)), tgProgressBar(remPct, 8), pctLabel, remPct))
-		if weekP.ResetTime != "" {
-			cd, abs := tgFormatCountdownCN(weekP.ResetTime, nowUTC, n.loc)
-			if abs != "" {
-				b.WriteString(fmt.Sprintf(" · %s (%s)", tgEsc(cd), tgEsc(abs)))
-			} else if cd != "" {
-				b.WriteString(fmt.Sprintf(" · %s", tgEsc(cd)))
-			}
-		}
+	sections = append(sections, "🌊 <b>共享池剩余水位</b>\n"+
+		tgRenderSharedPoolsCard(rep.Pools, rep.AllPoolSummaries, false, nowUTC, n.loc))
+	if expandableBlock != "" {
+		sections = append(sections, expandableBlock)
 	}
-	b.WriteString("</blockquote>\n<i>💡 发送 /me 查看详情 · /notify 管理个人推送</i>")
-	return b.String()
+	sections = append(sections, "<i>💡 发送 /me 查看详情 · /notify 管理个人推送</i>")
+	return strings.Join(sections, "\n\n")
 }
 
 // SendPersonalDigests 向车队内开启个人日报且未静音的已绑定成员发送隐私个人日报（独立于团队日报开关）。
@@ -1469,50 +1445,80 @@ func (n *Notifier) handleLegacyCommandText(ctx context.Context, botToken, chatID
 		if strings.TrimSpace(rep.ResolvedPlanName) != "" {
 			planSuffix = fmt.Sprintf(" · ✦ <i>%s</i>", tgEsc(strings.TrimSpace(rep.ResolvedPlanName)))
 		}
-		b.WriteString(fmt.Sprintf("📈 <b>AGY Scout · 实时水位</b>\n车队：<code>%s</code>%s\n", tgEsc(cp.Name), planSuffix))
-		b.WriteString("<blockquote>")
-		for idx, pool := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
-			if idx > 0 {
-				b.WriteString("\n")
-			}
-			poolDot := "🔵"
-			if pool == pricing.PoolClaudeGPT {
-				poolDot = "🟠"
-			}
-			b.WriteString(fmt.Sprintf("%s <b>%s</b>\n", poolDot, tgEsc(pricing.PoolDisplayName(pool))))
-			for _, wk := range []string{"5h", "7d", "30d"} {
-				p := rep.AllPoolSummaries[pool][wk]
-				remPct := p.RemainingPct
-				if p.HasOfficialSnapshot {
-					remPct = p.OfficialRemainingPct
-				}
-				line := fmt.Sprintf("  <b>%s</b> <code>%s</code> <b>%.1f%%</b> · <code>$%.2f/$%.2f</code>",
-					tgEsc(wk), tgProgressBar(remPct, 8), remPct, p.SpentUSD, p.EffectiveCapUSD)
-				if p.HasOfficialSnapshot {
-					line += " (官方)"
-				}
-				if p.ResetTime != "" {
-					cd, abs := tgFormatCountdownCN(p.ResetTime, nowUTC, n.loc)
-					if abs != "" {
-						line += fmt.Sprintf("\n     ⏱ %s (%s)", tgEsc(cd), tgEsc(abs))
-					} else if cd != "" {
-						line += fmt.Sprintf("\n     ⏱ %s", tgEsc(cd))
-					}
-				}
-				b.WriteString(line + "\n")
-			}
+		b.WriteString(fmt.Sprintf("📈 <b>AGY Scout · 实时水位</b>\n车队 <b>%s</b>%s\n\n", tgEsc(cp.Name), planSuffix))
+		b.WriteString("🌊 <b>双池实时水位</b>\n" + tgRenderStatusPoolsCard(rep.AllPoolSummaries, nowUTC, n.loc))
+
+		onlineCount := 0
+		total7d := 0.0
+		totalRules := 0
+		type abnormalRule struct {
+			memberName string
+			rs         guard.RuleStatus
 		}
-		b.WriteString("</blockquote>\n")
-		b.WriteString("\n👥 <b>成员消耗与规则</b>\n")
+		var abnormalRules []abnormalRule
 		for _, m := range rep.Members {
-			b.WriteString(fmt.Sprintf("• <b>%s</b> (%s) · <code>$%.2f</code>\n",
-				tgEsc(m.Member.Name), tgOnlineBadge(m.Member.LastHeartbeatAt, nowUTC), m.TotalSpent))
+			if m.Online {
+				onlineCount++
+			}
+			total7d += m.TotalSpent
 			for _, rs := range m.RuleStatuses {
-				rIcon, _ := tgSeverityMeta(rs.Status)
-				b.WriteString(fmt.Sprintf("   └ %s %s: <code>%.1f%%</code> [%s]\n",
-					rIcon, tgEsc(rs.Name), rs.UsedPct, tgEsc(rs.Status)))
+				totalRules++
+				switch strings.ToLower(strings.TrimSpace(rs.Status)) {
+				case "warn", "critical":
+					abnormalRules = append(abnormalRules, abnormalRule{memberName: m.Member.Name, rs: rs})
+				}
 			}
 		}
+		b.WriteString(fmt.Sprintf("\n\n👥 <b>成员状态</b> · %d/%d 在线 · 7d 合计 <b>%s</b>",
+			onlineCount, len(rep.Members), tgFormatUSD(total7d)))
+
+		if len(abnormalRules) > 0 {
+			b.WriteString("\n🛡️ <b>风控预警</b>\n<blockquote>")
+			for i, a := range abnormalRules {
+				if i > 0 {
+					b.WriteString("\n")
+				}
+				rIcon, rLabel := tgRuleStatusMeta(a.rs.Status)
+				b.WriteString(fmt.Sprintf("%s <b>%s</b> · %s <b>%.1f%%</b>（%s）",
+					rIcon, tgEsc(a.memberName), tgEsc(a.rs.Name), a.rs.UsedPct, rLabel))
+			}
+			b.WriteString("</blockquote>")
+		}
+
+		switch {
+		case len(rep.Members) == 0:
+			b.WriteString("\n<blockquote>• 暂无成员记录</blockquote>")
+		case len(rep.Members) <= 2 && totalRules == 0:
+			b.WriteString("\n<blockquote>")
+			for _, m := range rep.Members {
+				b.WriteString(fmt.Sprintf("\n• <b>%s</b> (%s) · <b>%s</b>",
+					tgEsc(m.Member.Name), tgOnlineBadge(m.Member.LastHeartbeatAt, nowUTC), tgFormatUSD(m.TotalSpent)))
+			}
+			b.WriteString("\n</blockquote>")
+		default:
+			b.WriteString("\n📎 <b>成员消耗与规则明细</b> <i>（点击展开）</i>\n<blockquote expandable>")
+			if len(abnormalRules) == 0 {
+				b.WriteString(fmt.Sprintf("\n风控状态：✅ 全部正常 · 点击查看 %d 位成员详情", len(rep.Members)))
+			} else {
+				b.WriteString(fmt.Sprintf("\n存在 %d 项风控预警 · 点击查看 %d 位成员详情", len(abnormalRules), len(rep.Members)))
+			}
+			b.WriteString("\n" + tgDivider)
+			for _, m := range rep.Members {
+				b.WriteString(fmt.Sprintf("\n• <b>%s</b> (%s) · <b>%s</b>",
+					tgEsc(m.Member.Name), tgOnlineBadge(m.Member.LastHeartbeatAt, nowUTC), tgFormatUSD(m.TotalSpent)))
+				for _, rs := range m.RuleStatuses {
+					switch strings.ToLower(strings.TrimSpace(rs.Status)) {
+					case "warn", "critical":
+						// 已在顶部 🛡️ 风控预警 区块展示，避免折叠区重复。
+						continue
+					}
+					rIcon, rLabel := tgRuleStatusMeta(rs.Status)
+					b.WriteString(fmt.Sprintf("\n   %s %s · %.1f%%（%s）", rIcon, tgEsc(rs.Name), rs.UsedPct, rLabel))
+				}
+			}
+			b.WriteString("</blockquote>")
+		}
+		b.WriteString("\n<i>💡 发送 /me 查看个人额度 · /digest 获取今日简报</i>")
 		return b.String()
 
 	case "/me":
@@ -1527,26 +1533,28 @@ func (n *Notifier) handleLegacyCommandText(ctx context.Context, botToken, chatID
 		if err != nil {
 			return "评估失败: " + tgEsc(err.Error())
 		}
-		for _, me := range rep.Members {
-			if me.Member.ID == member.ID {
-				var b strings.Builder
-				b.WriteString(fmt.Sprintf("👤 <b>%s · 个人额度</b>\n车队：<code>%s</code>\n", tgEsc(member.Name), tgEsc(cp.Name)))
-				b.WriteString("<blockquote>")
-				for _, q := range me.Quotas {
-					b.WriteString(fmt.Sprintf("• <b>%s %s</b> · <code>$%.2f / $%.2f</code>\n   <code>%s</code> 已用 <b>%.1f%%</b>\n",
-						tgEsc(pricing.PoolDisplayName(q.Pool)), tgEsc(q.WindowKey), q.SpentUSD, q.CapUSD, tgProgressBar(q.UsedPct, 10), q.UsedPct))
-				}
-				b.WriteString("</blockquote>")
-				if len(me.RuleStatuses) > 0 {
-					b.WriteString("\n🛡️ <b>规则状态</b>\n")
-					for _, rs := range me.RuleStatuses {
-						rIcon, _ := tgSeverityMeta(rs.Status)
-						b.WriteString(fmt.Sprintf("• %s %s: <code>%.1f%%</code> [%s]\n",
-							rIcon, tgEsc(rs.Name), rs.UsedPct, tgEsc(rs.Status)))
-					}
-				}
-				return b.String()
+		nowUTC := time.Now().UTC()
+		for i := range rep.Members {
+			me := &rep.Members[i]
+			if me.Member.ID != member.ID {
+				continue
 			}
+			sections := make([]string, 0, 5)
+			sections = append(sections, fmt.Sprintf("👤 <b>AGY Scout · 个人额度</b>\n成员 <b>%s</b> · 车队 <b>%s</b> · %s",
+				tgEsc(member.Name), tgEsc(cp.Name), tgOnlineBadge(member.LastHeartbeatAt, nowUTC)))
+			sections = append(sections, tgRenderSpendCard("近 7 日消费", me.TotalSpent, me.GeminiSpent, me.ClaudeSpent, me.TopModels))
+			activeBlock, alertRulesBlock, expandableBlock := tgRenderMemberQuotaAndRules(me)
+			if activeBlock != "" {
+				sections = append(sections, activeBlock)
+			}
+			if alertRulesBlock != "" {
+				sections = append(sections, alertRulesBlock)
+			}
+			if expandableBlock != "" {
+				sections = append(sections, expandableBlock)
+			}
+			sections = append(sections, "<i>💡 发送 /status 查看共享池水位 · /notify 管理个人推送</i>")
+			return strings.Join(sections, "\n\n")
 		}
 		return "未找到成员统计数据。"
 
