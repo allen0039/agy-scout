@@ -177,7 +177,14 @@ func (s *Server) registerRoutes() {
 
 	// 内嵌静态资源
 	s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
+		data, err := web.StaticFiles.ReadFile("static/favicon.ico")
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		setNoCacheHeaders(w)
+		w.Header().Set("Content-Type", "image/x-icon")
+		_, _ = w.Write(data)
 	})
 	fileServer := http.StripPrefix("/static/", http.FileServer(s.staticFS))
 	s.mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {

@@ -1097,3 +1097,73 @@ func TestAdminUsageAdjustmentEndpointsAndDashboard(t *testing.T) {
 		t.Fatalf("after DELETE expected tot=120 adj=-5, got tot=%.2f adj=%.2f", tot, adj)
 	}
 }
+
+func TestWebTitleAndFaviconAssets(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	if _, err := store.EnsureBootstrap("agys_own_test_secret"); err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	srv := New(store)
+
+	// 1. Index HTML title and icon links
+	rIndex := httptest.NewRecorder()
+	srv.ServeHTTP(rIndex, httptest.NewRequest(http.MethodGet, "http://scout.local/", nil))
+	if rIndex.Code != http.StatusOK {
+		t.Fatalf("GET / expected 200, got %d", rIndex.Code)
+	}
+	html := rIndex.Body.String()
+	for _, want := range []string{
+		"<title>AGY拼车中心</title>",
+		`<link rel="icon" type="image/svg+xml" href="/static/favicon.svg"`,
+		`<link rel="icon" href="/favicon.ico"`,
+		`<link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("GET / HTML missing %q", want)
+		}
+	}
+
+	// 2. /favicon.ico returns valid ICO payload
+	rIco := httptest.NewRecorder()
+	srv.ServeHTTP(rIco, httptest.NewRequest(http.MethodGet, "http://scout.local/favicon.ico", nil))
+	if rIco.Code != http.StatusOK {
+		t.Fatalf("GET /favicon.ico expected 200, got %d", rIco.Code)
+	}
+	if ct := rIco.Header().Get("Content-Type"); !strings.Contains(ct, "image/x-icon") {
+		t.Fatalf("GET /favicon.ico unexpected Content-Type: %q", ct)
+	}
+	if !bytes.HasPrefix(rIco.Body.Bytes(), []byte{0x00, 0x00, 0x01, 0x00}) {
+		t.Fatalf("GET /favicon.ico missing ICO magic header, len=%d", rIco.Body.Len())
+	}
+
+	// 3. /static/favicon.svg returns SVG asset
+	rSvg := httptest.NewRecorder()
+	srv.ServeHTTP(rSvg, httptest.NewRequest(http.MethodGet, "http://scout.local/static/favicon.svg", nil))
+	if rSvg.Code != http.StatusOK {
+		t.Fatalf("GET /static/favicon.svg expected 200, got %d", rSvg.Code)
+	}
+	if ct := rSvg.Header().Get("Content-Type"); !strings.Contains(ct, "image/svg+xml") {
+		t.Fatalf("GET /static/favicon.svg unexpected Content-Type: %q", ct)
+	}
+	if !strings.Contains(rSvg.Body.String(), `viewBox="0 0 64 64"`) {
+		t.Fatalf("GET /static/favicon.svg missing expected viewBox")
+	}
+
+	// 4. /static/apple-touch-icon.png returns valid PNG payload
+	rPng := httptest.NewRecorder()
+	srv.ServeHTTP(rPng, httptest.NewRequest(http.MethodGet, "http://scout.local/static/apple-touch-icon.png", nil))
+	if rPng.Code != http.StatusOK {
+		t.Fatalf("GET /static/apple-touch-icon.png expected 200, got %d", rPng.Code)
+	}
+	if ct := rPng.Header().Get("Content-Type"); !strings.Contains(ct, "image/png") {
+		t.Fatalf("GET /static/apple-touch-icon.png unexpected Content-Type: %q", ct)
+	}
+	if !bytes.HasPrefix(rPng.Body.Bytes(), []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		t.Fatalf("GET /static/apple-touch-icon.png missing PNG magic header, len=%d", rPng.Body.Len())
+	}
+}
