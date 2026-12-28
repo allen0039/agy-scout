@@ -1245,6 +1245,65 @@ export class Collector {
     return this._buildStatusSnapshot(windowParam, poolParam);
   }
 
+  _requireMemberAuth() {
+    const serverUrl = this.config.serverUrl;
+    const token = this.state.auth.deviceToken;
+    if (!serverUrl || !token) {
+      throw createHttpError(400, '请先连接车队后再管理个人 Telegram 推送');
+    }
+    return { serverUrl, token };
+  }
+
+  async _requestMemberJson(method, apiPath, bodyObj = null) {
+    const { serverUrl, token } = this._requireMemberAuth();
+    const headers = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+    const init = {
+      method,
+      headers,
+      signal: AbortSignal.timeout(15000),
+    };
+    if (bodyObj !== null) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(bodyObj);
+    }
+    const resp = await this.fetchFn(`${serverUrl}${apiPath}`, init);
+    const text = await resp.text();
+    let parsed = null;
+    try {
+      parsed = text.trim() ? JSON.parse(text) : {};
+    } catch {
+      parsed = null;
+    }
+    if (!resp.ok) {
+      throw createHttpError(resp.status || 502, parsed?.error || `服务端返回 HTTP ${resp.status}`);
+    }
+    return parsed || {};
+  }
+
+  async getTelegramStatus() {
+    return this._requestMemberJson('GET', '/api/member/telegram');
+  }
+
+  async createTelegramBindToken() {
+    return this._requestMemberJson('POST', '/api/member/telegram/bind-token', {});
+  }
+
+  async updateTelegramPrefs(patch = {}) {
+    const body = {};
+    if (typeof patch.notify_alerts === 'boolean') body.notify_alerts = patch.notify_alerts;
+    if (typeof patch.notify_digest === 'boolean') body.notify_digest = patch.notify_digest;
+    if (typeof patch.notify_pool_low === 'boolean') body.notify_pool_low = patch.notify_pool_low;
+    if (typeof patch.mute_duration === 'string') body.mute_duration = patch.mute_duration;
+    return this._requestMemberJson('PUT', '/api/member/telegram/prefs', body);
+  }
+
+  async unbindTelegram() {
+    return this._requestMemberJson('DELETE', '/api/member/telegram');
+  }
+
   _buildStatusSnapshot(windowParam = '7d', poolParam = 'all') {
     const detected = this.accountResolver.currentAccount();
     const boundAccounts = this._effectiveBoundAccounts();

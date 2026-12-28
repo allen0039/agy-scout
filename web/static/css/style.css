@@ -1296,6 +1296,11 @@ input:not([type="checkbox"]):focus, select:focus, textarea:focus {
   box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
+input::placeholder, textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
 input[readonly] { color: var(--muted); cursor: default; }
 
 input.mini {

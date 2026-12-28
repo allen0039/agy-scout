@@ -325,7 +325,7 @@ export function createRequestHandler(collector, opts = {}) {
       }
       setSecurityHeaders(res);
       res.setHeader('Access-Control-Allow-Origin', normalizedOrigin);
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', `Content-Type, Accept, ${TOKEN_HEADER_NAME}`);
       res.setHeader('Access-Control-Allow-Private-Network', 'true');
       res.setHeader('Access-Control-Max-Age', '600');
@@ -456,6 +456,41 @@ export function createRequestHandler(collector, opts = {}) {
           }
           await openExternalUrl(checked.url);
           sendJson(res, 200, { ok: true, url: checked.url });
+          return;
+        }
+
+        // 个人 Telegram 自助绑定与偏好代理路由
+        if (method === 'GET' && pathname === '/api/telegram/status') {
+          const result = await collector.getTelegramStatus();
+          sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/telegram/bind-token') {
+          const result = await collector.createTelegramBindToken();
+          sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'PUT' && pathname === '/api/telegram/prefs') {
+          const body = await readJsonBody(req);
+          const result = await collector.updateTelegramPrefs(body);
+          sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'DELETE' && pathname === '/api/telegram/bind') {
+          const result = await collector.unbindTelegram();
+          sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/open-telegram-link') {
+          const body = await readJsonBody(req);
+          const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';
+          const tgDeepLinkRe = /^https:\/\/t\.me\/[A-Za-z0-9_]{3,64}\?start=bind_[A-Za-z0-9_-]{8,64}$/;
+          if (!tgDeepLinkRe.test(rawUrl)) {
+            sendError(res, 400, '仅允许打开合法的 Telegram 绑定深链接 (https://t.me/<bot>?start=bind_<token>)');
+            return;
+          }
+          await openExternalUrl(rawUrl);
+          sendJson(res, 200, { ok: true, url: rawUrl });
           return;
         }
 

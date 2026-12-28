@@ -1347,3 +1347,142 @@ test('renderTopBar 渲染版本徽标与防挤压双行顶栏结构', async () =
   assert.ok(unconfHtml.includes(`v${PLUGIN_VERSION}`))
   assert.ok(!unconfHtml.includes('aq-btn-wide'), '未配置态不渲染官方余量按钮')
 })
+
+test('renderMemberTelegramCard 安全校验 deep_link 与绑定/未绑定状态展示', async () => {
+  const { renderMemberTelegramCard } = await import('./panel.ts')
+  const boundHtml = renderMemberTelegramCard(
+    {
+      bot_enabled: true,
+      allow_code_bind: true,
+      bound: true,
+      tg_user_id_mask: '12***89',
+      prefs: { notify_alerts: true, notify_digest: false, notify_pool_low: true, muted_until: '' }
+    },
+    {
+      ok: true,
+      bind_token: 'TGB_ABCDEF1234567890',
+      expires_at: '2026-12-28T04:00:00Z',
+      bot_username: 'agy_bot',
+      deep_link: 'https://t.me/agy_bot?start=bind_TGB_ABCDEF1234567890',
+      manual_command: '/bind TGB_ABCDEF1234567890'
+    },
+    false
+  )
+  assert.ok(boundHtml.includes('已绑定 · 12***89'))
+  assert.ok(boundHtml.includes('换绑 TG'))
+  assert.ok(boundHtml.includes('解绑'))
+  assert.ok(boundHtml.includes('href="https://t.me/agy_bot?start=bind_TGB_ABCDEF1234567890"'))
+
+  // Reject unsafe non-t.me deep_link
+  const evilHtml = renderMemberTelegramCard(
+    {
+      bot_enabled: true,
+      allow_code_bind: true,
+      bound: false,
+      tg_user_id_mask: '',
+      prefs: { notify_alerts: true, notify_digest: true, notify_pool_low: true, muted_until: '' }
+    },
+    {
+      ok: true,
+      bind_token: 'TGB_ABCDEF1234567890',
+      expires_at: '2026-12-28T04:00:00Z',
+      bot_username: 'agy_bot',
+      deep_link: 'javascript:alert(1)',
+      manual_command: '/bind TGB_ABCDEF1234567890'
+    },
+    false
+  )
+  assert.ok(!evilHtml.includes('javascript:'))
+  assert.ok(evilHtml.includes('生成绑定链接'))
+})
+
+test('Orca 面板 URL 变更清空 TG 状态且丢弃跨身份延迟返回的 RPC 响应', async () => {
+  const {
+    applySnapshot,
+    handleCreateTgBindToken,
+    handleLoadTgStatus,
+    getTelegramPanelDebugState
+  } = await import('./panel.ts')
+
+  const makeSnap = (serverUrl: string): WorkerStatusSnapshot => ({
+    settings: { ...DEFAULT_SETTINGS, serverUrl },
+    connection: {
+      status: 'connected',
+      error: '',
+      serverUrl,
+      carpoolName: '车队A',
+      memberName: 'Alice',
+      memberEmail: 'alice@gmail.com',
+      memberRole: 'member',
+      tokenPrefix: 'agys_dev_1234...',
+      strictAccountMatch: true,
+      paused: false,
+      lastScanAt: '',
+      lastSyncAt: '',
+      lastDashboardAt: ''
+    },
+    detectedAccount: { masked: 'al***@gmail.com', source: 'orca_log', matchStatus: 'matched' },
+    stats: { filesDiscovered: 0, pendingUsage: 0, syncedUsageTotal: 0, filteredCount: 0 },
+    dashboard: null,
+    dashboardWindow: '7d',
+    dashboardPool: 'all',
+    dashboardError: ''
+  })
+
+  const prevWindow = (globalThis as Record<string, unknown>).window
+  try {
+    let resolveDelayed: ((v: unknown) => void) | null = null
+    ;(globalThis as Record<string, unknown>).window = {
+      orca: {
+        plugin: {
+          request: (method: string) => {
+            if (method === 'quota.getTelegramStatus') {
+              return Promise.resolve({
+                bot_enabled: true,
+                allow_code_bind: true,
+                bound: true,
+                tg_user_id_mask: '12***89',
+                prefs: { notify_alerts: true, notify_digest: true, notify_pool_low: true, muted_until: '' }
+              })
+            }
+            return new Promise((resolve) => { resolveDelayed = resolve })
+          }
+        }
+      }
+    }
+
+    // 1. Load settled status on server 1, then change ONLY serverUrl -> cleared
+    applySnapshot(makeSnap('https://server-1.example.com'))
+    await handleLoadTgStatus()
+    assert.equal(getTelegramPanelDebugState().tgStatus?.bound, true)
+
+    applySnapshot(makeSnap('https://server-2.example.com'))
+    assert.equal(getTelegramPanelDebugState().tgStatus, null)
+    assert.equal(getTelegramPanelDebugState().tgBindToken, null)
+
+    // 2. Start in-flight bind-token RPC on server 2, switch to server 3 before resolve -> discarded & busy reset
+    const pendingBind = handleCreateTgBindToken()
+    assert.equal(getTelegramPanelDebugState().tgBusy, true)
+
+    applySnapshot(makeSnap('https://server-3.example.com'))
+    assert.equal(getTelegramPanelDebugState().tgBusy, false)
+
+    resolveDelayed?.({
+      ok: true,
+      bind_token: 'TGB_STALE_FROM_SERVER_2',
+      expires_at: '2026-12-28T04:00:00Z',
+      bot_username: 'agy_bot',
+      deep_link: 'https://t.me/agy_bot?start=bind_TGB_STALE_FROM_SERVER_2',
+      manual_command: '/bind TGB_STALE_FROM_SERVER_2'
+    })
+    await pendingBind
+    assert.equal(getTelegramPanelDebugState().tgBindToken, null)
+    assert.equal(getTelegramPanelDebugState().tgBusy, false)
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window
+    } else {
+      ;(globalThis as Record<string, unknown>).window = prevWindow
+    }
+  }
+})

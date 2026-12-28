@@ -50,10 +50,12 @@ const (
 	MaxRuleWindowSeconds = 30 * 86400
 	MaxCooldownMinutes   = 43200 // 30 days
 	DefaultEnrollTTL     = 24 * time.Hour
+	DefaultTGBindTTL     = 10 * time.Minute
 	MaxSnapshotSkew      = 5 * time.Minute
 
 	deviceTokenPrefix = "agys_dev_"
 	enrollTokenPrefix = "agys_enr_"
+	tgBindTokenPrefix = "TGB_"
 	ownerKeyPrefix    = "agys_own_"
 	sessionTTL        = 30 * 24 * time.Hour
 
@@ -79,6 +81,11 @@ var (
 	ErrEnrollmentProofRequired = errors.New("该邮箱已在车队中注册，重新绑定或新增设备需提供现有设备 Bearer 凭据或管理员签发的一次性 enroll_token")
 	ErrInvalidEnrollGrant      = errors.New("enroll_token 无效、已过期或已被使用")
 	ErrCarpoolCodeUnavailable  = errors.New("该车队未保存可回显拼车码，请点击「轮换拼车码」生成新码（已绑定设备不受影响）")
+	ErrInvalidTGBindToken      = errors.New("Telegram 绑定码无效、已过期或已被使用")
+	ErrTGAlreadyBound          = errors.New("该成员已绑定其他 Telegram 账号，请先解绑或使用一次性绑定码换绑")
+	ErrTGUserInUse             = errors.New("当前 Telegram 账号已绑定到该车队的其他成员")
+	ErrMemberCodeBindDisabled  = errors.New("该车队已关闭「拼车码 + 邮箱」自助绑定，请通过客户端生成一次性绑定码")
+	ErrMemberDisabled          = errors.New("该成员已被管理员禁用")
 )
 
 // Carpool 表示一个独立的多车队租户。
@@ -104,6 +111,10 @@ type Member struct {
 	Name                string  `json:"name"`
 	Note                string  `json:"note"`
 	TGUserID            string  `json:"tg_user_id"`
+	TGNotifyAlerts      bool    `json:"tg_notify_alerts"`
+	TGNotifyDigest      bool    `json:"tg_notify_digest"`
+	TGNotifyPoolLow     bool    `json:"tg_notify_pool_low"`
+	TGMutedUntil        string  `json:"tg_muted_until"`
 	Role                string  `json:"role"`
 	ShareWeight         float64 `json:"share_weight"`
 	ShareGeminiPct      float64 `json:"share_gemini_pct"`
@@ -225,6 +236,7 @@ type TelegramConfig struct {
 	Enabled              bool    `json:"enabled"`
 	BotToken             string  `json:"bot_token"`
 	HasEnvFallback       bool    `json:"has_env_fallback,omitempty"`
+	AllowMemberCodeBind  *bool   `json:"allow_member_code_bind,omitempty"`
 	GroupChatID          string  `json:"group_chat_id"`
 	AdminChatID          string  `json:"admin_chat_id"`
 	NotifyWarnTarget     string  `json:"notify_warn_target"`     // none | admin | group | both
@@ -238,6 +250,11 @@ type TelegramConfig struct {
 	SilentEndHour        int     `json:"silent_end_hour"`
 	MutedUntil           string  `json:"muted_until"`
 	UpdatedAt            string  `json:"updated_at"`
+}
+
+// MemberCodeBindAllowed 返回是否允许成员通过「拼车码 + 邮箱」首次自助绑定个人 TG。
+func (c *TelegramConfig) MemberCodeBindAllowed() bool {
+	return c == nil || c.AllowMemberCodeBind == nil || *c.AllowMemberCodeBind
 }
 
 // AlertEvent 表示已触发并记录的一条告警或日报事件。
@@ -378,6 +395,10 @@ CREATE TABLE IF NOT EXISTS members (
 	name TEXT NOT NULL,
 	note TEXT NOT NULL DEFAULT '',
 	tg_user_id TEXT NOT NULL DEFAULT '',
+	tg_notify_alerts INTEGER NOT NULL DEFAULT 1,
+	tg_notify_digest INTEGER NOT NULL DEFAULT 1,
+	tg_notify_pool_low INTEGER NOT NULL DEFAULT 1,
+	tg_muted_until TEXT NOT NULL DEFAULT '',
 	role TEXT NOT NULL DEFAULT 'member',
 	share_weight REAL NOT NULL DEFAULT 1.0,
 	share_gemini_pct REAL NOT NULL DEFAULT -1.0,
@@ -527,6 +548,7 @@ CREATE TABLE IF NOT EXISTS telegram_configs (
 	carpool_id INTEGER PRIMARY KEY,
 	enabled INTEGER NOT NULL DEFAULT 0,
 	bot_token TEXT NOT NULL DEFAULT '',
+	allow_member_code_bind INTEGER NOT NULL DEFAULT 1,
 	group_chat_id TEXT NOT NULL DEFAULT '',
 	admin_chat_id TEXT NOT NULL DEFAULT '',
 	notify_warn_target TEXT NOT NULL DEFAULT 'admin',
@@ -597,6 +619,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_lookup ON alert_events(carpool_id, r
 	}
 	if userVer < 5 {
 		if err := s.migrateV4ToV5(); err != nil {
+			return err
+		}
+	}
+	if userVer < 6 {
+		if err := s.migrateV5ToV6(); err != nil {
 			return err
 		}
 	}
@@ -1059,6 +1086,131 @@ func (s *ServerStore) migrateV4ToV5() error {
 	return tx.Commit()
 }
 
+// migrateV5ToV6 为 members 添加个人 Telegram 推送偏好与静音列、为 telegram_configs 添加自助绑定开关，
+// 并创建 member_tg_bind_tokens 表，最后校验外键并推进 PRAGMA user_version = 6。
+func (s *ServerStore) migrateV5ToV6() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	memCols := map[string]bool{}
+	colRows, err := tx.QueryContext(ctx, `PRAGMA table_info(members)`)
+	if err != nil {
+		return err
+	}
+	for colRows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := colRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = colRows.Close()
+			return err
+		}
+		memCols[name] = true
+	}
+	colErr := colRows.Err()
+	_ = colRows.Close()
+	if colErr != nil {
+		return colErr
+	}
+
+	memAlters := []struct {
+		col  string
+		stmt string
+	}{
+		{"tg_notify_alerts", `ALTER TABLE members ADD COLUMN tg_notify_alerts INTEGER NOT NULL DEFAULT 1`},
+		{"tg_notify_digest", `ALTER TABLE members ADD COLUMN tg_notify_digest INTEGER NOT NULL DEFAULT 1`},
+		{"tg_notify_pool_low", `ALTER TABLE members ADD COLUMN tg_notify_pool_low INTEGER NOT NULL DEFAULT 1`},
+		{"tg_muted_until", `ALTER TABLE members ADD COLUMN tg_muted_until TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, a := range memAlters {
+		if !memCols[a.col] {
+			if _, err := tx.ExecContext(ctx, a.stmt); err != nil {
+				return err
+			}
+		}
+	}
+
+	hasAllowCodeBind := false
+	tgRows, err := tx.QueryContext(ctx, `PRAGMA table_info(telegram_configs)`)
+	if err != nil {
+		return err
+	}
+	for tgRows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := tgRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = tgRows.Close()
+			return err
+		}
+		if name == "allow_member_code_bind" {
+			hasAllowCodeBind = true
+		}
+	}
+	tgErr := tgRows.Err()
+	_ = tgRows.Close()
+	if tgErr != nil {
+		return tgErr
+	}
+	if !hasAllowCodeBind {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE telegram_configs ADD COLUMN allow_member_code_bind INTEGER NOT NULL DEFAULT 1`); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS member_tg_bind_tokens (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			carpool_id INTEGER NOT NULL,
+			member_id INTEGER NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			expires_at TEXT NOT NULL,
+			used_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			FOREIGN KEY(carpool_id, member_id) REFERENCES members(carpool_id, id) ON DELETE CASCADE,
+			FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+		)
+	`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_member_tg_bind_tokens_lookup ON member_tg_bind_tokens(carpool_id, member_id)
+	`); err != nil {
+		return err
+	}
+
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		return fkErr
+	}
+	if hasViolation {
+		return errors.New("v5->v6 迁移后外键完整性校验失败 (foreign_key_check)，已回滚")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 6`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *ServerStore) getOrInitCodeEncKey(ctx context.Context) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1360,11 +1512,11 @@ func seedCarpoolDefaultsTx(tx *sql.Tx, carpoolID int64, now string) error {
 
 	if _, err := tx.Exec(`
 		INSERT INTO telegram_configs(
-			carpool_id, enabled, bot_token, group_chat_id, admin_chat_id,
+			carpool_id, enabled, bot_token, allow_member_code_bind, group_chat_id, admin_chat_id,
 			notify_warn_target, notify_critical_target, notify_digest_target,
 			digest_enabled, digest_hour, gap_alert_pct, pool_low_thresholds,
 			silent_start_hour, silent_end_hour, muted_until, updated_at
-		) VALUES(?, 0, '', '', '', 'admin', 'both', 'group', 0, 22, 15, '50,20,10', 23, 8, '', ?)
+		) VALUES(?, 0, '', 1, '', '', 'admin', 'both', 'group', 0, 22, 15, '50,20,10', 23, 8, '', ?)
 	`, carpoolID, now); err != nil {
 		return err
 	}
@@ -1712,22 +1864,27 @@ func normalizeMemberRole(raw string) string {
 
 func scanMember(sc interface{ Scan(dest ...any) error }) (*Member, error) {
 	var m Member
-	var enabled int
+	var enabled, tgAlerts, tgDigest, tgPoolLow int
 	if err := sc.Scan(
-		&m.ID, &m.CarpoolID, &m.Email, &m.Name, &m.Note, &m.TGUserID, &m.Role,
-		&m.ShareWeight, &m.ShareGeminiPct, &m.Share3PPct,
+		&m.ID, &m.CarpoolID, &m.Email, &m.Name, &m.Note, &m.TGUserID,
+		&tgAlerts, &tgDigest, &tgPoolLow, &m.TGMutedUntil,
+		&m.Role, &m.ShareWeight, &m.ShareGeminiPct, &m.Share3PPct,
 		&m.DeviceTokenPrefix, &enabled, &m.LastHeartbeatAt, &m.AgentVersion,
 		&m.AgentOS, &m.DetectedAccountMask, &m.AccountMatchStatus, &m.FilteredCount, &m.CreatedAt, &m.DeviceCount,
 	); err != nil {
 		return nil, err
 	}
 	m.Enabled = enabled == 1
+	m.TGNotifyAlerts = tgAlerts == 1
+	m.TGNotifyDigest = tgDigest == 1
+	m.TGNotifyPoolLow = tgPoolLow == 1
 	return &m, nil
 }
 
 const memberSelectCols = `
-	m.id, m.carpool_id, m.email, m.name, m.note, m.tg_user_id, m.role,
-	m.share_weight, m.share_gemini_pct, m.share_3p_pct,
+	m.id, m.carpool_id, m.email, m.name, m.note, m.tg_user_id,
+	m.tg_notify_alerts, m.tg_notify_digest, m.tg_notify_pool_low, m.tg_muted_until,
+	m.role, m.share_weight, m.share_gemini_pct, m.share_3p_pct,
 	m.device_token_prefix, m.enabled, m.last_heartbeat_at, m.agent_version,
 	m.agent_os, m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at,
 	(SELECT COUNT(1) FROM member_tokens mt WHERE mt.member_id = m.id AND mt.carpool_id = m.carpool_id)
@@ -2144,11 +2301,13 @@ func (s *ServerStore) UpdateMember(carpoolID, memberID int64, in MemberUpdateInp
 	if in.Enabled {
 		enabledInt = 1
 	}
+	tgUID := strings.TrimSpace(in.TGUserID)
 	res, err := s.db.Exec(`
 		UPDATE members
-		SET name=?, note=?, tg_user_id=?, role=?, share_weight=?, share_gemini_pct=?, share_3p_pct=?, enabled=?
+		SET name=?, note=?, tg_user_id=?, tg_muted_until=CASE WHEN ?='' THEN '' ELSE tg_muted_until END,
+		    role=?, share_weight=?, share_gemini_pct=?, share_3p_pct=?, enabled=?
 		WHERE carpool_id=? AND id=?
-	`, strings.TrimSpace(in.Name), strings.TrimSpace(in.Note), strings.TrimSpace(in.TGUserID),
+	`, strings.TrimSpace(in.Name), strings.TrimSpace(in.Note), tgUID, tgUID,
 		normalizeMemberRole(in.Role), in.ShareWeight, in.ShareGeminiPct, in.Share3PPct, enabledInt, carpoolID, memberID)
 	if err != nil {
 		return nil, err
@@ -3108,10 +3267,16 @@ func normalizeNotifyTarget(t string, fallback string) string {
 	}
 }
 
+func boolPtr(v bool) *bool {
+	b := v
+	return &b
+}
+
 func defaultTelegramConfig(carpoolID int64) TelegramConfig {
 	return TelegramConfig{
 		CarpoolID:            carpoolID,
 		Enabled:              false,
+		AllowMemberCodeBind:  boolPtr(true),
 		NotifyWarnTarget:     "admin",
 		NotifyCriticalTarget: "both",
 		NotifyDigestTarget:   "group",
@@ -3133,15 +3298,15 @@ func (s *ServerStore) GetTelegramConfigRawContext(ctx context.Context, carpoolID
 		ctx = context.Background()
 	}
 	cfg := defaultTelegramConfig(carpoolID)
-	var enabled, digestEnabled int
+	var enabled, digestEnabled, allowCodeBind int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT carpool_id, enabled, bot_token, group_chat_id, admin_chat_id,
+		SELECT carpool_id, enabled, bot_token, allow_member_code_bind, group_chat_id, admin_chat_id,
 		       notify_warn_target, notify_critical_target, notify_digest_target,
 		       digest_enabled, digest_hour, gap_alert_pct, pool_low_thresholds,
 		       silent_start_hour, silent_end_hour, muted_until, updated_at
 		FROM telegram_configs WHERE carpool_id=?
 	`, carpoolID).Scan(
-		&cfg.CarpoolID, &enabled, &cfg.BotToken, &cfg.GroupChatID, &cfg.AdminChatID,
+		&cfg.CarpoolID, &enabled, &cfg.BotToken, &allowCodeBind, &cfg.GroupChatID, &cfg.AdminChatID,
 		&cfg.NotifyWarnTarget, &cfg.NotifyCriticalTarget, &cfg.NotifyDigestTarget,
 		&digestEnabled, &cfg.DigestHour, &cfg.GapAlertPct, &cfg.PoolLowThresholds,
 		&cfg.SilentStartHour, &cfg.SilentEndHour, &cfg.MutedUntil, &cfg.UpdatedAt,
@@ -3154,6 +3319,7 @@ func (s *ServerStore) GetTelegramConfigRawContext(ctx context.Context, carpoolID
 	}
 	cfg.Enabled = enabled == 1
 	cfg.DigestEnabled = digestEnabled == 1
+	cfg.AllowMemberCodeBind = boolPtr(allowCodeBind == 1)
 	return &cfg, nil
 }
 
@@ -3204,19 +3370,28 @@ func (s *ServerStore) UpdateTelegramConfig(carpoolID int64, in TelegramConfig) (
 	if thresholds == "" {
 		thresholds = "50,20,10"
 	}
+	allowCodeBind := existing.MemberCodeBindAllowed()
+	if in.AllowMemberCodeBind != nil {
+		allowCodeBind = *in.AllowMemberCodeBind
+	}
+	allowCodeBindInt := 0
+	if allowCodeBind {
+		allowCodeBindInt = 1
+	}
 	// UpdateTelegramConfig 保留现有 muted_until，防止网页保存无关配置覆盖 Bot 刚设置的静音状态。
 	mutedUntil := existing.MutedUntil
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err = s.db.Exec(`
 		INSERT INTO telegram_configs(
-			carpool_id, enabled, bot_token, group_chat_id, admin_chat_id,
+			carpool_id, enabled, bot_token, allow_member_code_bind, group_chat_id, admin_chat_id,
 			notify_warn_target, notify_critical_target, notify_digest_target,
 			digest_enabled, digest_hour, gap_alert_pct, pool_low_thresholds,
 			silent_start_hour, silent_end_hour, muted_until, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(carpool_id) DO UPDATE SET
 			enabled=excluded.enabled,
 			bot_token=excluded.bot_token,
+			allow_member_code_bind=excluded.allow_member_code_bind,
 			group_chat_id=excluded.group_chat_id,
 			admin_chat_id=excluded.admin_chat_id,
 			notify_warn_target=excluded.notify_warn_target,
@@ -3229,7 +3404,7 @@ func (s *ServerStore) UpdateTelegramConfig(carpoolID int64, in TelegramConfig) (
 			silent_start_hour=excluded.silent_start_hour,
 			silent_end_hour=excluded.silent_end_hour,
 			updated_at=excluded.updated_at
-	`, carpoolID, enabledInt, token, strings.TrimSpace(in.GroupChatID), strings.TrimSpace(in.AdminChatID),
+	`, carpoolID, enabledInt, token, allowCodeBindInt, strings.TrimSpace(in.GroupChatID), strings.TrimSpace(in.AdminChatID),
 		normalizeNotifyTarget(in.NotifyWarnTarget, "admin"),
 		normalizeNotifyTarget(in.NotifyCriticalTarget, "both"),
 		normalizeNotifyTarget(in.NotifyDigestTarget, "group"),
@@ -3262,11 +3437,11 @@ func (s *ServerStore) UpdateTelegramMutedUntilContext(ctx context.Context, carpo
 	if n, _ := res.RowsAffected(); n == 0 {
 		_, err = s.db.ExecContext(ctx, `
 			INSERT INTO telegram_configs(
-				carpool_id, enabled, bot_token, group_chat_id, admin_chat_id,
+				carpool_id, enabled, bot_token, allow_member_code_bind, group_chat_id, admin_chat_id,
 				notify_warn_target, notify_critical_target, notify_digest_target,
 				digest_enabled, digest_hour, gap_alert_pct, pool_low_thresholds,
 				silent_start_hour, silent_end_hour, muted_until, updated_at
-			) VALUES(?, 0, '', '', '', 'admin', 'both', 'group', 0, 22, 15, '50,20,10', 23, 8, ?, ?)
+			) VALUES(?, 0, '', 1, '', '', 'admin', 'both', 'group', 0, 22, 15, '50,20,10', 23, 8, ?, ?)
 		`, carpoolID, strings.TrimSpace(mutedUntil), now)
 		return err
 	}
@@ -3275,6 +3450,355 @@ func (s *ServerStore) UpdateTelegramMutedUntilContext(ctx context.Context, carpo
 
 func (s *ServerStore) SetTelegramMutedUntil(carpoolID int64, mutedUntil string) error {
 	return s.UpdateTelegramMutedUntil(carpoolID, mutedUntil)
+}
+
+// --- Personal Telegram Binding & Preferences ---
+
+func generateTGBindToken() (plain string, hash string, err error) {
+	buf := make([]byte, 10)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", err
+	}
+	plain = tgBindTokenPrefix + strings.ToUpper(hex.EncodeToString(buf))
+	return plain, HashSecret(plain), nil
+}
+
+func containsInt64(slice []int64, target int64) bool {
+	for _, v := range slice {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ServerStore) GetMemberByIDInCarpoolContext(ctx context.Context, carpoolID, memberID int64) (*Member, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m, err := scanMember(s.db.QueryRowContext(ctx, `
+		SELECT `+memberSelectCols+`
+		FROM members m
+		WHERE m.carpool_id=? AND m.id=?
+	`, carpoolID, memberID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return m, err
+}
+
+// CreateTGBindTokenContext 为指定成员生成一次性个人 Telegram 绑定码（仅存 SHA-256 哈希，清理已过期或已使用记录）。
+func (s *ServerStore) CreateTGBindTokenContext(ctx context.Context, carpoolID, memberID int64, ttl time.Duration) (string, time.Time, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ttl <= 0 || ttl > 24*time.Hour {
+		ttl = DefaultTGBindTTL
+	}
+	plain, hash, err := generateTGBindToken()
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	nowUTC := time.Now().UTC()
+	exp := nowUTC.Add(ttl)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := validateMemberInCarpoolTxContext(ctx, tx, carpoolID, memberID); err != nil {
+		return "", time.Time{}, err
+	}
+	_, _ = tx.ExecContext(ctx, `
+		DELETE FROM member_tg_bind_tokens
+		WHERE carpool_id=? AND member_id=? AND (used_at <> '' OR expires_at <= ?)
+	`, carpoolID, memberID, nowUTC.Format(time.RFC3339Nano))
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO member_tg_bind_tokens(carpool_id, member_id, token_hash, expires_at, used_at, created_at)
+		VALUES(?, ?, ?, ?, '', ?)
+	`, carpoolID, memberID, hash, exp.Format(time.RFC3339Nano), nowUTC.Format(time.RFC3339Nano)); err != nil {
+		return "", time.Time{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", time.Time{}, err
+	}
+	return plain, exp, nil
+}
+
+// ConsumeTGBindTokenContext 在单个事务内核销一次性绑定码并绑定/换绑成员的 Telegram User ID。
+func (s *ServerStore) ConsumeTGBindTokenContext(ctx context.Context, rawToken string, allowedCarpoolIDs []int64, tgUserID string) (*Carpool, *Member, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tok := strings.TrimSpace(rawToken)
+	uid := strings.TrimSpace(tgUserID)
+	if tok == "" || uid == "" || len(allowedCarpoolIDs) == 0 {
+		return nil, nil, ErrInvalidTGBindToken
+	}
+	nowUTC := time.Now().UTC()
+	nowStr := nowUTC.Format(time.RFC3339Nano)
+	hash := HashSecret(tok)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var tokID, carpoolID, memberID int64
+	var expStr, usedAt string
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, carpool_id, member_id, expires_at, used_at
+		FROM member_tg_bind_tokens
+		WHERE token_hash=? LIMIT 1
+	`, hash).Scan(&tokID, &carpoolID, &memberID, &expStr, &usedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrInvalidTGBindToken
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if !containsInt64(allowedCarpoolIDs, carpoolID) {
+		return nil, nil, ErrInvalidTGBindToken
+	}
+	if strings.TrimSpace(usedAt) != "" {
+		return nil, nil, ErrInvalidTGBindToken
+	}
+	expT, pErr := parseStrictRFC3339UTC(expStr)
+	if pErr != nil || !expT.After(nowUTC) {
+		return nil, nil, ErrInvalidTGBindToken
+	}
+
+	var curTG string
+	var enabled int
+	err = tx.QueryRowContext(ctx, `
+		SELECT tg_user_id, enabled FROM members WHERE carpool_id=? AND id=? LIMIT 1
+	`, carpoolID, memberID).Scan(&curTG, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrMemberNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if enabled != 1 {
+		return nil, nil, ErrMemberDisabled
+	}
+
+	var otherID int64
+	oErr := tx.QueryRowContext(ctx, `
+		SELECT id FROM members WHERE carpool_id=? AND tg_user_id=? AND id<>? LIMIT 1
+	`, carpoolID, uid, memberID).Scan(&otherID)
+	if oErr == nil && otherID > 0 {
+		return nil, nil, ErrTGUserInUse
+	}
+	if oErr != nil && !errors.Is(oErr, sql.ErrNoRows) {
+		return nil, nil, oErr
+	}
+
+	updTok, err := tx.ExecContext(ctx, `
+		UPDATE member_tg_bind_tokens SET used_at=? WHERE id=? AND used_at=''
+	`, nowStr, tokID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if n, _ := updTok.RowsAffected(); n != 1 {
+		return nil, nil, ErrInvalidTGBindToken
+	}
+
+	if strings.TrimSpace(curTG) != uid {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE members
+			SET tg_user_id=?, tg_notify_alerts=1, tg_notify_digest=1, tg_notify_pool_low=1, tg_muted_until=''
+			WHERE carpool_id=? AND id=?
+		`, uid, carpoolID, memberID); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	cp, err := s.GetCarpoolByIDContext(ctx, carpoolID)
+	if err != nil {
+		return nil, nil, err
+	}
+	m, err := s.GetMemberByIDInCarpoolContext(ctx, carpoolID, memberID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cp, m, nil
+}
+
+// BindMemberTGByCarpoolCodeContext 通过「拼车码 + 邮箱」首次自助绑定个人 Telegram（防劫持：已绑定其他 TG 账号时拒绝）。
+func (s *ServerStore) BindMemberTGByCarpoolCodeContext(ctx context.Context, code, email string, allowedCarpoolIDs []int64, tgUserID string) (*Carpool, *Member, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normCode := NormalizeCarpoolCode(code)
+	normEmail := scanner.NormalizeEmail(email)
+	uid := strings.TrimSpace(tgUserID)
+	if normCode == "" {
+		return nil, nil, false, ErrCarpoolNotFound
+	}
+	if !scanner.IsValidEmail(normEmail) {
+		return nil, nil, false, ErrInvalidEmail
+	}
+	if uid == "" || len(allowedCarpoolIDs) == 0 {
+		return nil, nil, false, ErrCarpoolNotFound
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cp, err := scanCarpool(tx.QueryRowContext(ctx, `
+		SELECT id, name, plan_name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
+		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
+		FROM carpools WHERE code_hash=?
+	`, HashSecret(normCode)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, false, ErrCarpoolNotFound
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if !containsInt64(allowedCarpoolIDs, cp.ID) {
+		return nil, nil, false, ErrCarpoolNotFound
+	}
+
+	var allowCodeBind int
+	cfgErr := tx.QueryRowContext(ctx, `
+		SELECT allow_member_code_bind FROM telegram_configs WHERE carpool_id=? LIMIT 1
+	`, cp.ID).Scan(&allowCodeBind)
+	if cfgErr == nil && allowCodeBind != 1 {
+		return nil, nil, false, ErrMemberCodeBindDisabled
+	}
+	if cfgErr != nil && !errors.Is(cfgErr, sql.ErrNoRows) {
+		return nil, nil, false, cfgErr
+	}
+
+	var memberID int64
+	var curTG string
+	var enabled int
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, tg_user_id, enabled FROM members WHERE carpool_id=? AND email=? LIMIT 1
+	`, cp.ID, normEmail).Scan(&memberID, &curTG, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, false, ErrMemberNotFound
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if enabled != 1 {
+		return nil, nil, false, ErrMemberDisabled
+	}
+
+	curTG = strings.TrimSpace(curTG)
+	if curTG != "" && curTG != uid {
+		return nil, nil, false, ErrTGAlreadyBound
+	}
+	if curTG == uid {
+		if err := tx.Commit(); err != nil {
+			return nil, nil, false, err
+		}
+		m, mErr := s.GetMemberByIDInCarpoolContext(ctx, cp.ID, memberID)
+		return cp, m, true, mErr
+	}
+
+	var otherID int64
+	oErr := tx.QueryRowContext(ctx, `
+		SELECT id FROM members WHERE carpool_id=? AND tg_user_id=? AND id<>? LIMIT 1
+	`, cp.ID, uid, memberID).Scan(&otherID)
+	if oErr == nil && otherID > 0 {
+		return nil, nil, false, ErrTGUserInUse
+	}
+	if oErr != nil && !errors.Is(oErr, sql.ErrNoRows) {
+		return nil, nil, false, oErr
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE members
+		SET tg_user_id=?, tg_notify_alerts=1, tg_notify_digest=1, tg_notify_pool_low=1, tg_muted_until=''
+		WHERE carpool_id=? AND id=?
+	`, uid, cp.ID, memberID); err != nil {
+		return nil, nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, false, err
+	}
+	m, err := s.GetMemberByIDInCarpoolContext(ctx, cp.ID, memberID)
+	return cp, m, false, err
+}
+
+// UnbindMemberTGContext 解除成员的个人 Telegram 绑定、清空个人静音状态，并作废该成员未使用的绑定码。
+func (s *ServerStore) UnbindMemberTGContext(ctx context.Context, carpoolID, memberID int64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE members SET tg_user_id='', tg_muted_until='' WHERE carpool_id=? AND id=?
+	`, carpoolID, memberID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrMemberNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM member_tg_bind_tokens WHERE carpool_id=? AND member_id=? AND used_at=''
+	`, carpoolID, memberID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateMemberTGPrefsContext 原子更新成员个人 Telegram 推送开关与可选静音截止时间（mutedUntil==nil 保持原值）。
+func (s *ServerStore) UpdateMemberTGPrefsContext(ctx context.Context, carpoolID, memberID int64, notifyAlerts, notifyDigest, notifyPoolLow bool, mutedUntil *string) (*Member, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	alertsInt, digestInt, poolInt := 0, 0, 0
+	if notifyAlerts {
+		alertsInt = 1
+	}
+	if notifyDigest {
+		digestInt = 1
+	}
+	if notifyPoolLow {
+		poolInt = 1
+	}
+	var res sql.Result
+	var err error
+	if mutedUntil != nil {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE members
+			SET tg_notify_alerts=?, tg_notify_digest=?, tg_notify_pool_low=?, tg_muted_until=?
+			WHERE carpool_id=? AND id=?
+		`, alertsInt, digestInt, poolInt, strings.TrimSpace(*mutedUntil), carpoolID, memberID)
+	} else {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE members
+			SET tg_notify_alerts=?, tg_notify_digest=?, tg_notify_pool_low=?
+			WHERE carpool_id=? AND id=?
+		`, alertsInt, digestInt, poolInt, carpoolID, memberID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrMemberNotFound
+	}
+	return s.GetMemberByIDInCarpoolContext(ctx, carpoolID, memberID)
 }
 
 // --- Alert Events ---

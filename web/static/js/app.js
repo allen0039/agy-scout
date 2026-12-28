@@ -26,7 +26,29 @@
     codeFetchController: null,
     rotatingCode: false,
     deletingCarpool: false,
+    tgFormHydratedCarpoolId: 0,
   };
+
+  function setTelegramFormDisabled(disabled) {
+    const form = $("tg-form");
+    if (!form) return;
+    form.querySelectorAll("input, select, button").forEach((el) => {
+      el.disabled = Boolean(disabled);
+    });
+  }
+
+  function resetTelegramFormFields() {
+    if ($("tg-enabled")) $("tg-enabled").checked = false;
+    if ($("tg-allow-code-bind")) $("tg-allow-code-bind").checked = false;
+    if ($("tg-digest-enabled")) $("tg-digest-enabled").checked = false;
+    for (const id of ["tg-token", "tg-group-chat", "tg-admin-chat", "tg-muted-until", "tg-mute-preset", "tg-digest-hour", "tg-gap-pct", "tg-thresholds", "tg-silent-start", "tg-silent-end"]) {
+      const node = $(id);
+      if (node) node.value = "";
+    }
+    if ($("tg-warn-target")) $("tg-warn-target").value = "admin";
+    if ($("tg-critical-target")) $("tg-critical-target").value = "both";
+    if ($("tg-digest-target")) $("tg-digest-target").value = "group";
+  }
 
   function $(id) { return document.getElementById(id); }
 
@@ -232,6 +254,9 @@
       const node = $(id);
       if (node) node.value = "";
     }
+    state.tgFormHydratedCarpoolId = 0;
+    resetTelegramFormFields();
+    setTelegramFormDisabled(true);
     const planBadge = $("plan-badge");
     if (planBadge) {
       planBadge.textContent = "";
@@ -379,6 +404,9 @@
       state.rotatingCode = false;
       state.deletingCarpool = false;
       state.switchingCarpool = true;
+      state.tgFormHydratedCarpoolId = 0;
+      resetTelegramFormFields();
+      setTelegramFormDisabled(true);
       renderCarpoolCodeBar(state.currentCarpool);
       rotateFetchController();
       const tok = currentTokens();
@@ -1172,9 +1200,22 @@
     const tbody = $("members-tbody");
     U.clear(tbody);
     for (const m of state.members) {
+      const tgCell = m.tg_user_id
+        ? U.el("td", {}, [
+            U.el("div", { class: "mono", text: m.tg_user_id }),
+            U.el("div", {
+              class: "hint",
+              text: [
+                m.tg_notify_alerts !== false ? "告" : "",
+                m.tg_notify_digest !== false ? "报" : "",
+                m.tg_notify_pool_low !== false ? "池" : "",
+              ].filter(Boolean).join(" / ") || "全部关闭",
+            }),
+          ])
+        : U.el("td", { text: "-" });
       tbody.appendChild(U.el("tr", {}, [
         U.el("td", {}, [U.el("strong", { text: m.name }), U.el("div", { class: "hint", text: m.email })]),
-        U.el("td", { text: m.tg_user_id || "-" }),
+        tgCell,
         U.el("td", { text: m.role }),
         U.el("td", { text: "w=" + m.share_weight + " | G:" + m.share_gemini_pct + " C:" + m.share_3p_pct }),
         U.el("td", { text: String(m.device_count) }),
@@ -1376,6 +1417,32 @@
     const data = await scopedFetch("/api/admin/members/" + m.id + "/devices", {}, tok);
     if (isStaleToken(tok)) return;
     const box = U.el("div", { class: "stack" }, [
+      U.el("button", { type: "button", class: "btn sm primary", text: "签发个人 Telegram 绑定码", onclick: async () => {
+        try {
+          const res = await scopedFetch("/api/admin/members/" + m.id + "/tg-bind-token", { method: "POST" }, tok);
+          if (isStaleToken(tok)) return;
+          const items = [
+            U.el("p", { class: "hint", text: "有效期至：" + res.expires_at + "（一次性有效，仅限私聊 Bot 使用）" }),
+            U.el("label", {}, ["手动绑定指令", U.el("input", { value: res.manual_command || ("/bind " + res.bind_token), readonly: true })]),
+          ];
+          if (res.deep_link) {
+            items.push(U.el("label", {}, ["一键绑定链接", U.el("input", { value: res.deep_link, readonly: true })]));
+            items.push(U.el("button", { type: "button", class: "btn sm primary", text: "复制一键绑定链接", onclick: async () => {
+              try {
+                await copyTextToClipboard(res.deep_link);
+                U.toast("已复制 Telegram 一键绑定链接");
+              } catch (err) { U.toast("失败: " + err.message); }
+            }}));
+          }
+          items.push(U.el("button", { type: "button", class: "btn sm ghost", text: "复制 /bind 指令", onclick: async () => {
+            try {
+              await copyTextToClipboard(res.manual_command || ("/bind " + res.bind_token));
+              U.toast("已复制绑定指令");
+            } catch (err) { U.toast("失败: " + err.message); }
+          }}));
+          openModal(m.name + " 的个人 Telegram 绑定码", U.el("div", { class: "stack" }, items));
+        } catch (err) { if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message); }
+      }}),
       U.el("button", { type: "button", class: "btn sm primary", text: "签发一次性绑定码 (enroll_token)", onclick: async () => {
         try {
           const res = await scopedFetch("/api/admin/members/" + m.id + "/enroll-grant", { method: "POST" }, tok);
@@ -1690,10 +1757,25 @@
 
   async function loadTelegramTab() {
     const tok = currentTokens();
-    const data = await scopedFetch("/api/admin/telegram", {}, tok);
+    const targetCarpoolId = Number((state.currentCarpool && state.currentCarpool.id) || 0);
+    setTelegramFormDisabled(true);
+    let data;
+    try {
+      data = await scopedFetch("/api/admin/telegram", {}, tok);
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (!isStaleToken(tok)) {
+        state.tgFormHydratedCarpoolId = 0;
+        setTelegramFormDisabled(true);
+      }
+      throw err;
+    }
     if (isStaleToken(tok)) return;
+    const currentId = Number((state.currentCarpool && state.currentCarpool.id) || 0);
+    if (targetCarpoolId && currentId && targetCarpoolId !== currentId) return;
     const c = data.telegram || {};
     $("tg-enabled").checked = Boolean(c.enabled);
+    if ($("tg-allow-code-bind")) $("tg-allow-code-bind").checked = c.allow_member_code_bind !== false;
     $("tg-token").value = c.bot_token || "";
     $("tg-group-chat").value = c.group_chat_id || "";
     $("tg-admin-chat").value = c.admin_chat_id || "";
@@ -1709,6 +1791,8 @@
     $("tg-muted-until").value = c.muted_until || "";
     const preset = $("tg-mute-preset");
     if (preset) preset.value = "";
+    state.tgFormHydratedCarpoolId = currentId;
+    setTelegramFormDisabled(false);
     await loadAlerts(tok);
   }
 
@@ -1737,12 +1821,17 @@
 
   async function saveTelegramConfig(e) {
     e.preventDefault();
+    if (state.switchingCarpool || !state.currentCarpool || state.tgFormHydratedCarpoolId !== state.currentCarpool.id) {
+      U.toast("Telegram 配置尚未加载完成，请稍后重试");
+      return;
+    }
     const tok = currentTokens();
     try {
       await scopedFetch("/api/admin/telegram", {
         method: "PUT",
         body: {
           enabled: $("tg-enabled").checked,
+          allow_member_code_bind: $("tg-allow-code-bind") ? $("tg-allow-code-bind").checked : true,
           bot_token: $("tg-token").value.trim(),
           group_chat_id: $("tg-group-chat").value.trim(),
           admin_chat_id: $("tg-admin-chat").value.trim(),

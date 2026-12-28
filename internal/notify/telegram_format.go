@@ -237,3 +237,29 @@ func formatAlertHTML(alert guard.PendingAlert, nowLocal time.Time) string {
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
+
+func formatPersonalAlertHTML(alert guard.PendingAlert, nowLocal time.Time) string {
+	icon := tgAlertCategoryIcon(alert.RuleKey, alert.Severity)
+	_, sevLabel := tgSeverityMeta(alert.Severity)
+	carpoolName, cleanTitle := tgParseCarpoolTitlePrefix(alert.Title)
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("%s <b>个人推送 · %s</b>\n", icon, tgEsc(cleanTitle)))
+
+	ts := nowLocal.Format("15:04")
+	if carpoolName != "" {
+		b.WriteString(fmt.Sprintf("车队：<code>%s</code> · %s · %s\n", tgEsc(carpoolName), tgEsc(sevLabel), ts))
+	} else {
+		b.WriteString(fmt.Sprintf("级别：%s · %s\n", tgEsc(sevLabel), ts))
+	}
+	if msg := strings.TrimSpace(alert.Message); msg != "" {
+		lines := strings.Split(msg, "\n")
+		escaped := make([]string, 0, len(lines))
+		for _, ln := range lines {
+			escaped = append(escaped, tgEsc(strings.TrimSpace(ln)))
+		}
+		b.WriteString("<blockquote>" + strings.Join(escaped, "\n") + "</blockquote>\n")
+	}
+	b.WriteString("<i>💡 发送 /me 查看详情 · /notify 管理个人推送</i>")
+	return b.String()
+}

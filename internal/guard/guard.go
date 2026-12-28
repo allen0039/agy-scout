@@ -159,6 +159,16 @@ type AlertDispatcher interface {
 	SendAlert(alert PendingAlert) (sent bool, skipped bool, err error)
 }
 
+// ReceiptAlertDispatcher 是可选扩展接口，返回实际投递成功的 chat_id 列表以便精确去重。
+type ReceiptAlertDispatcher interface {
+	SendAlertWithReceipts(alert PendingAlert) (sentChats []string, skipped bool, err error)
+}
+
+// PersonalAlertDispatcher 是可选扩展接口，用于向已绑定 Telegram 的成员独立投递个人 DM 告警。
+type PersonalAlertDispatcher interface {
+	SendPersonalAlert(member storage.Member, alert PendingAlert) (sent bool, skipped bool, err error)
+}
+
 type carpoolDispatchState struct {
 	running     bool
 	dirty       bool
@@ -1160,31 +1170,164 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	}, nil
 }
 
-func (e *Engine) dispatchWithPolicy(carpoolID int64, tgCfg *storage.TelegramConfig, a PendingAlert, nowUTC time.Time) bool {
+func isMemberMuted(m storage.Member, severity string, cfg *storage.TelegramConfig, nowUTC time.Time, loc *time.Location) bool {
+	if strings.TrimSpace(m.TGMutedUntil) != "" {
+		if until, err := parseRFC3339(m.TGMutedUntil); err == nil && until.After(nowUTC) {
+			return true
+		}
+	}
+	if severity == "critical" {
+		return false
+	}
+	if cfg == nil {
+		return false
+	}
+	s := cfg.SilentStartHour
+	end := cfg.SilentEndHour
+	if s == end {
+		return false
+	}
+	hour := nowUTC.In(loc).Hour()
+	if s < end {
+		return hour >= s && hour < end
+	}
+	return hour >= s || hour < end
+}
+
+func eligiblePersonalRecipients(a PendingAlert, members []storage.Member) []storage.Member {
+	if len(members) == 0 {
+		return nil
+	}
+	rk := a.RuleKey
+	switch {
+	case strings.HasPrefix(rk, "member_window_quota:"),
+		strings.HasPrefix(rk, "custom_limit_rule:"),
+		strings.HasPrefix(rk, "member_offline_during_drain:"):
+		if a.MemberID <= 0 {
+			return nil
+		}
+		for _, m := range members {
+			if m.ID == a.MemberID && m.Enabled && strings.TrimSpace(m.TGUserID) != "" && m.TGNotifyAlerts {
+				return []storage.Member{m}
+			}
+		}
+		return nil
+
+	case strings.HasPrefix(rk, "pool_low_watermark:"):
+		var out []storage.Member
+		for _, m := range members {
+			if m.Enabled && strings.TrimSpace(m.TGUserID) != "" && m.TGNotifyPoolLow {
+				out = append(out, m)
+			}
+		}
+		return out
+
+	default:
+		return nil
+	}
+}
+
+func (e *Engine) dispatchWithPolicy(carpoolID int64, tgCfg *storage.TelegramConfig, a PendingAlert, members []storage.Member, nowUTC time.Time) bool {
 	if e.dispatcher == nil || e.isRetired(carpoolID) {
 		return false
 	}
-	if isMuted(tgCfg, a.Severity, nowUTC, e.loc) {
-		return false
+
+	// Lane A: Team channel
+	laneASent := false
+	deliveredChats := map[string]bool{}
+	if !isMuted(tgCfg, a.Severity, nowUTC, e.loc) {
+		id, claimed, err := e.store.TryClaimAlertEvent(storage.AlertEvent{
+			CarpoolID: carpoolID,
+			MemberID:  a.MemberID,
+			RuleKey:   a.RuleKey,
+			Severity:  a.Severity,
+			Title:     a.Title,
+			Message:   a.Message,
+			SentAt:    nowUTC.Format(time.RFC3339Nano),
+		}, nowUTC.Add(-a.Cooldown))
+		if err == nil && claimed {
+			if rDisp, hasReceipts := e.dispatcher.(ReceiptAlertDispatcher); hasReceipts {
+				sentChats, skipped, sendErr := rDisp.SendAlertWithReceipts(a)
+				if sendErr != nil || skipped || len(sentChats) == 0 {
+					_ = e.store.DeleteAlertEvent(carpoolID, id)
+				} else {
+					laneASent = true
+					for _, cid := range sentChats {
+						cTrim := strings.TrimSpace(cid)
+						if cTrim != "" {
+							deliveredChats[cTrim] = true
+						}
+					}
+				}
+			} else {
+				sent, skipped, sendErr := e.dispatcher.SendAlert(a)
+				if sendErr != nil || skipped || !sent {
+					_ = e.store.DeleteAlertEvent(carpoolID, id)
+				} else {
+					laneASent = true
+					// Legacy stub without per-chat receipts: only assume AdminChatID succeeded when target == "admin"
+					if tgCfg != nil {
+						target := tgCfg.NotifyWarnTarget
+						if a.Severity == "critical" {
+							target = tgCfg.NotifyCriticalTarget
+						}
+						if target == "admin" && strings.TrimSpace(tgCfg.AdminChatID) != "" {
+							deliveredChats[strings.TrimSpace(tgCfg.AdminChatID)] = true
+						}
+					}
+				}
+			}
+		}
 	}
-	id, claimed, err := e.store.TryClaimAlertEvent(storage.AlertEvent{
-		CarpoolID: carpoolID,
-		MemberID:  a.MemberID,
-		RuleKey:   a.RuleKey,
-		Severity:  a.Severity,
-		Title:     a.Title,
-		Message:   a.Message,
-		SentAt:    nowUTC.Format(time.RFC3339Nano),
-	}, nowUTC.Add(-a.Cooldown))
-	if err != nil || !claimed {
-		return false
+
+	// Lane B: Personal Member DMs (independent of team mute / group_chat_id / warn target)
+	laneBSent := false
+	if pDisp, ok := e.dispatcher.(PersonalAlertDispatcher); ok && tgCfg != nil && tgCfg.Enabled {
+		recipients := eligiblePersonalRecipients(a, members)
+		for _, m := range recipients {
+			uid := strings.TrimSpace(m.TGUserID)
+			dmKey := fmt.Sprintf("dm:%d:%s", m.ID, a.RuleKey)
+			if deliveredChats[uid] {
+				// ALWAYS record suppression receipt row so latest sent_at advances to nowUTC
+				// even if an earlier dmKey row within cooldown exists.
+				_, _ = e.store.RecordAlertEvent(storage.AlertEvent{
+					CarpoolID:  carpoolID,
+					MemberID:   m.ID,
+					RuleKey:    dmKey,
+					Severity:   a.Severity,
+					Title:      a.Title,
+					Message:    a.Message,
+					TargetChat: "dedup:" + uid,
+					SentAt:     nowUTC.Format(time.RFC3339Nano),
+				})
+				continue
+			}
+			if isMemberMuted(m, a.Severity, tgCfg, nowUTC, e.loc) {
+				continue
+			}
+			dmID, claimed, err := e.store.TryClaimAlertEvent(storage.AlertEvent{
+				CarpoolID:  carpoolID,
+				MemberID:   m.ID,
+				RuleKey:    dmKey,
+				Severity:   a.Severity,
+				Title:      a.Title,
+				Message:    a.Message,
+				TargetChat: "dm:" + uid,
+				SentAt:     nowUTC.Format(time.RFC3339Nano),
+			}, nowUTC.Add(-a.Cooldown))
+			if err != nil || !claimed {
+				continue
+			}
+			sent, skipped, sendErr := pDisp.SendPersonalAlert(m, a)
+			if sendErr != nil || skipped || !sent {
+				_ = e.store.DeleteAlertEvent(carpoolID, dmID)
+				continue
+			}
+			laneBSent = true
+		}
 	}
-	sent, skipped, err := e.dispatcher.SendAlert(a)
-	if err != nil || skipped || !sent {
-		_ = e.store.DeleteAlertEvent(carpoolID, id)
-		return false
-	}
-	return true
+
+	return laneASent || laneBSent
 }
 
 // CheckAndAlert 执行单车队全部 6 类风控告警规则检查（按 carpool_id 串行 + 退休门控 + 原子冷却占位）。
@@ -1384,9 +1527,13 @@ func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 		}
 	}
 
+	members := make([]storage.Member, 0, len(report.Members))
+	for _, me := range report.Members {
+		members = append(members, me.Member)
+	}
 	var dispatched []PendingAlert
 	for _, a := range alerts {
-		if e.dispatchWithPolicy(carpoolID, tgCfg, a, nowUTC) {
+		if e.dispatchWithPolicy(carpoolID, tgCfg, a, members, nowUTC) {
 			dispatched = append(dispatched, a)
 		}
 	}
@@ -1422,7 +1569,7 @@ func (e *Engine) notifyMemberEvent(carpoolID int64, member storage.Member, ruleK
 		Title:     fmt.Sprintf("[%s] %s", cp.Name, titleSuffix),
 		Message:   msg,
 		Cooldown:  cooldown,
-	}, e.nowFunc().UTC())
+	}, nil, e.nowFunc().UTC())
 }
 
 func (e *Engine) CheckAllCarpools() {

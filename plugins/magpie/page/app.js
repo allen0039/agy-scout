@@ -406,7 +406,26 @@
 
   async function fetchJsonWithTimeout(url, options = {}, timeoutMs = STATUS_TIMEOUT_MS, fetchFn = globalThis.fetch) {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    const externalSignal = options.signal || null;
+    let timedOut = false;
+    const onExternalAbort = () => {
+      if (controller && !controller.signal.aborted) {
+        controller.abort(externalSignal?.reason);
+      }
+    };
+    if (controller && externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const timer = controller && !controller.signal.aborted
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
     const token = readAuthToken();
     try {
       const headers = {
@@ -419,13 +438,16 @@
         cache: 'no-store',
         credentials: 'same-origin',
         ...options,
-        signal: controller ? controller.signal : options.signal,
+        signal: controller ? controller.signal : externalSignal,
         headers,
       });
       let data = {};
       try {
         data = await resp.json();
-      } catch {
+      } catch (parseErr) {
+        if (timedOut || externalSignal?.aborted || controller?.signal?.aborted || (parseErr && parseErr.name === 'AbortError')) {
+          throw parseErr;
+        }
         data = {};
       }
       if (!resp.ok) {
@@ -438,10 +460,15 @@
       }
       return data;
     } catch (err) {
-      if (err && err.name === 'AbortError') {
+      if (timedOut) {
         const timeoutErr = new Error('连接本地插件服务超时，请稍后重试');
         timeoutErr.isNetworkError = true;
         throw timeoutErr;
+      }
+      if ((err && err.name === 'AbortError') || externalSignal?.aborted) {
+        const abortErr = new Error('请求已取消');
+        abortErr.name = 'AbortError';
+        throw abortErr;
       }
       if (!err?.status) {
         err.isNetworkError = true;
@@ -449,6 +476,11 @@
       throw err;
     } finally {
       if (timer) clearTimeout(timer);
+      if (externalSignal && controller) {
+        try {
+          externalSignal.removeEventListener('abort', onExternalAbort);
+        } catch (_) {}
+      }
     }
   }
 
@@ -1672,6 +1704,7 @@
 
     // 通过按钮 click 与回车直接提交，避免缺少 allow-forms 的受限 iframe 拦截表单提交
     byId('btn-save-config').addEventListener('click', () => {
+      cancelPendingTelegramOps();
       handleSaveConfig().catch(() => {});
     });
     for (const inputId of ['input-server-url', 'input-carpool-code', 'input-email']) {
@@ -1795,9 +1828,14 @@
     });
 
     byId('btn-disconnect').addEventListener('click', async () => {
+      cancelPendingTelegramOps();
+      clearTelegramBindBox();
       try {
         await apiFetch('/api/disconnect', { method: 'POST', body: '{}' }, ACTION_TIMEOUT_MS);
         state.formHydrated = false;
+        cancelPendingTelegramOps();
+        clearTelegramBindBox();
+        renderTelegramStatus({ bot_enabled: false, bound: false, tg_user_id_mask: '', prefs: { notify_alerts: true, notify_digest: true, notify_pool_low: true } });
         showToast('已退出当前车队，可重新填写拼车码上车');
         await refreshAll();
       } catch (err) {
@@ -1816,6 +1854,8 @@
           return;
         }
         if (input) input.value = '';
+        cancelPendingTelegramOps();
+        clearTelegramBindBox();
         rebindBtn.disabled = true;
         rebindBtn.textContent = '重绑中…';
         try {
@@ -1865,6 +1905,221 @@
         }
       });
     }
+
+    bindTelegramEvents();
+  }
+
+  const TG_DEEP_LINK_RE = /^https:\/\/t\.me\/[A-Za-z0-9_]{3,64}\?start=bind_[A-Za-z0-9_-]{8,64}$/;
+  function isValidTelegramDeepLink(url) {
+    return typeof url === 'string' && TG_DEEP_LINK_RE.test(url.trim());
+  }
+
+  let currentTgDeepLink = '';
+  let currentTgManualCmd = '';
+  let tgOpGeneration = 0;
+  let tgAbortController = null;
+
+  function resetTelegramControlsEnabled() {
+    for (const id of ['btn-tg-bind', 'btn-tg-unbind', 'tg-pref-alerts', 'tg-pref-digest', 'tg-pref-pool-low']) {
+      const el = byId(id);
+      if (el) el.disabled = false;
+    }
+  }
+
+  function cancelPendingTelegramOps() {
+    tgOpGeneration += 1;
+    if (tgAbortController) {
+      try {
+        tgAbortController.abort();
+      } catch (_) {}
+      tgAbortController = null;
+    }
+    resetTelegramControlsEnabled();
+  }
+
+  function startTelegramOp() {
+    cancelPendingTelegramOps();
+    const gen = tgOpGeneration;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    tgAbortController = ctrl;
+    return { gen, signal: ctrl ? ctrl.signal : undefined };
+  }
+
+  function isTelegramOpStale(gen) {
+    return gen !== tgOpGeneration || Boolean(state.lastStatusOk && state.lastStatus && !state.lastStatus.configured);
+  }
+
+  function clearTelegramBindBox() {
+    currentTgDeepLink = '';
+    currentTgManualCmd = '';
+    const box = byId('tg-bind-result');
+    const cmdEl = byId('tg-manual-cmd');
+    const linkRow = byId('tg-deep-link-row');
+    const linkText = byId('tg-deep-link-text');
+    if (box) box.classList.add('hidden');
+    if (cmdEl) cmdEl.textContent = '';
+    if (linkRow) linkRow.classList.add('hidden');
+    if (linkText) linkText.textContent = '';
+  }
+
+  function renderTelegramStatus(data) {
+    const pill = byId('tg-status-pill');
+    const unbindBtn = byId('btn-tg-unbind');
+    const bindBtn = byId('btn-tg-bind');
+    const aEl = byId('tg-pref-alerts');
+    const dEl = byId('tg-pref-digest');
+    const pEl = byId('tg-pref-pool-low');
+    if (!pill) return;
+    const botEnabled = Boolean(data?.bot_enabled);
+    const bound = Boolean(data?.bound);
+    if (!botEnabled) {
+      pill.textContent = '未启用 Bot';
+      pill.className = 'badge badge-neutral';
+    } else if (bound) {
+      pill.textContent = `已绑定 · ${data?.tg_user_id_mask || 'TG'}`;
+      pill.className = 'badge badge-ok';
+    } else {
+      pill.textContent = '未绑定';
+      pill.className = 'badge badge-warn';
+    }
+    if (unbindBtn) unbindBtn.classList.toggle('hidden', !bound);
+    if (bindBtn) bindBtn.textContent = bound ? '换绑 TG' : '生成绑定链接';
+    const prefs = data?.prefs || {};
+    if (aEl && typeof prefs.notify_alerts === 'boolean') aEl.checked = prefs.notify_alerts;
+    if (dEl && typeof prefs.notify_digest === 'boolean') dEl.checked = prefs.notify_digest;
+    if (pEl && typeof prefs.notify_pool_low === 'boolean') pEl.checked = prefs.notify_pool_low;
+  }
+
+  async function refreshTelegramStatus() {
+    const { gen, signal } = startTelegramOp();
+    try {
+      const data = await apiFetch('/api/telegram/status', { method: 'GET', signal }, ACTION_TIMEOUT_MS);
+      if (isTelegramOpStale(gen)) return;
+      renderTelegramStatus(data);
+    } catch (err) {
+      if (err?.name === 'AbortError' || isTelegramOpStale(gen)) return;
+      // 未配置车队时保持静默
+    }
+  }
+
+  function bindTelegramEvents() {
+    const bindBtn = byId('btn-tg-bind');
+    const refreshBtn = byId('btn-tg-refresh');
+    const unbindBtn = byId('btn-tg-unbind');
+    const copyCmdBtn = byId('btn-tg-copy-cmd');
+    const openLinkBtn = byId('btn-tg-open-link');
+    const aEl = byId('tg-pref-alerts');
+    const dEl = byId('tg-pref-digest');
+    const pEl = byId('tg-pref-pool-low');
+
+    if (bindBtn) {
+      bindBtn.addEventListener('click', async () => {
+        const { gen, signal } = startTelegramOp();
+        bindBtn.disabled = true;
+        try {
+          const res = await apiFetch('/api/telegram/bind-token', { method: 'POST', body: '{}', signal }, ACTION_TIMEOUT_MS);
+          if (isTelegramOpStale(gen)) return;
+          const box = byId('tg-bind-result');
+          const cmdEl = byId('tg-manual-cmd');
+          const linkRow = byId('tg-deep-link-row');
+          const linkText = byId('tg-deep-link-text');
+          currentTgManualCmd = String(res?.manual_command || (res?.bind_token ? `/bind ${res.bind_token}` : ''));
+          if (cmdEl) cmdEl.textContent = currentTgManualCmd;
+          if (isValidTelegramDeepLink(res?.deep_link)) {
+            currentTgDeepLink = res.deep_link.trim();
+            if (linkText) linkText.textContent = currentTgDeepLink;
+            if (linkRow) linkRow.classList.remove('hidden');
+          } else {
+            currentTgDeepLink = '';
+            if (linkRow) linkRow.classList.add('hidden');
+          }
+          if (box) box.classList.remove('hidden');
+          showToast('已生成 10 分钟一次性绑定码');
+        } catch (err) {
+          if (err?.name === 'AbortError' || isTelegramOpStale(gen) || err?.tokenReloadTriggered) return;
+          showToast(err?.message || '生成绑定码失败', true);
+        } finally {
+          if (gen === tgOpGeneration) bindBtn.disabled = false;
+        }
+      });
+    }
+
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', async () => {
+        await refreshTelegramStatus();
+        showToast('已刷新 Telegram 绑定状态');
+      });
+    }
+
+    if (unbindBtn) {
+      unbindBtn.addEventListener('click', async () => {
+        const { gen, signal } = startTelegramOp();
+        unbindBtn.disabled = true;
+        try {
+          await apiFetch('/api/telegram/bind', { method: 'DELETE', signal }, ACTION_TIMEOUT_MS);
+          if (isTelegramOpStale(gen)) return;
+          clearTelegramBindBox();
+          await refreshTelegramStatus();
+          showToast('已解除个人 Telegram 绑定');
+        } catch (err) {
+          if (err?.name === 'AbortError' || isTelegramOpStale(gen) || err?.tokenReloadTriggered) return;
+          showToast(err?.message || '解绑失败', true);
+        } finally {
+          if (gen === tgOpGeneration) unbindBtn.disabled = false;
+        }
+      });
+    }
+
+    if (copyCmdBtn) {
+      copyCmdBtn.addEventListener('click', async () => {
+        if (!currentTgManualCmd) return;
+        try {
+          await navigator.clipboard.writeText(currentTgManualCmd);
+          showToast('已复制 /bind 指令');
+        } catch (_) {
+          showToast('复制失败，请手动复制指令', true);
+        }
+      });
+    }
+
+    if (openLinkBtn) {
+      openLinkBtn.addEventListener('click', async () => {
+        if (!isValidTelegramDeepLink(currentTgDeepLink)) return;
+        try {
+          await apiFetch('/api/open-telegram-link', {
+            method: 'POST',
+            body: JSON.stringify({ url: currentTgDeepLink }),
+          }, ACTION_TIMEOUT_MS);
+        } catch (err) {
+          if (err?.tokenReloadTriggered) return;
+          showToast(err?.message || '打开 Telegram 链接失败', true);
+        }
+      });
+    }
+
+    const wirePref = (el, key) => {
+      if (!el) return;
+      el.addEventListener('change', async () => {
+        const { gen, signal } = startTelegramOp();
+        try {
+          const data = await apiFetch('/api/telegram/prefs', {
+            method: 'PUT',
+            body: JSON.stringify({ [key]: el.checked }),
+            signal,
+          }, ACTION_TIMEOUT_MS);
+          if (isTelegramOpStale(gen)) return;
+          renderTelegramStatus(data);
+          showToast('已更新个人 Telegram 推送偏好');
+        } catch (err) {
+          if (err?.name === 'AbortError' || isTelegramOpStale(gen) || err?.tokenReloadTriggered) return;
+          el.checked = !el.checked;
+          showToast(err?.message || '更新偏好失败', true);
+        }
+      });
+    };
+    wirePref(aEl, 'notify_alerts');
+    wirePref(dEl, 'notify_digest');
+    wirePref(pEl, 'notify_pool_low');
   }
 
   function refreshPoolMetaCountdowns() {
@@ -1961,6 +2216,13 @@
     renderStatus,
     fmtResetCountdown,
     formatPoolMetaSummary,
+    isValidTelegramDeepLink,
+    fetchJsonWithTimeout,
+    bindTelegramEvents,
+    cancelPendingTelegramOps,
+    clearTelegramBindBox,
+    renderTelegramStatus,
+    refreshTelegramStatus,
   };
 
   if (typeof globalThis !== 'undefined') {

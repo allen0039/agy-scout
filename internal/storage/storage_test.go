@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -398,8 +400,8 @@ PRAGMA user_version = 2;
 	defer store.Close()
 
 	var userVer int
-	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer < 3 {
-		t.Fatalf("expected user_version>=3, got %d (err=%v)", userVer, err)
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 6 {
+		t.Fatalf("expected user_version=6, got %d (err=%v)", userVer, err)
 	}
 
 	cps, err := store.ListCarpools()
@@ -483,14 +485,14 @@ func TestMigrateV3ToV4BackfillsOrchestratorPricing(t *testing.T) {
 	}
 	_ = store1.Close()
 
-	// 重开触发 v3->v4->v5 迁移
+	// 重开触发 v3->v4->v5->v6 迁移
 	store2, err := OpenServerStore(dbPath)
 	if err != nil {
-		t.Fatalf("OpenServerStore migrate v3->v5: %v", err)
+		t.Fatalf("OpenServerStore migrate v3->v6: %v", err)
 	}
 	var userVer int
-	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 5 {
-		t.Fatalf("expected user_version=5, got %d (err=%v)", userVer, err)
+	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 6 {
+		t.Fatalf("expected user_version=6, got %d (err=%v)", userVer, err)
 	}
 
 	toMap := func(list []pricing.ModelPrice) map[string]pricing.ModelPrice {
@@ -581,8 +583,8 @@ func TestCarpoolPlanNameMigrationAndUpdate(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
 		t.Fatalf("PRAGMA user_version: %v", err)
 	}
-	if ver != 5 {
-		t.Fatalf("expected user_version=5, got %d", ver)
+	if ver != 6 {
+		t.Fatalf("expected user_version=6, got %d", ver)
 	}
 
 	cp, _, err := store.CreateCarpool("套餐测试车队", 4)
@@ -619,5 +621,291 @@ func TestCarpoolPlanNameMigrationAndUpdate(t *testing.T) {
 	}
 	if cleared.PlanName != "" {
 		t.Fatalf("expected cleared plan_name, got %q", cleared.PlanName)
+	}
+}
+
+func TestMemberTGBindingPrefsAndV6Migration(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "tg_bind_v6.db")
+	store, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	cp, code, err := store.CreateCarpool("TG测试车队", 5)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m1, _, err := store.CreateMember(cp.ID, "alice@example.com", "Alice", "", "", RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m1: %v", err)
+	}
+	m2, _, err := store.CreateMember(cp.ID, "bob@example.com", "Bob", "", "", RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m2: %v", err)
+	}
+	if !m1.TGNotifyAlerts || !m1.TGNotifyDigest || !m1.TGNotifyPoolLow || m1.TGMutedUntil != "" {
+		t.Fatalf("expected default TG prefs enabled, got %+v", m1)
+	}
+
+	// Token bind & single-use enforcement
+	tok, exp, err := store.CreateTGBindTokenContext(ctx, cp.ID, m1.ID, DefaultTGBindTTL)
+	if err != nil {
+		t.Fatalf("CreateTGBindTokenContext: %v", err)
+	}
+	if !strings.HasPrefix(tok, "TGB_") || !exp.After(time.Now().UTC()) {
+		t.Fatalf("unexpected bind token=%q exp=%v", tok, exp)
+	}
+	// Cross-carpool / empty allowed list must reject
+	if _, _, err := store.ConsumeTGBindTokenContext(ctx, tok, []int64{9999}, "10001"); !errors.Is(err, ErrInvalidTGBindToken) {
+		t.Fatalf("expected ErrInvalidTGBindToken for wrong carpool, got %v", err)
+	}
+	boundCP, boundM, err := store.ConsumeTGBindTokenContext(ctx, tok, []int64{cp.ID}, "10001")
+	if err != nil || boundCP.ID != cp.ID || boundM.TGUserID != "10001" {
+		t.Fatalf("ConsumeTGBindTokenContext failed: cp=%+v m=%+v err=%v", boundCP, boundM, err)
+	}
+	// Reuse must fail
+	if _, _, err := store.ConsumeTGBindTokenContext(ctx, tok, []int64{cp.ID}, "10002"); !errors.Is(err, ErrInvalidTGBindToken) {
+		t.Fatalf("expected ErrInvalidTGBindToken on reuse, got %v", err)
+	}
+
+	// Update prefs and verify UpdateMember preserves them
+	muteUntil := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
+	prefsM, err := store.UpdateMemberTGPrefsContext(ctx, cp.ID, m1.ID, false, true, false, &muteUntil)
+	if err != nil {
+		t.Fatalf("UpdateMemberTGPrefsContext: %v", err)
+	}
+	if prefsM.TGNotifyAlerts || !prefsM.TGNotifyDigest || prefsM.TGNotifyPoolLow || prefsM.TGMutedUntil != muteUntil {
+		t.Fatalf("unexpected prefs after update: %+v", prefsM)
+	}
+	preserved, err := store.UpdateMember(cp.ID, m1.ID, MemberUpdateInput{
+		Name:           "Alice2",
+		TGUserID:       "10001",
+		Role:           RoleMember,
+		ShareWeight:    1,
+		ShareGeminiPct: -1,
+		Share3PPct:     -1,
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("UpdateMember preserve: %v", err)
+	}
+	if preserved.TGNotifyAlerts || !preserved.TGNotifyDigest || preserved.TGNotifyPoolLow || preserved.TGMutedUntil != muteUntil {
+		t.Fatalf("UpdateMember did not preserve TG prefs: %+v", preserved)
+	}
+
+	// Clearing TGUserID via UpdateMember clears TGMutedUntil
+	clearedTG, err := store.UpdateMember(cp.ID, m1.ID, MemberUpdateInput{
+		Name:           "Alice2",
+		TGUserID:       "",
+		Role:           RoleMember,
+		ShareWeight:    1,
+		ShareGeminiPct: -1,
+		Share3PPct:     -1,
+		Enabled:        true,
+	})
+	if err != nil || clearedTG.TGUserID != "" || clearedTG.TGMutedUntil != "" {
+		t.Fatalf("expected cleared TGUserID and TGMutedUntil, got %+v err=%v", clearedTG, err)
+	}
+
+	// Code bind first-claim, already-bound idempotency, anti-hijacking, duplicate TG rejection
+	_, b1, already, err := store.BindMemberTGByCarpoolCodeContext(ctx, code, "bob@example.com", []int64{cp.ID}, "20001")
+	if err != nil || already || b1.TGUserID != "20001" {
+		t.Fatalf("first code bind failed: already=%v m=%+v err=%v", already, b1, err)
+	}
+	_, _, already2, err := store.BindMemberTGByCarpoolCodeContext(ctx, code, "bob@example.com", []int64{cp.ID}, "20001")
+	if err != nil || !already2 {
+		t.Fatalf("same TG code bind should return alreadyBound=true, got %v err=%v", already2, err)
+	}
+	if _, _, _, err := store.BindMemberTGByCarpoolCodeContext(ctx, code, "bob@example.com", []int64{cp.ID}, "20002"); !errors.Is(err, ErrTGAlreadyBound) {
+		t.Fatalf("expected ErrTGAlreadyBound, got %v", err)
+	}
+	if _, _, _, err := store.BindMemberTGByCarpoolCodeContext(ctx, code, "alice@example.com", []int64{cp.ID}, "20001"); !errors.Is(err, ErrTGUserInUse) {
+		t.Fatalf("expected ErrTGUserInUse, got %v", err)
+	}
+
+	// Disable allow_member_code_bind and verify omission preserves it
+	f := false
+	tgCfg, err := store.UpdateTelegramConfig(cp.ID, TelegramConfig{
+		Enabled:             true,
+		AllowMemberCodeBind: &f,
+		NotifyWarnTarget:    "admin",
+		NotifyCriticalTarget: "both",
+		NotifyDigestTarget:  "group",
+	})
+	if err != nil || tgCfg.MemberCodeBindAllowed() {
+		t.Fatalf("expected AllowMemberCodeBind=false, got %+v err=%v", tgCfg, err)
+	}
+	tgCfg2, err := store.UpdateTelegramConfig(cp.ID, TelegramConfig{
+		Enabled:              true,
+		AllowMemberCodeBind:  nil,
+		NotifyWarnTarget:     "admin",
+		NotifyCriticalTarget: "both",
+		NotifyDigestTarget:   "group",
+	})
+	if err != nil || tgCfg2.MemberCodeBindAllowed() {
+		t.Fatalf("expected nil AllowMemberCodeBind to preserve false, got %+v err=%v", tgCfg2, err)
+	}
+	if _, _, _, err := store.BindMemberTGByCarpoolCodeContext(ctx, code, "alice@example.com", []int64{cp.ID}, "30001"); !errors.Is(err, ErrMemberCodeBindDisabled) {
+		t.Fatalf("expected ErrMemberCodeBindDisabled, got %v", err)
+	}
+
+	// Unbind clears tg_user_id and tg_muted_until
+	if err := store.UnbindMemberTGContext(ctx, cp.ID, m2.ID); err != nil {
+		t.Fatalf("UnbindMemberTGContext: %v", err)
+	}
+	afterUnbind, _ := store.GetMemberByIDInCarpoolContext(ctx, cp.ID, m2.ID)
+	if afterUnbind.TGUserID != "" || afterUnbind.TGMutedUntil != "" {
+		t.Fatalf("expected unbound member, got %+v", afterUnbind)
+	}
+}
+
+func TestLegacyV5ToV6MigrationAndDirtyRollback(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	// 1. Clean legacy v5 upgrade test
+	cleanPath := filepath.Join(dir, "legacy_v5_clean.db")
+	rawClean, err := sql.Open("sqlite", cleanPath)
+	if err != nil {
+		t.Fatalf("open raw clean v5: %v", err)
+	}
+	legacyV5SQL := `
+CREATE TABLE carpools (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	plan_name TEXT NOT NULL DEFAULT '',
+	code_hash TEXT NOT NULL UNIQUE,
+	code_hint TEXT NOT NULL,
+	code_enc TEXT NOT NULL DEFAULT '',
+	max_seats INTEGER NOT NULL DEFAULT 0,
+	locked INTEGER NOT NULL DEFAULT 0,
+	bound_accounts TEXT NOT NULL DEFAULT '',
+	strict_account_match INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE members (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	carpool_id INTEGER NOT NULL,
+	email TEXT NOT NULL,
+	name TEXT NOT NULL,
+	note TEXT NOT NULL DEFAULT '',
+	tg_user_id TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT 'member',
+	share_weight REAL NOT NULL DEFAULT 1.0,
+	share_gemini_pct REAL NOT NULL DEFAULT -1.0,
+	share_3p_pct REAL NOT NULL DEFAULT -1.0,
+	device_token_hash TEXT NOT NULL DEFAULT '',
+	device_token_prefix TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_heartbeat_at TEXT NOT NULL DEFAULT '',
+	agent_version TEXT NOT NULL DEFAULT '',
+	agent_os TEXT NOT NULL DEFAULT '',
+	detected_account_mask TEXT NOT NULL DEFAULT '',
+	account_match_status TEXT NOT NULL DEFAULT 'unknown',
+	filtered_count INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	UNIQUE(carpool_id, email),
+	UNIQUE(carpool_id, id),
+	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+);
+CREATE TABLE telegram_configs (
+	carpool_id INTEGER PRIMARY KEY,
+	enabled INTEGER NOT NULL DEFAULT 0,
+	bot_token TEXT NOT NULL DEFAULT '',
+	group_chat_id TEXT NOT NULL DEFAULT '',
+	admin_chat_id TEXT NOT NULL DEFAULT '',
+	notify_warn_target TEXT NOT NULL DEFAULT 'admin',
+	notify_critical_target TEXT NOT NULL DEFAULT 'both',
+	notify_digest_target TEXT NOT NULL DEFAULT 'group',
+	digest_enabled INTEGER NOT NULL DEFAULT 0,
+	digest_hour INTEGER NOT NULL DEFAULT 22,
+	gap_alert_pct REAL NOT NULL DEFAULT 15,
+	pool_low_thresholds TEXT NOT NULL DEFAULT '50,20,10',
+	silent_start_hour INTEGER NOT NULL DEFAULT 23,
+	silent_end_hour INTEGER NOT NULL DEFAULT 8,
+	muted_until TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL,
+	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+);
+INSERT INTO carpools(name, code_hash, code_hint, created_at, updated_at) VALUES('旧V5车队', '` + HashSecret("AGYS-AAAA-BBBB-CCCC") + `', 'AGYS-****-CCCC', '` + now + `', '` + now + `');
+INSERT INTO members(carpool_id, email, name, created_at) VALUES(1, 'legacy@example.com', 'Legacy', '` + now + `');
+INSERT INTO telegram_configs(carpool_id, enabled, updated_at) VALUES(1, 1, '` + now + `');
+PRAGMA user_version = 5;
+`
+	if _, err := rawClean.Exec(legacyV5SQL); err != nil {
+		_ = rawClean.Close()
+		t.Fatalf("seed clean v5: %v", err)
+	}
+	_ = rawClean.Close()
+
+	stClean, err := OpenServerStore(cleanPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore clean v5->v6: %v", err)
+	}
+	var verClean int
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 6 {
+		t.Fatalf("expected user_version=6 after clean upgrade, got %d err=%v", verClean, err)
+	}
+	legM, err := stClean.GetMemberByEmail(1, "legacy@example.com")
+	if err != nil || legM == nil || !legM.TGNotifyAlerts || !legM.TGNotifyDigest || !legM.TGNotifyPoolLow || legM.TGMutedUntil != "" {
+		t.Fatalf("expected legacy member defaults 1,1,1,'', got %+v err=%v", legM, err)
+	}
+	legCfg, err := stClean.GetTelegramConfigRaw(1)
+	if err != nil || !legCfg.MemberCodeBindAllowed() {
+		t.Fatalf("expected legacy telegram_config allow_member_code_bind=1, got %+v err=%v", legCfg, err)
+	}
+	_ = stClean.Close()
+
+	// 2. Dirty v5 rollback test (orphan FK row keeps user_version=5, no new columns, no token table/index)
+	dirtyPath := filepath.Join(dir, "legacy_v5_dirty.db")
+	rawDirty, err := sql.Open("sqlite", dirtyPath)
+	if err != nil {
+		t.Fatalf("open raw dirty v5: %v", err)
+	}
+	if _, err := rawDirty.Exec(`PRAGMA foreign_keys = OFF; ` + legacyV5SQL + ` INSERT INTO members(carpool_id, email, name, created_at) VALUES(999, 'orphan@example.com', 'Orphan', '` + now + `');`); err != nil {
+		_ = rawDirty.Close()
+		t.Fatalf("seed dirty v5: %v", err)
+	}
+	_ = rawDirty.Close()
+
+	if stDirty, err := OpenServerStore(dirtyPath); err == nil {
+		_ = stDirty.Close()
+		t.Fatalf("expected OpenServerStore to fail on dirty v5 FK violation")
+	}
+
+	checkDB, err := sql.Open("sqlite", dirtyPath)
+	if err != nil {
+		t.Fatalf("reopen dirty v5 for inspection: %v", err)
+	}
+	defer checkDB.Close()
+	var verDirty int
+	if err := checkDB.QueryRow(`PRAGMA user_version`).Scan(&verDirty); err != nil || verDirty != 5 {
+		t.Fatalf("expected dirty v5 to stay at user_version=5, got %d err=%v", verDirty, err)
+	}
+	var tblCnt int
+	if err := checkDB.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='member_tg_bind_tokens'`).Scan(&tblCnt); err != nil || tblCnt != 0 {
+		t.Fatalf("expected member_tg_bind_tokens NOT created after rollback, got %d err=%v", tblCnt, err)
+	}
+	var idxCnt int
+	if err := checkDB.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name='idx_member_tg_bind_tokens_lookup'`).Scan(&idxCnt); err != nil || idxCnt != 0 {
+		t.Fatalf("expected idx_member_tg_bind_tokens_lookup NOT created after rollback, got %d err=%v", idxCnt, err)
+	}
+	rows, err := checkDB.Query(`PRAGMA table_info(members)`)
+	if err != nil {
+		t.Fatalf("table_info(members): %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		_ = rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+		if name == "tg_notify_alerts" || name == "tg_notify_digest" || name == "tg_notify_pool_low" || name == "tg_muted_until" {
+			t.Fatalf("column %s must NOT exist after rollback", name)
+		}
 	}
 }

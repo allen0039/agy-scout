@@ -120,6 +120,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/agent/config", s.requireBearer(s.handleAgentConfig))
 	s.mux.HandleFunc("POST /api/ingest", s.requireBearer(s.handleIngest))
 
+	// 成员个人 Telegram 自助绑定与偏好接口（Bearer agys_dev_...）
+	s.mux.HandleFunc("GET /api/member/telegram", s.requireBearer(s.handleMemberGetTelegram))
+	s.mux.HandleFunc("POST /api/member/telegram/bind-token", s.requireBearer(s.handleMemberCreateTGBindToken))
+	s.mux.HandleFunc("PUT /api/member/telegram/prefs", s.requireBearer(s.handleMemberUpdateTGPrefs))
+	s.mux.HandleFunc("DELETE /api/member/telegram", s.requireBearer(s.handleMemberUnbindTG))
+
 	// 管理员主控台（严格仅 owner）
 	s.mux.HandleFunc("GET /api/owner/carpools", s.requireOwner(s.handleOwnerListCarpools))
 	s.mux.HandleFunc("POST /api/owner/carpools", s.requireOwner(s.handleOwnerCreateCarpool))
@@ -140,6 +146,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/admin/members/{id}/devices/{tokenId}", s.requireOwner(s.handleAdminDeleteMemberDevice))
 	s.mux.HandleFunc("POST /api/admin/members/{id}/reset-token", s.requireOwner(s.handleAdminResetToken))
 	s.mux.HandleFunc("POST /api/admin/members/{id}/enroll-grant", s.requireOwner(s.handleAdminCreateEnrollGrant))
+	s.mux.HandleFunc("POST /api/admin/members/{id}/tg-bind-token", s.requireOwner(s.handleAdminCreateMemberTGBindToken))
 	s.mux.HandleFunc("GET /api/admin/members/{id}/quotas", s.requireOwner(s.handleAdminGetMemberQuotas))
 	s.mux.HandleFunc("PUT /api/admin/members/{id}/quotas", s.requireOwner(s.handleAdminUpdateMemberQuotas))
 

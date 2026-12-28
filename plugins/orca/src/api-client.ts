@@ -7,6 +7,9 @@ import {
   type DashboardResponse,
   type DashboardWindow,
   type MemberPoolQuota,
+  type MemberTelegramBindToken,
+  type MemberTelegramPrefs,
+  type MemberTelegramStatus,
   type OfficialQuotaWire,
   type UsageRecordWire
 } from './protocol.ts'
@@ -15,7 +18,7 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 15_000
 
 export interface HttpRequestSpec {
-  method: 'GET' | 'POST'
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE'
   url: string
   headers?: Record<string, string>
   body?: string
@@ -287,6 +290,51 @@ export class QuotaApiClient {
     })
     const raw = await parseJsonOrError<Record<string, unknown>>(resp, '加载全队看板失败')
     return normalizeDashboardDTO(raw, window, pool) as unknown as DashboardResponse
+  }
+
+  /** 读取当前成员个人 Telegram 绑定与推送偏好。 */
+  async getTelegramStatus(serverUrl: string, token: string): Promise<MemberTelegramStatus> {
+    const resp = await this.transport({
+      method: 'GET',
+      url: `${serverUrl}/api/member/telegram`,
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    return sanitizeForJsonRpc(parseJsonOrError<MemberTelegramStatus>(resp, '获取 Telegram 状态失败'))
+  }
+
+  /** 生成 10 分钟一次性个人 Telegram 绑定码与深链接。 */
+  async createTelegramBindToken(serverUrl: string, token: string): Promise<MemberTelegramBindToken> {
+    const resp = await this.transport({
+      method: 'POST',
+      url: `${serverUrl}/api/member/telegram/bind-token`,
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    return sanitizeForJsonRpc(parseJsonOrError<MemberTelegramBindToken>(resp, '生成 Telegram 绑定码失败'))
+  }
+
+  /** 更新成员个人 Telegram 推送偏好与静音时长。 */
+  async updateTelegramPrefs(
+    serverUrl: string,
+    token: string,
+    patch: Partial<MemberTelegramPrefs> & { mute_duration?: string }
+  ): Promise<MemberTelegramStatus> {
+    const resp = await this.transport({
+      method: 'PUT',
+      url: `${serverUrl}/api/member/telegram/prefs`,
+      headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify(patch)
+    })
+    return sanitizeForJsonRpc(parseJsonOrError<MemberTelegramStatus>(resp, '更新 Telegram 偏好失败'))
+  }
+
+  /** 解绑当前成员个人 Telegram。 */
+  async unbindTelegram(serverUrl: string, token: string): Promise<{ ok: boolean; bound: boolean }> {
+    const resp = await this.transport({
+      method: 'DELETE',
+      url: `${serverUrl}/api/member/telegram`,
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    return sanitizeForJsonRpc(parseJsonOrError<{ ok: boolean; bound: boolean }>(resp, '解绑 Telegram 失败'))
   }
 }
 

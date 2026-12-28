@@ -1333,6 +1333,55 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       })
     )
 
+    disposables.push(
+      orca.panels.handle('quota.getTelegramStatus', async () => {
+        if (!auth.serverUrl || !auth.deviceToken) {
+          throw new Error('请先连接车队后再查询个人 Telegram 状态')
+        }
+        const status = await apiClient.getTelegramStatus(auth.serverUrl, auth.deviceToken)
+        return sanitizeForJsonRpc(status) as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.createTelegramBindToken', async () => {
+        if (!auth.serverUrl || !auth.deviceToken) {
+          throw new Error('请先连接车队后再生成绑定码')
+        }
+        const res = await apiClient.createTelegramBindToken(auth.serverUrl, auth.deviceToken)
+        return sanitizeForJsonRpc(res) as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.updateTelegramPrefs', async (input) => {
+        if (!auth.serverUrl || !auth.deviceToken) {
+          throw new Error('请先连接车队后再修改推送偏好')
+        }
+        const obj =
+          input && typeof input === 'object' && !Array.isArray(input)
+            ? (input as Record<string, unknown>)
+            : {}
+        const patch: Record<string, unknown> = {}
+        if (typeof obj.notify_alerts === 'boolean') patch.notify_alerts = obj.notify_alerts
+        if (typeof obj.notify_digest === 'boolean') patch.notify_digest = obj.notify_digest
+        if (typeof obj.notify_pool_low === 'boolean') patch.notify_pool_low = obj.notify_pool_low
+        if (typeof obj.mute_duration === 'string') patch.mute_duration = obj.mute_duration
+        const status = await apiClient.updateTelegramPrefs(auth.serverUrl, auth.deviceToken, patch)
+        return sanitizeForJsonRpc(status) as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.unbindTelegram', async () => {
+        if (!auth.serverUrl || !auth.deviceToken) {
+          throw new Error('请先连接车队')
+        }
+        const res = await apiClient.unbindTelegram(auth.serverUrl, auth.deviceToken)
+        return sanitizeForJsonRpc(res) as unknown as JsonValue
+      })
+    )
+
     // 注册命令
     disposables.push(
       orca.commands.register('agy-scout.syncNow', async () => {

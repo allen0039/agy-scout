@@ -2,15 +2,19 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/allen0039/agy-scout/internal/guard"
+	"github.com/allen0039/agy-scout/internal/notify"
 	"github.com/allen0039/agy-scout/internal/storage"
 )
 
@@ -663,5 +667,178 @@ func TestCarpoolPlanNameSettingsAndDashboard(t *testing.T) {
 	}
 	if dash2.PlanName != "" || dash2.PlanSource != "" {
 		t.Fatalf("expected cleared plan_name, got %+v", dash2)
+	}
+}
+
+func TestMemberTelegramEndpointsAndOwnerIssuance(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("owner-tg-secret")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp := boot.DefaultCarpool
+	m1, tok1, err := store.CreateMember(cp.ID, "alice@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	srv := New(store)
+
+	// 1. Auth boundary: unauthenticated /api/member/telegram -> 401
+	if r := doJSONReq(srv, http.MethodGet, "/api/member/telegram", nil, nil, ""); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without bearer, got %d", r.Code)
+	}
+
+	// 2. Owner logs in and updates telegram config with allow_member_code_bind=false
+	rLogin := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "owner-tg-secret"}, nil, "")
+	if rLogin.Code != http.StatusOK {
+		t.Fatalf("owner login failed: %d", rLogin.Code)
+	}
+	ownerCookie := rLogin.Result().Cookies()[0]
+
+	rTG := doJSONReq(srv, http.MethodPut, "/api/admin/telegram", map[string]any{
+		"enabled":                true,
+		"allow_member_code_bind": false,
+		"notify_warn_target":     "admin",
+		"notify_critical_target": "both",
+		"notify_digest_target":   "group",
+	}, ownerCookie, "")
+	if rTG.Code != http.StatusOK {
+		t.Fatalf("PUT /api/admin/telegram failed: %d body=%s", rTG.Code, rTG.Body.String())
+	}
+	// Omitting allow_member_code_bind preserves false
+	rTG2 := doJSONReq(srv, http.MethodPut, "/api/admin/telegram", map[string]any{
+		"enabled":                true,
+		"notify_warn_target":     "admin",
+		"notify_critical_target": "both",
+		"notify_digest_target":   "group",
+	}, ownerCookie, "")
+	if rTG2.Code != http.StatusOK {
+		t.Fatalf("PUT /api/admin/telegram omit failed: %d", rTG2.Code)
+	}
+	rawCfg, _ := store.GetTelegramConfigRaw(cp.ID)
+	if rawCfg.MemberCodeBindAllowed() {
+		t.Fatalf("expected allow_member_code_bind preserved as false")
+	}
+
+	// 3. Member GET /api/member/telegram
+	rStatus := doJSONReq(srv, http.MethodGet, "/api/member/telegram", nil, nil, tok1)
+	if rStatus.Code != http.StatusOK {
+		t.Fatalf("GET /api/member/telegram failed: %d body=%s", rStatus.Code, rStatus.Body.String())
+	}
+	var stPayload struct {
+		AllowCodeBind bool `json:"allow_code_bind"`
+		Bound         bool `json:"bound"`
+	}
+	if err := json.Unmarshal(rStatus.Body.Bytes(), &stPayload); err != nil {
+		t.Fatalf("decode member tg status: %v", err)
+	}
+	if stPayload.AllowCodeBind || stPayload.Bound {
+		t.Fatalf("unexpected initial status: %+v", stPayload)
+	}
+
+	// 4. Member POST /api/member/telegram/bind-token
+	rBind := doJSONReq(srv, http.MethodPost, "/api/member/telegram/bind-token", nil, nil, tok1)
+	if rBind.Code != http.StatusCreated {
+		t.Fatalf("POST /api/member/telegram/bind-token failed: %d body=%s", rBind.Code, rBind.Body.String())
+	}
+	var bt struct {
+		BindToken     string `json:"bind_token"`
+		ManualCommand string `json:"manual_command"`
+	}
+	if err := json.Unmarshal(rBind.Body.Bytes(), &bt); err != nil {
+		t.Fatalf("decode bind token: %v", err)
+	}
+	if !strings.HasPrefix(bt.BindToken, "TGB_") || bt.ManualCommand != "/bind "+bt.BindToken {
+		t.Fatalf("unexpected bind token response: %+v", bt)
+	}
+
+	// Simulate binding via storage (use context.Background, never ResponseRecorder.Result().Request)
+	if _, _, err := store.ConsumeTGBindTokenContext(context.Background(), bt.BindToken, []int64{cp.ID}, "12345678"); err != nil {
+		t.Fatalf("ConsumeTGBindTokenContext: %v", err)
+	}
+
+	// 5. Member PUT /api/member/telegram/prefs
+	f := false
+	rPrefs := doJSONReq(srv, http.MethodPut, "/api/member/telegram/prefs", map[string]any{
+		"notify_alerts": f,
+		"mute_duration": "2h",
+	}, nil, tok1)
+	if rPrefs.Code != http.StatusOK {
+		t.Fatalf("PUT /api/member/telegram/prefs failed: %d body=%s", rPrefs.Code, rPrefs.Body.String())
+	}
+	mAfter, _ := store.GetMemberByIDInCarpool(cp.ID, m1.ID)
+	if mAfter.TGNotifyAlerts || !mAfter.TGNotifyDigest || mAfter.TGMutedUntil == "" {
+		t.Fatalf("unexpected member prefs after PUT: %+v", mAfter)
+	}
+
+	// 6. Member DELETE /api/member/telegram
+	rUnbind := doJSONReq(srv, http.MethodDelete, "/api/member/telegram", nil, nil, tok1)
+	if rUnbind.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/member/telegram failed: %d body=%s", rUnbind.Code, rUnbind.Body.String())
+	}
+	mUnbound, _ := store.GetMemberByIDInCarpool(cp.ID, m1.ID)
+	if mUnbound.TGUserID != "" || mUnbound.TGMutedUntil != "" {
+		t.Fatalf("expected unbound member, got %+v", mUnbound)
+	}
+
+	// 7. Owner POST /api/admin/members/{id}/tg-bind-token
+	memberIDStr := strconv.FormatInt(m1.ID, 10)
+	rOwnerBT := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+memberIDStr+"/tg-bind-token", nil, ownerCookie, "")
+	if rOwnerBT.Code != http.StatusCreated {
+		t.Fatalf("owner tg-bind-token failed: %d body=%s", rOwnerBT.Code, rOwnerBT.Body.String())
+	}
+	// Member bearer must NOT call owner endpoint
+	rForbidden := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+memberIDStr+"/tg-bind-token", nil, nil, tok1)
+	if rForbidden.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member calling owner tg-bind-token, got %d", rForbidden.Code)
+	}
+
+	// 8. Tenant isolation: carpool 1 owner cannot issue bind token for carpool 2 member
+	cp2, _, err := store.CreateCarpool("二号车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp2: %v", err)
+	}
+	m2, _, err := store.CreateMember(cp2.ID, "bob@example.com", "Bob", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m2: %v", err)
+	}
+	rCross := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+strconv.FormatInt(m2.ID, 10)+"/tg-bind-token", nil, ownerCookie, "")
+	if rCross.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-carpool owner tg-bind-token, got %d body=%s", rCross.Code, rCross.Body.String())
+	}
+
+	// 9. getMe failure fallback: still returns bind_token & manual_command with empty bot_username & deep_link
+	failTG := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "telegram unavailable", http.StatusBadGateway)
+	}))
+	defer failTG.Close()
+	eng := guard.New(store, guard.DefaultLocation(), nil)
+	n := notify.New(store, eng, guard.DefaultLocation())
+	n.SetAPIBase(failTG.URL)
+	srvWithFailTG := NewWithOptions(store, Options{Engine: eng, Notifier: n})
+	_, _ = store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:  true,
+		BotToken: "123:FAILTOK",
+	})
+	rFallback := doJSONReq(srvWithFailTG, http.MethodPost, "/api/member/telegram/bind-token", nil, nil, tok1)
+	if rFallback.Code != http.StatusCreated {
+		t.Fatalf("bind-token getMe fallback expected 201, got %d body=%s", rFallback.Code, rFallback.Body.String())
+	}
+	var fb struct {
+		BindToken     string `json:"bind_token"`
+		BotUsername   string `json:"bot_username"`
+		DeepLink      string `json:"deep_link"`
+		ManualCommand string `json:"manual_command"`
+	}
+	if err := json.Unmarshal(rFallback.Body.Bytes(), &fb); err != nil {
+		t.Fatalf("decode fallback bind-token: %v", err)
+	}
+	if !strings.HasPrefix(fb.BindToken, "TGB_") || fb.ManualCommand != "/bind "+fb.BindToken || fb.BotUsername != "" || fb.DeepLink != "" {
+		t.Fatalf("unexpected getMe fallback response: %+v", fb)
 	}
 }

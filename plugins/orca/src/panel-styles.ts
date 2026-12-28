@@ -381,6 +381,73 @@ button, input, select {
   flex-shrink: 0;
 }
 
+.aq-tg-card {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid var(--aq-border);
+  border-radius: 10px;
+  background: var(--aq-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.aq-tg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aq-tg-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--aq-fg);
+}
+
+.aq-tg-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aq-tg-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.aq-tg-token-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border: 1px dashed var(--aq-border-strong);
+  border-radius: 8px;
+  background: var(--aq-bg);
+  min-width: 0;
+}
+
+.aq-tg-cmd {
+  font-size: 11px;
+  color: var(--aq-fg);
+  word-break: break-all;
+}
+
+.aq-tg-link {
+  font-size: 11px;
+  color: var(--aq-accent);
+  text-decoration: none;
+  word-break: break-all;
+}
+
+.aq-tg-link:hover {
+  text-decoration: underline;
+}
+
 .aq-spin {
   display: inline-flex;
   animation: aq-spin 0.85s linear infinite;

@@ -632,3 +632,280 @@ func containsSubstr(s, sub string) bool {
 	}
 	return false
 }
+
+type personalCaptureDispatcher struct {
+	teamAlerts     []PendingAlert
+	personalAlerts []struct {
+		member storage.Member
+		alert  PendingAlert
+	}
+}
+
+func (p *personalCaptureDispatcher) SendAlert(a PendingAlert) (bool, bool, error) {
+	p.teamAlerts = append(p.teamAlerts, a)
+	return true, false, nil
+}
+
+func (p *personalCaptureDispatcher) SendPersonalAlert(m storage.Member, a PendingAlert) (bool, bool, error) {
+	p.personalAlerts = append(p.personalAlerts, struct {
+		member storage.Member
+		alert  PendingAlert
+	}{member: m, alert: a})
+	return true, false, nil
+}
+
+func TestPersonalAlertLaneIsolationMuteAndAdminDedup(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("DM测试车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	mA, _, err := store.CreateMember(cp.ID, "a@example.com", "Alice", "", "1001", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember mA: %v", err)
+	}
+	mB, _, err := store.CreateMember(cp.ID, "b@example.com", "Bob", "", "1002", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember mB: %v", err)
+	}
+	mAdmin, _, err := store.CreateMember(cp.ID, "admin@example.com", "Admin", "", "9999", storage.RoleAdmin, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember mAdmin: %v", err)
+	}
+	// Pure personal DM mode: enabled=true, no group chat, warn target none, team muted
+	now := time.Date(2026, 5, 1, 6, 0, 0, 0, time.UTC) // 14:00 CST (outside quiet hours)
+	teamMute := now.Add(2 * time.Hour).Format(time.RFC3339)
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:              true,
+		NotifyWarnTarget:     "none",
+		NotifyCriticalTarget: "admin",
+		AdminChatID:          "9999",
+		SilentStartHour:      23,
+		SilentEndHour:        8,
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+	if err := store.UpdateTelegramMutedUntil(cp.ID, teamMute); err != nil {
+		t.Fatalf("UpdateTelegramMutedUntil: %v", err)
+	}
+
+	disp := &personalCaptureDispatcher{}
+	eng := New(store, DefaultLocation(), disp)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	tgCfg, _ := store.GetTelegramConfigRaw(cp.ID)
+	members := []storage.Member{*mA, *mB, *mAdmin}
+
+	// 1. Team muted does NOT block personal DM for mA quota alert; mB must NOT receive it
+	eng.dispatchWithPolicy(cp.ID, tgCfg, PendingAlert{
+		CarpoolID: cp.ID,
+		MemberID:  mA.ID,
+		RuleKey:   fmt.Sprintf("member_window_quota:%d:gemini:7d:warn", mA.ID),
+		Severity:  "warn",
+		Title:     "Alice warn",
+		Message:   "quota",
+		Cooldown:  time.Hour,
+	}, members, now)
+	if len(disp.teamAlerts) != 0 {
+		t.Fatalf("expected team muted to suppress team alert, got %d", len(disp.teamAlerts))
+	}
+	if len(disp.personalAlerts) != 1 || disp.personalAlerts[0].member.ID != mA.ID {
+		t.Fatalf("expected only mA to receive quota DM, got %+v", disp.personalAlerts)
+	}
+
+	// 2. unreported_gap & unknown_model NEVER DM members
+	disp.personalAlerts = nil
+	eng.dispatchWithPolicy(cp.ID, tgCfg, PendingAlert{
+		CarpoolID: cp.ID,
+		RuleKey:   "unreported_gap:gemini:7d",
+		Severity:  "warn",
+		Title:     "gap",
+		Cooldown:  time.Hour,
+	}, members, now)
+	eng.dispatchWithPolicy(cp.ID, tgCfg, PendingAlert{
+		CarpoolID: cp.ID,
+		RuleKey:   "unknown_model:foo",
+		Severity:  "info",
+		Title:     "unknown",
+		Cooldown:  time.Hour,
+	}, members, now)
+	if len(disp.personalAlerts) != 0 {
+		t.Fatalf("expected zero personal DMs for gap/unknown_model, got %+v", disp.personalAlerts)
+	}
+
+	// 3. Unmute team and verify admin dedup for pool_low_watermark critical
+	_ = store.UpdateTelegramMutedUntil(cp.ID, "")
+	tgCfg, _ = store.GetTelegramConfigRaw(cp.ID)
+	disp.teamAlerts = nil
+	disp.personalAlerts = nil
+	// Mute mB personally
+	mBMute := now.Add(2 * time.Hour).Format(time.RFC3339)
+	mBUpdated, err := store.UpdateMemberTGPrefsContext(context.Background(), cp.ID, mB.ID, true, true, true, &mBMute)
+	if err != nil {
+		t.Fatalf("mute mB: %v", err)
+	}
+	members = []storage.Member{*mA, *mBUpdated, *mAdmin}
+	eng.dispatchWithPolicy(cp.ID, tgCfg, PendingAlert{
+		CarpoolID: cp.ID,
+		RuleKey:   "pool_low_watermark:gemini:7d:10",
+		Severity:  "critical",
+		Title:     "pool low",
+		Cooldown:  time.Hour,
+	}, members, now)
+	if len(disp.teamAlerts) != 1 {
+		t.Fatalf("expected 1 team alert to admin, got %d", len(disp.teamAlerts))
+	}
+	// mAdmin deduped, mB personally muted (even critical!), ONLY mA receives DM
+	if len(disp.personalAlerts) != 1 || disp.personalAlerts[0].member.ID != mA.ID {
+		t.Fatalf("expected only mA to receive pool_low DM, got %+v", disp.personalAlerts)
+	}
+}
+
+type receiptCaptureDispatcher struct {
+	sentChatsFunc  func(a PendingAlert) ([]string, bool, error)
+	teamCalls      int
+	personalAlerts []struct {
+		member storage.Member
+		alert  PendingAlert
+	}
+}
+
+func (r *receiptCaptureDispatcher) SendAlert(a PendingAlert) (bool, bool, error) {
+	sc, sk, err := r.SendAlertWithReceipts(a)
+	return len(sc) > 0, sk, err
+}
+
+func (r *receiptCaptureDispatcher) SendAlertWithReceipts(a PendingAlert) ([]string, bool, error) {
+	r.teamCalls++
+	if r.sentChatsFunc != nil {
+		return r.sentChatsFunc(a)
+	}
+	return nil, true, nil
+}
+
+func (r *receiptCaptureDispatcher) SendPersonalAlert(m storage.Member, a PendingAlert) (bool, bool, error) {
+	r.personalAlerts = append(r.personalAlerts, struct {
+		member storage.Member
+		alert  PendingAlert
+	}{member: m, alert: a})
+	return true, false, nil
+}
+
+func TestReceiptAlertDispatcherAdminDedupScenarios(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, _ := store.CreateCarpool("回执去重车队", 4)
+	mAdmin, _, _ := store.CreateMember(cp.ID, "admin@example.com", "Admin", "", "9999", storage.RoleAdmin, 1, -1, -1)
+	now := time.Date(2026, 5, 1, 6, 0, 0, 0, time.UTC)
+
+	_, _ = store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:              true,
+		NotifyWarnTarget:     "both",
+		NotifyCriticalTarget: "both",
+		AdminChatID:          "9999",
+		GroupChatID:          "-1001",
+		SilentStartHour:      23,
+		SilentEndHour:        8,
+	})
+	tgCfg, _ := store.GetTelegramConfigRaw(cp.ID)
+	members := []storage.Member{*mAdmin}
+
+	// Scenario 1: target == "both", ONLY group succeeded -> admin DM must still be delivered
+	disp1 := &receiptCaptureDispatcher{
+		sentChatsFunc: func(a PendingAlert) ([]string, bool, error) {
+			return []string{"-1001"}, false, nil
+		},
+	}
+	eng1 := New(store, DefaultLocation(), disp1)
+	eng1.SetNowFunc(func() time.Time { return now })
+	eng1.dispatchWithPolicy(cp.ID, tgCfg, PendingAlert{
+		CarpoolID: cp.ID,
+		MemberID:  mAdmin.ID,
+		RuleKey:   "member_window_quota:1:gemini:7d:warn",
+		Severity:  "warn",
+		Title:     "group only",
+		Cooldown:  time.Hour,
+	}, members, now)
+	if len(disp1.personalAlerts) != 1 || disp1.personalAlerts[0].member.ID != mAdmin.ID {
+		t.Fatalf("scenario 1: expected admin DM when only group succeeded, got %+v", disp1.personalAlerts)
+	}
+
+	// Scenario 2: actual admin delivery via production CheckAndAlert + repeat CheckAndAlert within cooldown -> zero duplicate DM
+	if _, err := store.InsertUsageEvents(cp.ID, mAdmin.ID, []scanner.UsageRecord{
+		{
+			SessionHash:  "dedup1234567890",
+			StepIndex:    1,
+			CreatedAt:    now.Add(-5 * time.Minute).Format(time.RFC3339),
+			Model:        "claude-opus-5-5",
+			OutputTokens: 2_000_000,
+		},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents scenario 2: %v", err)
+	}
+	disp2 := &receiptCaptureDispatcher{
+		sentChatsFunc: func(a PendingAlert) ([]string, bool, error) {
+			return []string{"-1001", "9999"}, false, nil
+		},
+	}
+	eng2 := New(store, DefaultLocation(), disp2)
+	eng2.SetNowFunc(func() time.Time { return now })
+	if _, err := eng2.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("scenario 2 first CheckAndAlert: %v", err)
+	}
+	if len(disp2.personalAlerts) != 0 {
+		t.Fatalf("scenario 2 first CheckAndAlert: expected zero duplicate DMs for admin, got %+v", disp2.personalAlerts)
+	}
+	eng2.SetNowFunc(func() time.Time { return now.Add(5 * time.Minute) })
+	if _, err := eng2.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("scenario 2 repeat CheckAndAlert: %v", err)
+	}
+	if len(disp2.personalAlerts) != 0 {
+		t.Fatalf("scenario 2 repeat CheckAndAlert: suppression receipt must block duplicate DM, got %+v", disp2.personalAlerts)
+	}
+
+	// Scenario 3: overlapping cooldown window
+	// 06:00 personal DM while team muted -> 06:10 team unmuted & admin delivered (advances dedup sent_at to 06:10)
+	// -> 07:05 (between 07:00 DM expiry and 07:10 team expiry): ZERO DM and ZERO team send
+	t0 := time.Date(2026, 5, 2, 6, 0, 0, 0, time.UTC)
+	_ = store.UpdateTelegramMutedUntil(cp.ID, t0.Add(5*time.Minute).Format(time.RFC3339))
+	tgMuted, _ := store.GetTelegramConfigRaw(cp.ID)
+	disp3 := &receiptCaptureDispatcher{
+		sentChatsFunc: func(a PendingAlert) ([]string, bool, error) {
+			return []string{"9999"}, false, nil
+		},
+	}
+	eng3 := New(store, DefaultLocation(), disp3)
+	alert3 := PendingAlert{
+		CarpoolID: cp.ID,
+		RuleKey:   "pool_low_watermark:gemini:7d:20",
+		Severity:  "warn",
+		Title:     "pool low",
+		Cooldown:  time.Hour,
+	}
+	// 06:00 muted: 0 team calls, 1 personal DM
+	eng3.dispatchWithPolicy(cp.ID, tgMuted, alert3, members, t0)
+	if disp3.teamCalls != 0 || len(disp3.personalAlerts) != 1 {
+		t.Fatalf("scenario 3 @06:00: expected 0 team calls & 1 DM, got team=%d dm=%d", disp3.teamCalls, len(disp3.personalAlerts))
+	}
+	// 06:10 unmuted: admin delivered, advances dmKey sent_at to 06:10
+	_ = store.UpdateTelegramMutedUntil(cp.ID, "")
+	tgUnmuted, _ := store.GetTelegramConfigRaw(cp.ID)
+	eng3.dispatchWithPolicy(cp.ID, tgUnmuted, alert3, members, t0.Add(10*time.Minute))
+	if disp3.teamCalls != 1 || len(disp3.personalAlerts) != 1 {
+		t.Fatalf("scenario 3 @06:10: expected team call=1 & dm=1, got team=%d dm=%d", disp3.teamCalls, len(disp3.personalAlerts))
+	}
+	// 07:05 (65m after 06:00 DM, 55m after 06:10 admin delivery): ZERO team calls & ZERO new DMs
+	eng3.dispatchWithPolicy(cp.ID, tgUnmuted, alert3, members, t0.Add(65*time.Minute))
+	if disp3.teamCalls != 1 || len(disp3.personalAlerts) != 1 {
+		t.Fatalf("scenario 3 @07:05: expected 0 new team calls & 0 new DMs, got team=%d dm=%d", disp3.teamCalls, len(disp3.personalAlerts))
+	}
+}

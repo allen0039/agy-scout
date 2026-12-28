@@ -37,6 +37,8 @@ import {
   type DashboardWindow,
   type DisplayMode,
   type MemberCard,
+  type MemberTelegramBindToken,
+  type MemberTelegramStatus,
   type PluginSettings,
   type PoolSummary,
   type SyncOfficialQuotaResult,
@@ -79,7 +81,75 @@ const uiState = {
   draftDirty: false,
   draft: { ...DEFAULT_SETTINGS } as PluginSettings,
   notice: null as { text: string; tone: 'ok' | 'err' } | null,
-  snapshot: null as WorkerStatusSnapshot | null
+  snapshot: null as WorkerStatusSnapshot | null,
+  tgStatus: null as MemberTelegramStatus | null,
+  tgBindToken: null as MemberTelegramBindToken | null,
+  tgBusy: false,
+  tgOpGen: 0
+}
+
+const TG_DEEP_LINK_RE = /^https:\/\/t\.me\/[A-Za-z0-9_]{3,64}\?start=bind_[A-Za-z0-9_-]{8,64}$/
+
+export function renderMemberTelegramCard(
+  tgStatus: MemberTelegramStatus | null,
+  tgBindToken: MemberTelegramBindToken | null,
+  tgBusy: boolean
+): string {
+  const botEnabled = tgStatus ? Boolean(tgStatus.bot_enabled) : true
+  const bound = Boolean(tgStatus?.bound)
+  const badgeText = !botEnabled
+    ? '未启用 Bot'
+    : bound
+      ? `已绑定 · ${tgStatus?.tg_user_id_mask || 'TG'}`
+      : '未绑定'
+  const badgeTone = !botEnabled ? 'tone-muted' : bound ? 'tone-ok' : 'tone-warn'
+  const prefs = tgStatus?.prefs ?? {
+    notify_alerts: true,
+    notify_digest: true,
+    notify_pool_low: true,
+    muted_until: ''
+  }
+  const safeDeepLink =
+    tgBindToken?.deep_link && TG_DEEP_LINK_RE.test(tgBindToken.deep_link)
+      ? tgBindToken.deep_link
+      : ''
+  const bindBtnLabel = bound ? '换绑 TG' : '生成绑定链接'
+  return `
+    <div class="aq-tg-card">
+      <div class="aq-tg-head">
+        <span class="aq-tg-title">个人 Telegram 推送</span>
+        <span class="aq-mini-pill ${badgeTone}">${esc(badgeText)}</span>
+      </div>
+      <div class="aq-tg-toggles">
+        <label class="aq-check-label">
+          <input type="checkbox" data-tg-pref="notify_alerts" ${prefs.notify_alerts ? 'checked' : ''} ${tgBusy ? 'disabled' : ''} />
+          <span>个人告警</span>
+        </label>
+        <label class="aq-check-label">
+          <input type="checkbox" data-tg-pref="notify_digest" ${prefs.notify_digest ? 'checked' : ''} ${tgBusy ? 'disabled' : ''} />
+          <span>个人日报</span>
+        </label>
+        <label class="aq-check-label">
+          <input type="checkbox" data-tg-pref="notify_pool_low" ${prefs.notify_pool_low ? 'checked' : ''} ${tgBusy ? 'disabled' : ''} />
+          <span>共享池低水位</span>
+        </label>
+      </div>
+      <div class="aq-tg-actions">
+        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-create-bind" ${tgBusy ? 'disabled' : ''}>${esc(bindBtnLabel)}</button>
+        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-refresh" ${tgBusy ? 'disabled' : ''}>刷新状态</button>
+        ${bound ? `<button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-unbind" ${tgBusy ? 'disabled' : ''}>解绑</button>` : ''}
+      </div>
+      ${
+        tgBindToken
+          ? `<div class="aq-tg-token-box">
+              <div class="aq-field-hint">一次性绑定指令（10 分钟有效，仅内存展示）：</div>
+              <code class="aq-tg-cmd">${esc(tgBindToken.manual_command || `/bind ${tgBindToken.bind_token}`)}</code>
+              ${safeDeepLink ? `<a class="aq-tg-link" href="${esc(safeDeepLink)}" target="_blank" rel="noopener noreferrer">${esc(safeDeepLink)}</a>` : ''}
+            </div>`
+          : ''
+      }
+    </div>
+  `
 }
 
 let rootEl: HTMLDivElement | null = null
@@ -100,9 +170,27 @@ function showNotice(text: string, tone: 'ok' | 'err'): void {
   render()
 }
 
-function applySnapshot(next: WorkerStatusSnapshot): void {
+let lastConnectionIdentityKey = ''
+
+export function computeConnectionIdentityKey(snap: WorkerStatusSnapshot): string {
+  return `${snap.settings.serverUrl}|${snap.connection.serverUrl}|${snap.connection.status}|${snap.connection.carpoolName}|${snap.connection.memberEmail}|${snap.connection.tokenPrefix}`
+}
+
+export function resetTelegramPanelState(): void {
+  uiState.tgOpGen += 1
+  uiState.tgBindToken = null
+  uiState.tgStatus = null
+  uiState.tgBusy = false
+}
+
+export function applySnapshot(next: WorkerStatusSnapshot): void {
   const prevDashboardAt = uiState.snapshot?.connection.lastDashboardAt ?? ''
   const hadDashboard = Boolean(uiState.snapshot?.dashboard)
+  const connKey = computeConnectionIdentityKey(next)
+  if ((lastConnectionIdentityKey && connKey !== lastConnectionIdentityKey) || next.connection.status === 'unconfigured') {
+    resetTelegramPanelState()
+  }
+  lastConnectionIdentityKey = connKey
   uiState.snapshot = next
   uiState.loading = false
   if (!uiState.draftDirty) {
@@ -646,6 +734,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
         <div class="aq-privacy-note">
           纯只读扫描本地日志：仅上传脱敏 Token 计数，绝不读取或上传对话正文、思维链、代码路径或非绑定账号信息。
         </div>
+        ${conn.status !== 'unconfigured' ? renderMemberTelegramCard(uiState.tgStatus, uiState.tgBindToken, uiState.tgBusy) : ''}
       </form>
     </section>
   `
@@ -1262,7 +1351,22 @@ function bindEvents(signal: AbortSignal): void {
       if (action === 'toggle-config') {
         uiState.configOpen = !uiState.configOpen
         uiState.configTouchedByUser = true
+        if (uiState.configOpen && uiState.snapshot?.connection.status === 'connected') {
+          void handleLoadTgStatus()
+        }
         render()
+        return
+      }
+      if (action === 'tg-refresh') {
+        void handleLoadTgStatus()
+        return
+      }
+      if (action === 'tg-create-bind') {
+        void handleCreateTgBindToken()
+        return
+      }
+      if (action === 'tg-unbind') {
+        void handleUnbindTg()
         return
       }
       if (action === 'toggle-paused') {
@@ -1324,6 +1428,11 @@ function bindEvents(signal: AbortSignal): void {
     'change',
     (event) => {
       const el = event.target as HTMLInputElement | null
+      if (el?.dataset.tgPref) {
+        const key = el.dataset.tgPref as 'notify_alerts' | 'notify_digest' | 'notify_pool_low'
+        void handleUpdateTgPref(key, el.checked)
+        return
+      }
       if (!el?.dataset.field) return
       if (el.dataset.field === 'statusBarEnabled') {
         uiState.draftDirty = true
@@ -1347,6 +1456,102 @@ function bindEvents(signal: AbortSignal): void {
     },
     { signal }
   )
+}
+
+export async function handleLoadTgStatus(): Promise<void> {
+  if (uiState.tgBusy) return
+  const gen = uiState.tgOpGen
+  uiState.tgBusy = true
+  render()
+  try {
+    const res = (await window.orca.plugin.request('quota.getTelegramStatus')) as unknown as MemberTelegramStatus
+    if (gen !== uiState.tgOpGen) return
+    uiState.tgStatus = res
+  } catch (err) {
+    if (gen !== uiState.tgOpGen) return
+    showNotice(err instanceof Error ? err.message : '读取 Telegram 状态失败', 'err')
+  } finally {
+    if (gen !== uiState.tgOpGen) return
+    uiState.tgBusy = false
+    render()
+  }
+}
+
+export async function handleCreateTgBindToken(): Promise<void> {
+  if (uiState.tgBusy) return
+  const gen = uiState.tgOpGen
+  uiState.tgBusy = true
+  render()
+  try {
+    const res = (await window.orca.plugin.request('quota.createTelegramBindToken')) as unknown as MemberTelegramBindToken
+    if (gen !== uiState.tgOpGen) return
+    uiState.tgBindToken = res
+    showNotice('已生成一次性 Telegram 绑定码（10 分钟有效）', 'ok')
+  } catch (err) {
+    if (gen !== uiState.tgOpGen) return
+    showNotice(err instanceof Error ? err.message : '生成绑定码失败', 'err')
+  } finally {
+    if (gen !== uiState.tgOpGen) return
+    uiState.tgBusy = false
+    render()
+  }
+}
+
+export async function handleUpdateTgPref(
+  key: 'notify_alerts' | 'notify_digest' | 'notify_pool_low',
+  checked: boolean
+): Promise<void> {
+  if (uiState.tgBusy) return
+  const gen = uiState.tgOpGen
+  uiState.tgBusy = true
+  render()
+  try {
+    const res = (await window.orca.plugin.request('quota.updateTelegramPrefs', {
+      [key]: checked
+    })) as unknown as MemberTelegramStatus
+    if (gen !== uiState.tgOpGen) return
+    uiState.tgStatus = res
+    showNotice('已更新个人 Telegram 推送偏好', 'ok')
+  } catch (err) {
+    if (gen !== uiState.tgOpGen) return
+    showNotice(err instanceof Error ? err.message : '更新偏好失败', 'err')
+  } finally {
+    if (gen !== uiState.tgOpGen) return
+    uiState.tgBusy = false
+    render()
+  }
+}
+
+export async function handleUnbindTg(): Promise<void> {
+  if (uiState.tgBusy) return
+  const gen = uiState.tgOpGen
+  uiState.tgBusy = true
+  render()
+  try {
+    await window.orca.plugin.request('quota.unbindTelegram')
+    if (gen !== uiState.tgOpGen) return
+    uiState.tgBindToken = null
+    if (uiState.tgStatus) {
+      uiState.tgStatus = { ...uiState.tgStatus, bound: false, tg_user_id_mask: '' }
+    }
+    showNotice('已解除个人 Telegram 绑定', 'ok')
+  } catch (err) {
+    if (gen !== uiState.tgOpGen) return
+    showNotice(err instanceof Error ? err.message : '解绑失败', 'err')
+  } finally {
+    if (gen !== uiState.tgOpGen) return
+    uiState.tgBusy = false
+    render()
+  }
+}
+
+export function getTelegramPanelDebugState() {
+  return {
+    tgStatus: uiState.tgStatus,
+    tgBindToken: uiState.tgBindToken,
+    tgBusy: uiState.tgBusy,
+    tgOpGen: uiState.tgOpGen
+  }
 }
 
 function refreshCountdownNodes(): void {

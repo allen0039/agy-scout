@@ -998,6 +998,14 @@ test('page/boot.js 与 page/app.js 经典脚本执行、桥接跳转决策与主
   assert.ok(reloadAfterCooldown);
   assert.equal(new URL(reloadAfterCooldown).searchParams.get('_r'), '1700000010000');
 
+  // Telegram deep-link 严格校验
+  assert.equal(
+    appHelpers.isValidTelegramDeepLink('https://t.me/agy_scout_bot?start=bind_TGB_1234567890ABCDEF'),
+    true,
+  );
+  assert.equal(appHelpers.isValidTelegramDeepLink('https://evil.example/start=bind_TGB_12345678'), false);
+  assert.equal(appHelpers.isValidTelegramDeepLink('javascript:alert(1)'), false);
+
   // 非 HTTP(S) URL 不触发刷新
   assert.equal(appHelpers.buildTokenReloadUrl('about:blank', 1700000000000, 10000), null);
 
@@ -1976,4 +1984,371 @@ test('dashboard.html 包含插件版本徽章且 renderStatus 按 version 显隐
   helpers.renderStatus({ version: '', configured: false, config: {}, auth: {}, runtime: {}, accountStatus: {}, syncStats: {}, sources: [] });
   assert.equal(badge.textContent, '');
   assert.equal(badge.classList.contains('hidden'), true);
+});
+
+test('Magpie 本地 Telegram 代理路由与 /api/open-telegram-link 严格校验', async () => {
+  const { createRequestHandler } = await import('../src/http-server.mjs');
+  const openedUrls = [];
+  const fakeCollector = {
+    config: { serverUrl: 'https://scout.example.com' },
+    getTelegramStatus: async () => ({
+      bot_enabled: true,
+      allow_code_bind: true,
+      bound: false,
+      tg_user_id_mask: '',
+      prefs: { notify_alerts: true, notify_digest: true, notify_pool_low: true, muted_until: '' },
+    }),
+    createTelegramBindToken: async () => ({
+      ok: true,
+      bind_token: 'TGB_1234567890ABCDEF',
+      deep_link: 'https://t.me/agy_scout_bot?start=bind_TGB_1234567890ABCDEF',
+      manual_command: '/bind TGB_1234567890ABCDEF',
+    }),
+    updateTelegramPrefs: async (patch) => ({
+      ok: true,
+      bound: true,
+      tg_user_id_mask: '12***89',
+      prefs: { notify_alerts: Boolean(patch.notify_alerts), notify_digest: true, notify_pool_low: true, muted_until: '' },
+    }),
+    unbindTelegram: async () => ({ ok: true, bound: false }),
+  };
+  const authToken = 'test-tg-local-token';
+  const server = http.createServer(
+    createRequestHandler(fakeCollector, {
+      authToken,
+      getPort: () => server.address().port,
+      openExternalUrl: async (url) => { openedUrls.push(url); },
+    }),
+  );
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const hdr = { 'x-agy-scout-token': authToken, 'Content-Type': 'application/json' };
+    const r1 = await fetch(`${baseUrl}/api/telegram/status`, { headers: hdr });
+    assert.equal(r1.status, 200);
+    assert.equal((await r1.json()).bot_enabled, true);
+
+    const r2 = await fetch(`${baseUrl}/api/telegram/bind-token`, { method: 'POST', headers: hdr, body: '{}' });
+    assert.equal(r2.status, 200);
+    assert.equal((await r2.json()).bind_token, 'TGB_1234567890ABCDEF');
+
+    const r3 = await fetch(`${baseUrl}/api/telegram/prefs`, { method: 'PUT', headers: hdr, body: JSON.stringify({ notify_alerts: false }) });
+    assert.equal(r3.status, 200);
+    assert.equal((await r3.json()).prefs.notify_alerts, false);
+
+    const r4 = await fetch(`${baseUrl}/api/telegram/bind`, { method: 'DELETE', headers: hdr });
+    assert.equal(r4.status, 200);
+    assert.equal((await r4.json()).bound, false);
+
+    const rBad = await fetch(`${baseUrl}/api/open-telegram-link`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ url: 'https://evil.example/?start=bind_TGB_1234567890ABCDEF' }),
+    });
+    assert.equal(rBad.status, 400);
+
+    const rGood = await fetch(`${baseUrl}/api/open-telegram-link`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ url: 'https://t.me/agy_scout_bot?start=bind_TGB_1234567890ABCDEF' }),
+    });
+    assert.equal(rGood.status, 200);
+    assert.deepEqual(openedUrls, ['https://t.me/agy_scout_bot?start=bind_TGB_1234567890ABCDEF']);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Magpie 断连竞态：信号合成、延迟返回的 bind-token/status/prefs 被取消且重连后按钮可恢复', async () => {
+  const pageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page');
+  const appSource = fs.readFileSync(path.join(pageDir, 'app.js'), 'utf8');
+
+  const makeEl = (id) => {
+    const cls = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      disabled: false,
+      checked: true,
+      textContent: '',
+      className: '',
+      classList: {
+        add: (c) => cls.add(c),
+        remove: (c) => cls.delete(c),
+        contains: (c) => cls.has(c),
+        toggle: (c, f) => (f === undefined ? (cls.has(c) ? cls.delete(c) : cls.add(c)) : f ? cls.add(c) : cls.delete(c)),
+      },
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      trigger: async (ev) => {
+        const fn = listeners.get(ev);
+        if (fn) await fn({});
+      },
+      getAttribute: () => (id === 'meta' ? 'tok' : ''),
+    };
+  };
+
+  const els = new Map([
+    ['btn-tg-bind', makeEl('btn-tg-bind')],
+    ['btn-tg-refresh', makeEl('btn-tg-refresh')],
+    ['btn-tg-unbind', makeEl('btn-tg-unbind')],
+    ['btn-tg-copy-cmd', makeEl('btn-tg-copy-cmd')],
+    ['btn-tg-open-link', makeEl('btn-tg-open-link')],
+    ['tg-pref-alerts', makeEl('tg-pref-alerts')],
+    ['tg-pref-digest', makeEl('tg-pref-digest')],
+    ['tg-pref-pool-low', makeEl('tg-pref-pool-low')],
+    ['tg-bind-result', makeEl('tg-bind-result')],
+    ['tg-manual-cmd', makeEl('tg-manual-cmd')],
+    ['tg-deep-link-row', makeEl('tg-deep-link-row')],
+    ['tg-deep-link-text', makeEl('tg-deep-link-text')],
+    ['tg-status-pill', makeEl('tg-status-pill')],
+  ]);
+  els.get('tg-bind-result').classList.add('hidden');
+  els.get('tg-deep-link-row').classList.add('hidden');
+
+  const doc = {
+    readyState: 'loading',
+    addEventListener: () => {},
+    getElementById: (id) => els.get(id) || null,
+    querySelector: (sel) => (sel.includes('agy-scout-token') ? { getAttribute: () => 'tok' } : null),
+    querySelectorAll: () => [],
+    documentElement: { dataset: {}, style: { setProperty: () => {} } },
+  };
+
+  const capturedSignals = [];
+  const resolvers = [];
+  const fakeFetch = (url, init) => {
+    capturedSignals.push({ url, signal: init.signal });
+    return new Promise((resolve, reject) => {
+      resolvers.push({ url, resolve, reject });
+      if (init.signal) {
+        if (init.signal.aborted) {
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          reject(e);
+        } else {
+          init.signal.addEventListener('abort', () => {
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            reject(e);
+          }, { once: true });
+        }
+      }
+    });
+  };
+
+  const sandbox = {
+    document: doc,
+    window: { location: { origin: 'http://127.0.0.1:3498', href: 'http://127.0.0.1:3498/' } },
+    URL,
+    URLSearchParams,
+    AbortController,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Buffer,
+    TextDecoder,
+    fetch: fakeFetch,
+    globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+
+  // 1. Verify fetchJsonWithTimeout composes external signal and preserves AbortError
+  const extCtrl = new AbortController();
+  const heldP = helpers.fetchJsonWithTimeout('http://127.0.0.1:3498/api/telegram/status', { signal: extCtrl.signal }, 5000, fakeFetch);
+  extCtrl.abort();
+  await assert.rejects(() => heldP, (err) => err && err.name === 'AbortError');
+  assert.equal(capturedSignals[capturedSignals.length - 1].signal.aborted, true);
+
+  // 2. Wire Telegram UI events, start bind-token, cancel via disconnect, verify abort + empty box + button re-enabled
+  helpers.bindTelegramEvents();
+  const bindBtn = els.get('btn-tg-bind');
+  const bindPromise = bindBtn.trigger('click');
+  assert.equal(bindBtn.disabled, true);
+  const bindSig = capturedSignals[capturedSignals.length - 1].signal;
+  assert.equal(bindSig.aborted, false);
+
+  helpers.cancelPendingTelegramOps();
+  helpers.clearTelegramBindBox();
+  assert.equal(bindSig.aborted, true, '断连后进行中的 bind-token 请求 signal 必须已 aborted');
+  assert.equal(bindBtn.disabled, false, '断连取消后 #btn-tg-bind 必须立即可用');
+
+  // Resolve delayed bind-token AFTER disconnect -> must NOT repopulate bind box
+  resolvers[resolvers.length - 1].resolve({
+    ok: true,
+    json: async () => ({
+      bind_token: 'TGB_STALE_TOKEN',
+      manual_command: '/bind TGB_STALE_TOKEN',
+      deep_link: 'https://t.me/agy_bot?start=bind_TGB_STALE_TOKEN',
+    }),
+  });
+  await bindPromise;
+  assert.equal(els.get('tg-bind-result').classList.contains('hidden'), true);
+  assert.equal(els.get('tg-manual-cmd').textContent, '');
+  assert.equal(bindBtn.disabled, false);
+
+  // 3. Cancel in-flight status & prefs requests via disconnect; verify immediate abort and no DOM mutation
+  const statusPromise = helpers.refreshTelegramStatus();
+  const statusSig = capturedSignals[capturedSignals.length - 1].signal;
+  assert.equal(statusSig.aborted, false);
+  helpers.cancelPendingTelegramOps();
+  assert.equal(statusSig.aborted, true, '断连后进行中的 status 请求 signal 必须已 aborted');
+  resolvers[resolvers.length - 1].resolve({
+    ok: true,
+    json: async () => ({
+      bot_enabled: true,
+      bound: true,
+      tg_user_id_mask: '99***00',
+      prefs: { notify_alerts: false, notify_digest: false, notify_pool_low: false },
+    }),
+  });
+  await statusPromise;
+  assert.notEqual(els.get('tg-status-pill').textContent, '已绑定 · 99***00');
+
+  const alertsEl = els.get('tg-pref-alerts');
+  alertsEl.checked = false;
+  const prefsPromise = alertsEl.trigger('change');
+  const prefsSig = capturedSignals[capturedSignals.length - 1].signal;
+  assert.equal(prefsSig.aborted, false);
+  helpers.cancelPendingTelegramOps();
+  assert.equal(prefsSig.aborted, true, '断连后进行中的 prefs 请求 signal 必须已 aborted');
+  resolvers[resolvers.length - 1].resolve({
+    ok: true,
+    json: async () => ({
+      bot_enabled: true,
+      bound: true,
+      tg_user_id_mask: '88***77',
+      prefs: { notify_alerts: true, notify_digest: true, notify_pool_low: true },
+    }),
+  });
+  await prefsPromise;
+  assert.notEqual(els.get('tg-status-pill').textContent, '已绑定 · 88***77');
+
+  // 4. Body-read abort during resp.json() rejects with AbortError (never silently resolves {})
+  const bodyAbortCtrl = new AbortController();
+  const bodyAbortFetch = (_url, init) => Promise.resolve({
+    ok: true,
+    json: () => new Promise((_res, rej) => {
+      init.signal.addEventListener('abort', () => {
+        const e = new Error('body aborted');
+        e.name = 'AbortError';
+        rej(e);
+      }, { once: true });
+    }),
+  });
+  const bodyAbortP = helpers.fetchJsonWithTimeout('http://127.0.0.1:3498/api/telegram/status', { signal: bodyAbortCtrl.signal }, 5000, bodyAbortFetch);
+  await new Promise((r) => setTimeout(r, 5));
+  bodyAbortCtrl.abort();
+  await assert.rejects(() => bodyAbortP, (err) => err && err.name === 'AbortError');
+
+  // 5. Body-read timeout during resp.json() rejects with timeout error (isNetworkError === true)
+  const bodyTimeoutFetch = (_url, init) => Promise.resolve({
+    ok: true,
+    json: () => new Promise((_res, rej) => {
+      init.signal.addEventListener('abort', () => {
+        const e = new Error('body timeout');
+        e.name = 'AbortError';
+        rej(e);
+      }, { once: true });
+    }),
+  });
+  await assert.rejects(
+    () => helpers.fetchJsonWithTimeout('http://127.0.0.1:3498/api/telegram/status', {}, 20, bodyTimeoutFetch),
+    (err) => err && err.isNetworkError === true && String(err.message).includes('超时'),
+  );
+
+  // 6. Reconnect after canceled bind: issuing bind-token again succeeds cleanly
+  const bindPromise2 = bindBtn.trigger('click');
+  assert.equal(bindBtn.disabled, true);
+  resolvers[resolvers.length - 1].resolve({
+    ok: true,
+    json: async () => ({
+      bind_token: 'TGB_FRESH_TOKEN',
+      manual_command: '/bind TGB_FRESH_TOKEN',
+      deep_link: 'https://t.me/agy_bot?start=bind_TGB_FRESH_TOKEN',
+    }),
+  });
+  await bindPromise2;
+  assert.equal(els.get('tg-bind-result').classList.contains('hidden'), false);
+  assert.equal(els.get('tg-manual-cmd').textContent, '/bind TGB_FRESH_TOKEN');
+  assert.equal(bindBtn.disabled, false);
+
+  // 7. Mutation-hardening sub-case: mock fetch that IGNORES AbortSignal (does NOT reject on abort),
+  //    then resolves all 3 held promises LATE with HTTP 200 JSON after disconnect.
+  const lateResolvers = [];
+  const lateSignals = [];
+  sandbox.fetch = (url, init) => {
+    lateSignals.push({ url, signal: init.signal });
+    return new Promise((resolve) => {
+      lateResolvers.push({ url, resolve });
+    });
+  };
+  helpers.clearTelegramBindBox();
+  helpers.renderTelegramStatus({
+    bot_enabled: false,
+    bound: false,
+    tg_user_id_mask: '',
+    prefs: { notify_alerts: true, notify_digest: true, notify_pool_low: true, muted_until: '' },
+  });
+
+  // 7a. bind-token late HTTP 200 resolution after disconnect
+  const lateBindP = bindBtn.trigger('click');
+  const lateBindSig = lateSignals[lateSignals.length - 1].signal;
+  helpers.cancelPendingTelegramOps();
+  helpers.clearTelegramBindBox();
+  assert.equal(lateBindSig.aborted, true);
+  lateResolvers[lateResolvers.length - 1].resolve({
+    ok: true,
+    json: async () => ({
+      ok: true,
+      bind_token: 'TGB_STALE_123456',
+      manual_command: '/bind TGB_STALE_123456',
+      deep_link: 'https://t.me/StaleBot?start=bind_TGB_STALE_123456',
+    }),
+  });
+  await lateBindP;
+  assert.equal(els.get('tg-bind-result').classList.contains('hidden'), true, 'late bind-token must not unhide bind box');
+  assert.equal(els.get('tg-manual-cmd').textContent, '', 'late bind-token must not populate manual cmd');
+  assert.equal(els.get('tg-deep-link-text').textContent, '', 'late bind-token must not populate deep link');
+
+  // 7b. status late HTTP 200 resolution after disconnect
+  const lateStatusP = helpers.refreshTelegramStatus();
+  const lateStatusSig = lateSignals[lateSignals.length - 1].signal;
+  helpers.cancelPendingTelegramOps();
+  assert.equal(lateStatusSig.aborted, true);
+  lateResolvers[lateResolvers.length - 1].resolve({
+    ok: true,
+    json: async () => ({
+      bot_enabled: true,
+      bound: true,
+      tg_user_id_mask: '99***00',
+      prefs: { notify_alerts: true, notify_digest: true, notify_pool_low: true, muted_until: '' },
+    }),
+  });
+  await lateStatusP;
+  assert.equal(els.get('tg-status-pill').textContent, '未启用 Bot', 'late status must not overwrite disconnected status');
+  assert.equal(els.get('tg-status-pill').textContent.includes('99***00'), false);
+
+  // 7c. prefs late HTTP 200 resolution after disconnect
+  els.get('tg-pref-alerts').checked = true;
+  els.get('tg-pref-digest').checked = true;
+  els.get('tg-pref-pool-low').checked = true;
+  const latePrefsP = alertsEl.trigger('change');
+  const latePrefsSig = lateSignals[lateSignals.length - 1].signal;
+  helpers.cancelPendingTelegramOps();
+  assert.equal(latePrefsSig.aborted, true);
+  lateResolvers[lateResolvers.length - 1].resolve({
+    ok: true,
+    json: async () => ({
+      ok: true,
+      prefs: { notify_alerts: false, notify_digest: false, notify_pool_low: false, muted_until: '' },
+    }),
+  });
+  await latePrefsP;
+  assert.equal(els.get('tg-pref-alerts').checked, true, 'late prefs must not flip notify_alerts to false');
+  assert.equal(els.get('tg-pref-digest').checked, true, 'late prefs must not flip notify_digest to false');
+  assert.equal(els.get('tg-pref-pool-low').checked, true, 'late prefs must not flip notify_pool_low to false');
 });

@@ -403,3 +403,197 @@ func TestTelegramHTMLFormattingFallbackAndEscaping(t *testing.T) {
 		t.Fatalf("expected escaped plan_name in /status reply, got:\n%s", statusReply)
 	}
 }
+
+func TestMemberPersonalBindingNotifyCallbacksDigestAndGetMe(t *testing.T) {
+	var mu sync.Mutex
+	getMeCalls := 0
+	var editedTexts []string
+	var sentMsgs []struct {
+		chatID string
+		text   string
+	}
+	var answered []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			mu.Lock()
+			getMeCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"username": "agy_test_bot"}})
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			cid, _ := body["chat_id"].(string)
+			txt, _ := body["text"].(string)
+			sentMsgs = append(sentMsgs, struct {
+				chatID string
+				text   string
+			}{chatID: cid, text: txt})
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			txt, _ := body["text"].(string)
+			editedTexts = append(editedTexts, txt)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case strings.HasSuffix(r.URL.Path, "/answerCallbackQuery"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			txt, _ := body["text"].(string)
+			answered = append(answered, txt)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		}
+	}))
+	defer ts.Close()
+
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, code, _ := store.CreateCarpool("个人推送车队", 5)
+	botTok := "777:PERSONALTOK"
+	otherTok := "888:OTHERTOK"
+	_, _ = store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:       true,
+		BotToken:      botTok,
+		DigestEnabled: false, // Team digest disabled; personal digest must still work!
+		DigestHour:    22,
+	})
+	m1, _, _ := store.CreateMember(cp.ID, "alice@example.com", "AliceSecret", "", "", storage.RoleMember, 1, -1, -1)
+	m2, _, _ := store.CreateMember(cp.ID, "bob@example.com", "BobPrivate", "", "", storage.RoleMember, 1, -1, -1)
+
+	eng := guard.New(store, guard.DefaultLocation(), nil)
+	n := New(store, eng, guard.DefaultLocation())
+	n.SetAPIBase(ts.URL)
+	ctx := context.Background()
+
+	// 1. GetBotUsername caching
+	u1, err := n.GetBotUsername(ctx, cp.ID)
+	if err != nil || u1 != "agy_test_bot" {
+		t.Fatalf("GetBotUsername 1: got=%q err=%v", u1, err)
+	}
+	u2, err := n.GetBotUsername(ctx, cp.ID)
+	if err != nil || u2 != "agy_test_bot" {
+		t.Fatalf("GetBotUsername 2: got=%q err=%v", u2, err)
+	}
+	mu.Lock()
+	calls := getMeCalls
+	mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected 1 cached getMe call, got %d", calls)
+	}
+
+	// 2. Group chat rejects /bind /unbind /notify
+	if rep := n.HandleCommandText(ctx, botTok, "-1001", "group", "501", "/bind "+code+" alice@example.com"); !strings.Contains(rep, "私聊") {
+		t.Fatalf("expected group /bind rejection, got %q", rep)
+	}
+
+	// 3. Deep-link /start bind_<token> & cross-bot rejection
+	bindTok, _, err := store.CreateTGBindTokenContext(ctx, cp.ID, m1.ID, storage.DefaultTGBindTTL)
+	if err != nil {
+		t.Fatalf("CreateTGBindTokenContext: %v", err)
+	}
+	if rep := n.HandleCommandText(ctx, otherTok, "501", "private", "501", "/start bind_"+bindTok); !strings.Contains(rep, "失败") {
+		t.Fatalf("expected cross-bot bind rejection, got %q", rep)
+	}
+	if rep := n.HandleCommandText(ctx, botTok, "501", "private", "501", "/start bind_"+bindTok); !strings.Contains(rep, "绑定成功") {
+		t.Fatalf("expected deep-link bind success, got %q", rep)
+	}
+	if rep := n.HandleCommandText(ctx, botTok, "502", "private", "502", "/bind "+bindTok); !strings.Contains(rep, "失败") {
+		t.Fatalf("expected reused token rejection, got %q", rep)
+	}
+
+	// 4. Code bind first-claim + anti-hijacking
+	if rep := n.HandleCommandText(ctx, botTok, "601", "private", "601", "/bind "+code+" bob@example.com"); !strings.Contains(rep, "绑定成功") {
+		t.Fatalf("expected code bind success for m2, got %q", rep)
+	}
+	if rep := n.HandleCommandText(ctx, botTok, "999", "private", "999", "/bind "+code+" bob@example.com"); !strings.Contains(rep, "失败") {
+		t.Fatalf("expected hijack rejection for m2, got %q", rep)
+	}
+
+	// 5. Inline callback toggle + spoofing rejection
+	cbSpoof := &tgCallbackQuery{ID: "cb1", Data: "cb_n:" + "1" + ":alerts", Message: &tgMessage{MessageID: 10}}
+	cbSpoof.From.ID = 999
+	cbSpoof.Message.Chat.ID = 501
+	cbSpoof.Message.Chat.Type = "private"
+	n.HandleCallbackQuery(ctx, botTok, cbSpoof)
+	m1Check, _ := store.GetMemberByIDInCarpoolContext(ctx, cp.ID, m1.ID)
+	if !m1Check.TGNotifyAlerts {
+		t.Fatalf("spoofed callback must not toggle alerts")
+	}
+
+	cbValid := &tgCallbackQuery{ID: "cb2", Data: "cb_n:" + "1" + ":alerts", Message: &tgMessage{MessageID: 11}}
+	cbValid.From.ID = 501
+	cbValid.Message.Chat.ID = 501
+	cbValid.Message.Chat.Type = "private"
+	n.HandleCallbackQuery(ctx, botTok, cbValid)
+	m1After, _ := store.GetMemberByIDInCarpoolContext(ctx, cp.ID, m1.ID)
+	if m1After.TGNotifyAlerts {
+		t.Fatalf("valid callback should toggle alerts off")
+	}
+	mu.Lock()
+	editCnt := len(editedTexts)
+	ansCnt := len(answered)
+	mu.Unlock()
+	if editCnt != 1 || ansCnt != 2 {
+		t.Fatalf("expected 1 editMessageText and 2 answerCallbackQuery calls, got edit=%d ans=%d", editCnt, ansCnt)
+	}
+
+	// 6. Personal digest privacy (ZERO leak of BobPrivate or bob@example.com to Alice)
+	nowUTC := time.Now().UTC()
+	_, _ = store.InsertUsageEvents(cp.ID, m1.ID, []scanner.UsageRecord{
+		{SessionHash: "s1", StepIndex: 1, CreatedAt: nowUTC.Add(-time.Minute).Format(time.RFC3339), Model: "gemini-2.5-pro", OutputTokens: 1000},
+	}, nowUTC)
+	_, _ = store.InsertUsageEvents(cp.ID, m2.ID, []scanner.UsageRecord{
+		{SessionHash: "s2", StepIndex: 1, CreatedAt: nowUTC.Add(-time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 2000},
+	}, nowUTC)
+	n.SendPersonalDigests(ctx, cp.ID, nowUTC)
+
+	mu.Lock()
+	var aliceDigest string
+	for _, sm := range sentMsgs {
+		if sm.chatID == "501" {
+			aliceDigest = sm.text
+		}
+	}
+	mu.Unlock()
+	if aliceDigest == "" || !strings.Contains(aliceDigest, "AliceSecret") {
+		t.Fatalf("expected personal digest for Alice, got %q", aliceDigest)
+	}
+	if strings.Contains(aliceDigest, "BobPrivate") || strings.Contains(aliceDigest, "bob@example.com") {
+		t.Fatalf("personal digest leaked other member info:\n%s", aliceDigest)
+	}
+
+	// 7. SendPersonalAlert
+	sent, skipped, err := n.SendPersonalAlert(*m1After, guard.PendingAlert{
+		CarpoolID: cp.ID,
+		MemberID:  m1.ID,
+		RuleKey:   "member_window_quota:1:gemini:7d:warn",
+		Severity:  "warn",
+		Title:     "[个人推送车队] 配额接近预警",
+		Message:   "已用 82%",
+	})
+	if err != nil || skipped || !sent {
+		t.Fatalf("SendPersonalAlert failed: sent=%v skipped=%v err=%v", sent, skipped, err)
+	}
+
+	// 8. /unbind
+	if rep := n.HandleCommandText(ctx, botTok, "501", "private", "501", "/unbind"); !strings.Contains(rep, "已解除") {
+		t.Fatalf("expected unbind confirmation, got %q", rep)
+	}
+	m1Unbound, _ := store.GetMemberByIDInCarpoolContext(ctx, cp.ID, m1.ID)
+	if m1Unbound.TGUserID != "" {
+		t.Fatalf("expected m1 tg_user_id cleared, got %q", m1Unbound.TGUserID)
+	}
+}

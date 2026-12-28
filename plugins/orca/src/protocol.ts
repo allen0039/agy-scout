@@ -313,6 +313,30 @@ export interface SetDisplayModeInput {
   displayMode: DisplayMode
 }
 
+export interface MemberTelegramPrefs {
+  notify_alerts: boolean
+  notify_digest: boolean
+  notify_pool_low: boolean
+  muted_until: string
+}
+
+export interface MemberTelegramStatus {
+  bot_enabled: boolean
+  allow_code_bind: boolean
+  bound: boolean
+  tg_user_id_mask: string
+  prefs: MemberTelegramPrefs
+}
+
+export interface MemberTelegramBindToken {
+  ok: boolean
+  bind_token: string
+  expires_at: string
+  bot_username: string
+  deep_link: string
+  manual_command: string
+}
+
 /**
  * 规范化拼车服务端地址：
  * - 去除首尾空白；

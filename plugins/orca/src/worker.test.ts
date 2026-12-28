@@ -1298,3 +1298,102 @@ test('sanitizeForJsonRpc、normalizeDashboardDTO 与 buildBroadcastSnapshot 严�
     assert.equal(dropped in bDash, false, `expected key ${dropped} omitted in broadcast snapshot`)
   }
 })
+
+test('4 个个人 Telegram RPC 处理器返回严格合法 JSON 并透传服务端接口', async () => {
+  const dir = makeTempDir('agy-scout-tg-rpc-')
+  try {
+    const fakeBase = createFakeServer()
+    const transport: HttpTransport = async (req) => {
+      if (req.url.endsWith('/api/member/telegram') && req.method === 'GET') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            bot_enabled: true,
+            allow_code_bind: true,
+            bound: false,
+            tg_user_id_mask: '',
+            prefs: { notify_alerts: true, notify_digest: true, notify_pool_low: true, muted_until: '' }
+          })
+        }
+      }
+      if (req.url.endsWith('/api/member/telegram/bind-token') && req.method === 'POST') {
+        return {
+          status: 201,
+          body: JSON.stringify({
+            ok: true,
+            bind_token: 'TGB_1234567890ABCDEF1234',
+            expires_at: '2026-12-28T04:00:00Z',
+            bot_username: 'agy_scout_bot',
+            deep_link: 'https://t.me/agy_scout_bot?start=bind_TGB_1234567890ABCDEF1234',
+            manual_command: '/bind TGB_1234567890ABCDEF1234'
+          })
+        }
+      }
+      if (req.url.endsWith('/api/member/telegram/prefs') && req.method === 'PUT') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            bot_enabled: true,
+            allow_code_bind: true,
+            bound: true,
+            tg_user_id_mask: '12***89',
+            prefs: { notify_alerts: false, notify_digest: true, notify_pool_low: true, muted_until: '' }
+          })
+        }
+      }
+      if (req.url.endsWith('/api/member/telegram') && req.method === 'DELETE') {
+        return { status: 200, body: JSON.stringify({ ok: true, bound: false }) }
+      }
+      return fakeBase.transport(req)
+    }
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'https://quota.example.com',
+        carpoolCode: 'AGYS-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false,
+        syncOfficialQuota: false
+      }
+    })
+    const worker = await mountWorker(
+      {
+        default: createWorkerActivation({
+          transport,
+          sourceRoots: [],
+          appStoragePath: path.join(dir, 'missing.json'),
+          stateFilePath: path.join(dir, 'state.json'),
+          autoStartBackground: false
+        }),
+        deactivate
+      },
+      { host }
+    )
+    try {
+      await worker.request('quota.syncNow')
+      const r1 = await worker.request('quota.getTelegramStatus')
+      assertStrictJsonValue(r1, 'quota.getTelegramStatus')
+      assert.equal((r1 as Record<string, unknown>).bot_enabled, true)
+
+      const r2 = await worker.request('quota.createTelegramBindToken')
+      assertStrictJsonValue(r2, 'quota.createTelegramBindToken')
+      assert.equal((r2 as Record<string, unknown>).bind_token, 'TGB_1234567890ABCDEF1234')
+
+      const r3 = await worker.request('quota.updateTelegramPrefs', { notify_alerts: false })
+      assertStrictJsonValue(r3, 'quota.updateTelegramPrefs')
+      assert.equal((r3 as Record<string, unknown>).bound, true)
+
+      const r4 = await worker.request('quota.unbindTelegram')
+      assertStrictJsonValue(r4, 'quota.unbindTelegram')
+      assert.equal((r4 as Record<string, unknown>).bound, false)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
