@@ -94,6 +94,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			memberPoolSpent := me.ClaudeSpent
 			if poolFilter == pricing.PoolGemini {
 				memberPoolSpent = me.GeminiSpent
+				dtoEval.ManualAdjustmentUSD = me.GeminiAdjustmentUSD
+			} else {
+				dtoEval.ManualAdjustmentUSD = me.ClaudeAdjustmentUSD
 			}
 			if poolTotalSpent > 0 && memberPoolSpent > 0 {
 				dtoEval.TeamSharePct = round2Dash((memberPoolSpent / poolTotalSpent) * 100.0)

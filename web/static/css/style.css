@@ -350,6 +350,18 @@ html, body {
   color: var(--ok-text);
 }
 
+.pill-action {
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.pill-action:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
 .pill.warn {
   background: var(--warn-soft);
   border-color: transparent;
@@ -1440,6 +1452,36 @@ th {
 
 .error-text { color: var(--critical-text); font-size: 12.5px; min-height: 18px; }
 .hint { font-size: 12px; color: var(--muted); margin: 0; }
+
+.adj-summary-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.adj-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.adj-preview {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--indigo-soft);
+  color: var(--indigo-text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
 
 .modal-backdrop {
   position: fixed;

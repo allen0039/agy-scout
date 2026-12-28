@@ -40,6 +40,7 @@ type PoolSummary struct {
 	rawEffectiveCapUSD   float64
 	CapSource            string  `json:"cap_source"` // calibrated | reference
 	SpentUSD             float64 `json:"spent_usd"`
+	ManualAdjustmentUSD  float64 `json:"manual_adjustment_usd,omitempty"`
 	UsedPct              float64 `json:"used_pct"`
 	RemainingPct         float64 `json:"remaining_pct"`
 	OfficialRemainingPct float64 `json:"official_remaining_pct"`
@@ -113,10 +114,13 @@ type MemberEvaluation struct {
 	HeartbeatStatus   string                   `json:"heartbeat_status"`
 	ShareBenchmarkPct float64                  `json:"share_benchmark_pct"`
 	TeamSharePct      float64                  `json:"team_share_pct"`
-	GeminiSpent       float64                  `json:"gemini_spent_usd"`
-	ClaudeSpent       float64                  `json:"claude_spent_usd"`
-	TotalSpent        float64                  `json:"total_spent_usd"`
-	InputTokens       int64                    `json:"input_tokens"`
+	GeminiSpent         float64                  `json:"gemini_spent_usd"`
+	ClaudeSpent         float64                  `json:"claude_spent_usd"`
+	TotalSpent          float64                  `json:"total_spent_usd"`
+	GeminiAdjustmentUSD float64                  `json:"gemini_adjustment_usd,omitempty"`
+	ClaudeAdjustmentUSD float64                  `json:"claude_adjustment_usd,omitempty"`
+	ManualAdjustmentUSD float64                  `json:"manual_adjustment_usd,omitempty"`
+	InputTokens         int64                    `json:"input_tokens"`
 	CacheReadTokens   int64                    `json:"cache_read_tokens"`
 	OutputTokens      int64                    `json:"output_tokens"`
 	CacheHitRate      float64                  `json:"cache_hit_rate"`
@@ -141,6 +145,80 @@ type EvaluationReport struct {
 	AllPoolSummaries   map[string]map[string]PoolSummary `json:"-"`
 	Members            []MemberEvaluation                `json:"members"`
 	UnconfiguredModels []string                          `json:"unconfigured_models"`
+}
+
+// AdjustmentAnchor 描述站长针对某成员某池某窗口执行用量校准时的基准金额与默认生效时间戳。
+type AdjustmentAnchor struct {
+	Pool               string       `json:"pool"`
+	WindowKey          string       `json:"window_key"`
+	CurrentSpentUSD    float64      `json:"current_spent_usd"`
+	RawCurrentSpentUSD float64      `json:"-"`
+	DefaultEffectiveAt time.Time    `json:"-"`
+	Bounds             WindowBounds `json:"-"`
+}
+
+type pricedEvent struct {
+	memberID        int64
+	at              time.Time
+	pool            string
+	model           string
+	costUSD         float64
+	inputTokens     int64
+	cacheReadTokens int64
+	outputTokens    int64
+}
+
+type pricedAdjustment struct {
+	memberID  int64
+	at        time.Time
+	pool      string
+	amountUSD float64
+}
+
+func sumWindowSpend(priced []pricedEvent, adjs []pricedAdjustment, pool string, start, end time.Time) (netTotal float64, adjTotal float64) {
+	byMember := make(map[int64]float64)
+	for _, pe := range priced {
+		if pe.pool == pool && !pe.at.Before(start) && !pe.at.After(end) {
+			byMember[pe.memberID] = safeAdd(byMember[pe.memberID], pe.costUSD)
+		}
+	}
+	for _, a := range adjs {
+		if a.pool == pool && !a.at.Before(start) && !a.at.After(end) {
+			byMember[a.memberID] = byMember[a.memberID] + a.amountUSD
+			adjTotal = adjTotal + a.amountUSD
+		}
+	}
+	if math.IsNaN(adjTotal) || math.IsInf(adjTotal, 0) {
+		adjTotal = 0
+	}
+	for _, v := range byMember {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+			netTotal = safeAdd(netTotal, v)
+		}
+	}
+	return netTotal, adjTotal
+}
+
+func sumMemberWindowSpend(priced []pricedEvent, adjs []pricedAdjustment, memberID int64, pool string, start, end time.Time) (netSpent float64, adjSum float64) {
+	rawEvents := 0.0
+	for _, pe := range priced {
+		if pe.memberID == memberID && pe.pool == pool && !pe.at.Before(start) && !pe.at.After(end) {
+			rawEvents = safeAdd(rawEvents, pe.costUSD)
+		}
+	}
+	for _, a := range adjs {
+		if a.memberID == memberID && a.pool == pool && !a.at.Before(start) && !a.at.After(end) {
+			adjSum = adjSum + a.amountUSD
+		}
+	}
+	if math.IsNaN(adjSum) || math.IsInf(adjSum, 0) {
+		adjSum = 0
+	}
+	net := rawEvents + adjSum
+	if math.IsNaN(net) || math.IsInf(net, 0) || net < 0 {
+		net = 0
+	}
+	return net, adjSum
 }
 
 // PendingAlert 表示评估器产出的待发送告警。
@@ -650,17 +728,11 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	if err != nil {
 		return nil, err
 	}
-
-	type pricedEvent struct {
-		memberID        int64
-		at              time.Time
-		pool            string
-		model           string
-		costUSD         float64
-		inputTokens     int64
-		cacheReadTokens int64
-		outputTokens    int64
+	adjRows, err := e.store.QueryUsageAdjustmentsContext(ctx, carpoolID, maxStart, nowUTC.Add(24*time.Hour))
+	if err != nil {
+		return nil, err
 	}
+
 	priced := make([]pricedEvent, 0, len(events))
 	unconfiguredSet := make(map[string]struct{})
 	for _, ev := range events {
@@ -695,6 +767,27 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 		unconfigured = append(unconfigured, m)
 	}
 	sort.Strings(unconfigured)
+
+	adjs := make([]pricedAdjustment, 0, len(adjRows))
+	for _, a := range adjRows {
+		t, err := parseRFC3339(a.EffectiveAt)
+		if err != nil {
+			continue
+		}
+		if math.IsNaN(a.AmountUSD) || math.IsInf(a.AmountUSD, 0) {
+			continue
+		}
+		pool := strings.ToLower(strings.TrimSpace(a.Pool))
+		if pool != pricing.PoolGemini && pool != pricing.PoolClaudeGPT {
+			continue
+		}
+		adjs = append(adjs, pricedAdjustment{
+			memberID:  a.MemberID,
+			at:        t,
+			pool:      pool,
+			amountUSD: a.AmountUSD,
+		})
+	}
 
 	maxWeight := 0.0
 	for _, m := range members {
@@ -734,15 +827,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				snap = snapMap[bucket]
 			}
 			bounds := ComputeWindowBounds(wk, ps, snap, nowUTC, e.loc)
-			spent := 0.0
-			for _, pe := range priced {
-				if pe.pool != pool {
-					continue
-				}
-				if !pe.at.Before(bounds.Start) && !pe.at.After(bounds.End) {
-					spent = safeAdd(spent, pe.costUSD)
-				}
-			}
+			spent, poolAdj := sumWindowSpend(priced, adjs, pool, bounds.Start, bounds.End)
 
 			refCap := ps.Cap7dUSD
 			effCap := refCap
@@ -795,12 +880,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 							if bounds.End.Before(cutoff) {
 								cutoff = bounds.End
 							}
-							calSpent := 0.0
-							for _, pe := range priced {
-								if pe.pool == pool && !pe.at.Before(bounds.Start) && !pe.at.After(cutoff) {
-									calSpent = safeAdd(calSpent, pe.costUSD)
-								}
-							}
+							calSpent, _ := sumWindowSpend(priced, adjs, pool, bounds.Start, cutoff)
 							if calSpent > 0 {
 								calibrated := calSpent / offUsed
 								if !math.IsNaN(calibrated) && !math.IsInf(calibrated, 0) && calibrated > 0 {
@@ -843,6 +923,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				rawEffectiveCapUSD:   effCap,
 				CapSource:            capSource,
 				SpentUSD:             round2(spent),
+				ManualAdjustmentUSD:  round2(poolAdj),
 				UsedPct:              round2(usedPct),
 				RemainingPct:         round2(remPct),
 				OfficialRemainingPct: round2(offRemPct),
@@ -921,6 +1002,8 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 
 		gemSpent := 0.0
 		claSpent := 0.0
+		gemAdj := 0.0
+		claAdj := 0.0
 		var totalIn, totalCache, totalOut int64
 		totalEvents := 0
 		poolTele := make(map[string]PoolTelemetry, 2)
@@ -936,11 +1019,6 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 					continue
 				}
 				if !pe.at.Before(ws) && !pe.at.After(we) {
-					if pool == pricing.PoolGemini {
-						gemSpent = safeAdd(gemSpent, pe.costUSD)
-					} else {
-						claSpent = safeAdd(claSpent, pe.costUSD)
-					}
 					pIn = safeAddInt64(pIn, pe.inputTokens)
 					pCache = safeAddInt64(pCache, pe.cacheReadTokens)
 					pOut = safeAddInt64(pOut, pe.outputTokens)
@@ -963,6 +1041,14 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 					agg.eventCount++
 				}
 			}
+			netPoolSpent, pAdj := sumMemberWindowSpend(priced, adjs, m.ID, pool, ws, we)
+			if pool == pricing.PoolGemini {
+				gemSpent = netPoolSpent
+				gemAdj = pAdj
+			} else {
+				claSpent = netPoolSpent
+				claAdj = pAdj
+			}
 			poolTele[pool] = PoolTelemetry{
 				InputTokens:     pIn,
 				CacheReadTokens: pCache,
@@ -978,12 +1064,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				sum := allPoolSummaries[pool][wk]
 				ws, _ := parseRFC3339(sum.WindowStart)
 				we, _ := parseRFC3339(sum.WindowEnd)
-				mSpent := 0.0
-				for _, pe := range priced {
-					if pe.memberID == m.ID && pe.pool == pool && !pe.at.Before(ws) && !pe.at.After(we) {
-						mSpent = safeAdd(mSpent, pe.costUSD)
-					}
-				}
+				mSpent, _ := sumMemberWindowSpend(priced, adjs, m.ID, pool, ws, we)
 				pct, src, capUSD := resolveMemberQuota(m, pool, wk)
 				usedPct := safePct(mSpent, capUSD)
 				status := "ok"
@@ -1047,6 +1128,20 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 					agg.eventCount++
 				}
 			}
+			for _, a := range adjs {
+				if a.memberID != m.ID {
+					continue
+				}
+				if r.Pool != pricing.PoolAll && a.pool != r.Pool {
+					continue
+				}
+				if !a.at.Before(rStart) && !a.at.After(nowUTC) {
+					rSpent = rSpent + a.amountUSD
+				}
+			}
+			if math.IsNaN(rSpent) || math.IsInf(rSpent, 0) || rSpent < 0 {
+				rSpent = 0
+			}
 
 			baseUSD := 0.0
 			refWK := r.ReferenceWindow
@@ -1104,10 +1199,13 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 			Online:            online,
 			HeartbeatStatus:   hbStatus,
 			ShareBenchmarkPct: benchPct,
-			GeminiSpent:       round2(gemSpent),
-			ClaudeSpent:       round2(claSpent),
-			TotalSpent:        round2(total),
-			InputTokens:       totalIn,
+			GeminiSpent:         round2(gemSpent),
+			ClaudeSpent:         round2(claSpent),
+			TotalSpent:          round2(total),
+			GeminiAdjustmentUSD: round2(gemAdj),
+			ClaudeAdjustmentUSD: round2(claAdj),
+			ManualAdjustmentUSD: round2(gemAdj + claAdj),
+			InputTokens:         totalIn,
 			CacheReadTokens:   totalCache,
 			OutputTokens:      totalOut,
 			CacheHitRate:      computeCacheHitRate(totalIn, totalCache),
@@ -1167,6 +1265,129 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 		AllPoolSummaries:   allPoolSummaries,
 		Members:            memberEvals,
 		UnconfiguredModels: unconfigured,
+	}, nil
+}
+
+// ResolveAdjustmentAnchorContext 解析指定成员在某池某窗口下的当前净消耗、窗口边界与默认校准生效时间戳。
+func (e *Engine) ResolveAdjustmentAnchorContext(ctx context.Context, carpoolID, memberID int64, pool, windowKey string) (*AdjustmentAnchor, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p := strings.ToLower(strings.TrimSpace(pool))
+	if p != pricing.PoolGemini && p != pricing.PoolClaudeGPT {
+		return nil, storage.ErrInvalidPool
+	}
+	wk := strings.ToLower(strings.TrimSpace(windowKey))
+	if wk == "" {
+		wk = "7d"
+	}
+	if wk != "7d" && wk != "5h" && wk != "today" {
+		return nil, storage.ErrInvalidWindowKey
+	}
+	rep, err := e.EvaluateCarpoolContext(ctx, carpoolID, wk)
+	if err != nil {
+		return nil, err
+	}
+	var target *MemberEvaluation
+	for i := range rep.Members {
+		if rep.Members[i].Member.ID == memberID {
+			target = &rep.Members[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, storage.ErrMemberNotFound
+	}
+	rawSpent := 0.0
+	for _, q := range target.Quotas {
+		if q.Pool == p && q.WindowKey == wk {
+			rawSpent = q.rawSpentUSD
+			break
+		}
+	}
+	ps := rep.AllPoolSummaries[p][wk]
+	ws, err := parseRFC3339(ps.WindowStart)
+	if err != nil {
+		return nil, err
+	}
+	we, err := parseRFC3339(ps.WindowEnd)
+	if err != nil {
+		return nil, err
+	}
+	nowUTC, err := parseRFC3339(rep.EvaluatedAt)
+	if err != nil {
+		nowUTC = e.nowFunc().UTC()
+	}
+
+	cutoff := nowUTC
+	if ps.HasOfficialSnapshot && strings.TrimSpace(ps.OfficialObservedAt) != "" {
+		if obsT, oErr := parseRFC3339(ps.OfficialObservedAt); oErr == nil && !obsT.Before(ws) && obsT.Before(cutoff) {
+			cutoff = obsT
+		}
+	}
+	if we.Before(cutoff) {
+		cutoff = we
+	}
+
+	var cand time.Time
+	switch wk {
+	case "7d":
+		if strings.TrimSpace(ps.ResetTime) != "" {
+			cand = ws.Add(10 * time.Minute)
+			if cand.After(cutoff) {
+				cand = cutoff
+			}
+			if cand.Before(ws) {
+				cand = ws
+			}
+		} else {
+			localNow := nowUTC.In(e.loc)
+			todayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, e.loc).UTC()
+			cand = todayStart.Add(-1 * time.Second)
+			if nowUTC.Sub(cand) < 6*time.Hour {
+				cand = nowUTC.Add(-6 * time.Hour)
+			}
+			if cand.Before(ws.Add(time.Minute)) {
+				cand = ws.Add(time.Minute)
+			}
+			if cand.After(nowUTC) {
+				cand = nowUTC
+			}
+		}
+	case "5h":
+		if strings.TrimSpace(ps.ResetTime) != "" {
+			cand = ws.Add(2 * time.Minute)
+			if cand.After(cutoff) {
+				cand = cutoff
+			}
+			if cand.Before(ws) {
+				cand = ws
+			}
+		} else {
+			cand = cutoff
+			if cand.Before(ws) {
+				cand = ws
+			}
+		}
+	case "today":
+		cand = nowUTC
+		if cand.Before(ws) {
+			cand = ws
+		}
+	}
+
+	return &AdjustmentAnchor{
+		Pool:               p,
+		WindowKey:          wk,
+		CurrentSpentUSD:    round2(rawSpent),
+		RawCurrentSpentUSD: rawSpent,
+		DefaultEffectiveAt: cand.UTC(),
+		Bounds: WindowBounds{
+			Key:       wk,
+			Start:     ws,
+			End:       we,
+			ResetTime: ps.ResetTime,
+		},
 	}, nil
 }
 

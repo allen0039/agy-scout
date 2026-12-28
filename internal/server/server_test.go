@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -840,5 +841,259 @@ func TestMemberTelegramEndpointsAndOwnerIssuance(t *testing.T) {
 	}
 	if !strings.HasPrefix(fb.BindToken, "TGB_") || fb.ManualCommand != "/bind "+fb.BindToken || fb.BotUsername != "" || fb.DeepLink != "" {
 		t.Fatalf("unexpected getMe fallback response: %+v", fb)
+	}
+}
+
+func TestAdminUsageAdjustmentEndpointsAndDashboard(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("owner-adj-secret")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp := boot.DefaultCarpool
+	alice, tokAlice, err := store.CreateMember(cp.ID, "alice@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember alice: %v", err)
+	}
+	aliceIDStr := strconv.FormatInt(alice.ID, 10)
+	srv := New(store)
+
+	// Login as viewer and owner
+	rEnter := doJSONReq(srv, http.MethodPost, "/api/carpool/enter", map[string]any{"code": boot.DefaultCarpoolCode}, nil, "")
+	if rEnter.Code != http.StatusOK {
+		t.Fatalf("viewer enter failed: %d", rEnter.Code)
+	}
+	viewerCookie := rEnter.Result().Cookies()[0]
+
+	rLogin := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "owner-adj-secret"}, nil, "")
+	if rLogin.Code != http.StatusOK {
+		t.Fatalf("owner login failed: %d", rLogin.Code)
+	}
+	ownerCookie := rLogin.Result().Cookies()[0]
+
+	// 1. Auth & CSRF boundaries
+	if r := doJSONReq(srv, http.MethodGet, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", nil, nil, ""); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauth GET adjustments, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodGet, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", nil, viewerCookie, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 viewer GET adjustments, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", map[string]any{
+		"pool": "gemini", "mode": "delta", "window_key": "7d", "amount_usd": 10,
+	}, nil, tokAlice); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 bearer POST adjustment, got %d", r.Code)
+	}
+	reqNoCSRF := httptest.NewRequest(http.MethodPost, "http://scout.local/api/admin/members/"+aliceIDStr+"/usage-adjustments", bytes.NewBufferString(`{"pool":"gemini","mode":"delta","amount_usd":10}`))
+	reqNoCSRF.Header.Set("Content-Type", "application/json")
+	reqNoCSRF.Header.Set("Origin", "http://scout.local")
+	reqNoCSRF.AddCookie(ownerCookie)
+	recNoCSRF := httptest.NewRecorder()
+	srv.ServeHTTP(recNoCSRF, reqNoCSRF)
+	if recNoCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 missing CSRF header POST, got %d", recNoCSRF.Code)
+	}
+	reqDelNoCSRF := httptest.NewRequest(http.MethodDelete, "http://scout.local/api/admin/usage-adjustments/1", nil)
+	reqDelNoCSRF.Header.Set("Origin", "http://scout.local")
+	reqDelNoCSRF.AddCookie(ownerCookie)
+	recDelNoCSRF := httptest.NewRecorder()
+	srv.ServeHTTP(recDelNoCSRF, reqDelNoCSRF)
+	if recDelNoCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 missing CSRF header DELETE, got %d", recDelNoCSRF.Code)
+	}
+
+	// 2. Ingest initial usage event ($100) for Alice via custom price gemini-adj-100
+	now := time.Now().UTC().Truncate(time.Second)
+	rPrice := doJSONReq(srv, http.MethodPost, "/api/admin/pricing", map[string]any{
+		"model_pattern": "gemini-adj-100", "match_type": "exact", "pool": "gemini",
+		"input_price": 0, "cache_read_price": 0, "output_price": 100, "enabled": true,
+	}, ownerCookie, "")
+	if rPrice.Code != http.StatusOK {
+		t.Fatalf("upsert pricing failed: %d body=%s", rPrice.Code, rPrice.Body.String())
+	}
+	rIng1 := doJSONReq(srv, http.MethodPost, "/api/ingest", map[string]any{
+		"usage": []map[string]any{
+			{
+				"session_hash": "srvadj0000000001", "step_index": 1,
+				"created_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
+				"model":      "gemini-adj-100", "output_tokens": 1_000_000, // $100
+			},
+		},
+	}, nil, tokAlice)
+	if rIng1.Code != http.StatusOK {
+		t.Fatalf("ingest1 failed: %d body=%s", rIng1.Code, rIng1.Body.String())
+	}
+
+	// 3. Owner GET /api/admin/members/{id}/usage-adjustments
+	rGet := doJSONReq(srv, http.MethodGet, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", nil, ownerCookie, "")
+	if rGet.Code != http.StatusOK {
+		t.Fatalf("GET member adjustments failed: %d body=%s", rGet.Code, rGet.Body.String())
+	}
+	var getPayload struct {
+		CurrentSpent       map[string]map[string]float64 `json:"current_spent"`
+		DefaultEffectiveAt map[string]map[string]string  `json:"default_effective_at"`
+		Adjustments        []storage.UsageAdjustment     `json:"adjustments"`
+	}
+	if err := json.Unmarshal(rGet.Body.Bytes(), &getPayload); err != nil {
+		t.Fatalf("decode getPayload: %v", err)
+	}
+	if math.Abs(getPayload.CurrentSpent["gemini"]["7d"]-100) > 0.01 || getPayload.DefaultEffectiveAt["gemini"]["7d"] == "" {
+		t.Fatalf("unexpected initial getPayload: %+v", getPayload)
+	}
+
+	// 4. POST set_total -> $500 on gemini 7d
+	rSet := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", map[string]any{
+		"pool": "gemini", "mode": "set_total", "window_key": "7d", "target_usd": 500, "note": "补录旧数据",
+	}, ownerCookie, "")
+	if rSet.Code != http.StatusCreated {
+		t.Fatalf("POST set_total failed: %d body=%s", rSet.Code, rSet.Body.String())
+	}
+	var setResp struct {
+		Adjustment       storage.UsageAdjustment `json:"adjustment"`
+		PreviousSpentUSD float64                 `json:"previous_spent_usd"`
+		NewSpentUSD      float64                 `json:"new_spent_usd"`
+	}
+	if err := json.Unmarshal(rSet.Body.Bytes(), &setResp); err != nil {
+		t.Fatalf("decode setResp: %v", err)
+	}
+	if math.Abs(setResp.PreviousSpentUSD-100) > 0.01 || math.Abs(setResp.NewSpentUSD-500) > 0.01 || math.Abs(setResp.Adjustment.AmountUSD-400) > 0.01 {
+		t.Fatalf("unexpected setResp: %+v", setResp)
+	}
+
+	// Check dashboard pool=all, pool=gemini, pool=claude_gpt
+	checkDashMember := func(pool string) (total, gem, adj float64) {
+		t.Helper()
+		r := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool="+pool, nil, ownerCookie, "")
+		if r.Code != http.StatusOK {
+			t.Fatalf("dashboard pool=%s failed: %d body=%s", pool, r.Code, r.Body.String())
+		}
+		var d struct {
+			Members []struct {
+				TotalSpent          float64 `json:"total_spent_usd"`
+				GeminiSpent         float64 `json:"gemini_spent_usd"`
+				ManualAdjustmentUSD float64 `json:"manual_adjustment_usd"`
+			} `json:"members"`
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), &d); err != nil {
+			t.Fatalf("decode dashboard pool=%s: %v", pool, err)
+		}
+		if len(d.Members) != 1 {
+			t.Fatalf("expected 1 member, got %d", len(d.Members))
+		}
+		return d.Members[0].TotalSpent, d.Members[0].GeminiSpent, d.Members[0].ManualAdjustmentUSD
+	}
+	if tot, _, adj := checkDashMember("all"); math.Abs(tot-500) > 0.01 || math.Abs(adj-400) > 0.01 {
+		t.Fatalf("pool=all expected tot=500 adj=400, got tot=%.2f adj=%.2f", tot, adj)
+	}
+	if _, gem, adj := checkDashMember("gemini"); math.Abs(gem-500) > 0.01 || math.Abs(adj-400) > 0.01 {
+		t.Fatalf("pool=gemini expected gem=500 adj=400, got gem=%.2f adj=%.2f", gem, adj)
+	}
+	if _, _, adj := checkDashMember("claude_gpt"); adj != 0 {
+		t.Fatalf("pool=claude_gpt expected adj=0, got %.2f", adj)
+	}
+
+	// 5. Subsequent real usage (+$25) continues billing on top of $500 -> $525
+	rIng2 := doJSONReq(srv, http.MethodPost, "/api/ingest", map[string]any{
+		"usage": []map[string]any{
+			{
+				"session_hash": "srvadj0000000002", "step_index": 1,
+				"created_at": now.Add(-1 * time.Minute).Format(time.RFC3339),
+				"model":      "gemini-adj-100", "output_tokens": 250_000, // $25
+			},
+		},
+	}, nil, tokAlice)
+	if rIng2.Code != http.StatusOK {
+		t.Fatalf("ingest2 failed: %d", rIng2.Code)
+	}
+	if tot, _, adj := checkDashMember("all"); math.Abs(tot-525) > 0.01 || math.Abs(adj-400) > 0.01 {
+		t.Fatalf("after continuous billing expected tot=525 adj=400, got tot=%.2f adj=%.2f", tot, adj)
+	}
+
+	// 6. Delta mode (+10 and -15) & validation failures
+	rDeltaPos := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", map[string]any{
+		"pool": "gemini", "mode": "delta", "window_key": "7d", "amount_usd": 10,
+	}, ownerCookie, "")
+	if rDeltaPos.Code != http.StatusCreated {
+		t.Fatalf("delta +10 failed: %d body=%s", rDeltaPos.Code, rDeltaPos.Body.String())
+	}
+	rDeltaNeg := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", map[string]any{
+		"pool": "gemini", "mode": "delta", "window_key": "7d", "amount_usd": -15,
+	}, ownerCookie, "")
+	if rDeltaNeg.Code != http.StatusCreated {
+		t.Fatalf("delta -15 failed: %d body=%s", rDeltaNeg.Code, rDeltaNeg.Body.String())
+	}
+	if tot, _, adj := checkDashMember("all"); math.Abs(tot-520) > 0.01 || math.Abs(adj-395) > 0.01 {
+		t.Fatalf("after +10/-15 deltas expected tot=520 adj=395, got tot=%.2f adj=%.2f", tot, adj)
+	}
+
+	// Validation errors
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", map[string]any{
+		"pool": "gemini", "mode": "delta", "window_key": "7d", "amount_usd": 0,
+	}, ownerCookie, ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 zero delta, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", map[string]any{
+		"pool": "gemini", "mode": "set_total", "window_key": "7d", "target_usd": -5,
+	}, ownerCookie, ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 negative target, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", map[string]any{
+		"pool": "gemini", "mode": "set_total", "window_key": "7d", "target_usd": 600,
+		"effective_at": now.Add(-15 * 24 * time.Hour).Format(time.RFC3339),
+	}, ownerCookie, ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 out-of-window effective_at for set_total, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+aliceIDStr+"/usage-adjustments", map[string]any{
+		"pool": "all", "mode": "delta", "window_key": "7d", "amount_usd": 10,
+	}, ownerCookie, ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid pool, got %d", r.Code)
+	}
+
+	// 7. Cross-carpool isolation
+	cp2, _, err := store.CreateCarpool("二号隔离车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp2: %v", err)
+	}
+	bob, _, err := store.CreateMember(cp2.ID, "bob@example.com", "Bob", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember bob: %v", err)
+	}
+	bobAdj, err := store.CreateUsageAdjustment(cp2.ID, bob.ID, "gemini", 50, now, "cp2", now)
+	if err != nil {
+		t.Fatalf("CreateUsageAdjustment bob: %v", err)
+	}
+	if r := doJSONReq(srv, http.MethodGet, "/api/admin/members/"+strconv.FormatInt(bob.ID, 10)+"/usage-adjustments", nil, ownerCookie, ""); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 cross-carpool GET, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/members/"+strconv.FormatInt(bob.ID, 10)+"/usage-adjustments", map[string]any{
+		"pool": "gemini", "mode": "delta", "window_key": "7d", "amount_usd": 10,
+	}, ownerCookie, ""); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 cross-carpool POST, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodDelete, "/api/admin/usage-adjustments/"+strconv.FormatInt(bobAdj.ID, 10), nil, ownerCookie, ""); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 cross-carpool DELETE, got %d", r.Code)
+	}
+
+	// 8. List & DELETE original set_total adjustment -> reverts cleanly by $400
+	rList := doJSONReq(srv, http.MethodGet, "/api/admin/usage-adjustments?member_id="+aliceIDStr, nil, ownerCookie, "")
+	if rList.Code != http.StatusOK {
+		t.Fatalf("GET list adjustments failed: %d", rList.Code)
+	}
+	var listResp struct {
+		Adjustments []storage.UsageAdjustment `json:"adjustments"`
+	}
+	if err := json.Unmarshal(rList.Body.Bytes(), &listResp); err != nil || len(listResp.Adjustments) != 3 {
+		t.Fatalf("expected 3 adjustments, got %+v err=%v", listResp, err)
+	}
+	rDel := doJSONReq(srv, http.MethodDelete, "/api/admin/usage-adjustments/"+strconv.FormatInt(setResp.Adjustment.ID, 10), nil, ownerCookie, "")
+	if rDel.Code != http.StatusOK {
+		t.Fatalf("DELETE adjustment failed: %d body=%s", rDel.Code, rDel.Body.String())
+	}
+	if tot, _, adj := checkDashMember("all"); math.Abs(tot-120) > 0.01 || math.Abs(adj-(-5)) > 0.01 {
+		t.Fatalf("after DELETE expected tot=120 adj=-5, got tot=%.2f adj=%.2f", tot, adj)
 	}
 }

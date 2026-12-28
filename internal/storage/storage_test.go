@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -400,8 +401,8 @@ PRAGMA user_version = 2;
 	defer store.Close()
 
 	var userVer int
-	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 6 {
-		t.Fatalf("expected user_version=6, got %d (err=%v)", userVer, err)
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 7 {
+		t.Fatalf("expected user_version=7, got %d (err=%v)", userVer, err)
 	}
 
 	cps, err := store.ListCarpools()
@@ -485,14 +486,14 @@ func TestMigrateV3ToV4BackfillsOrchestratorPricing(t *testing.T) {
 	}
 	_ = store1.Close()
 
-	// 重开触发 v3->v4->v5->v6 迁移
+	// 重开触发 v3->v4->v5->v6->v7 迁移
 	store2, err := OpenServerStore(dbPath)
 	if err != nil {
-		t.Fatalf("OpenServerStore migrate v3->v6: %v", err)
+		t.Fatalf("OpenServerStore migrate v3->v7: %v", err)
 	}
 	var userVer int
-	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 6 {
-		t.Fatalf("expected user_version=6, got %d (err=%v)", userVer, err)
+	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 7 {
+		t.Fatalf("expected user_version=7, got %d (err=%v)", userVer, err)
 	}
 
 	toMap := func(list []pricing.ModelPrice) map[string]pricing.ModelPrice {
@@ -583,8 +584,8 @@ func TestCarpoolPlanNameMigrationAndUpdate(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
 		t.Fatalf("PRAGMA user_version: %v", err)
 	}
-	if ver != 6 {
-		t.Fatalf("expected user_version=6, got %d", ver)
+	if ver != 7 {
+		t.Fatalf("expected user_version=7, got %d", ver)
 	}
 
 	cp, _, err := store.CreateCarpool("套餐测试车队", 4)
@@ -847,8 +848,8 @@ PRAGMA user_version = 5;
 		t.Fatalf("OpenServerStore clean v5->v6: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 6 {
-		t.Fatalf("expected user_version=6 after clean upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 7 {
+		t.Fatalf("expected user_version=7 after clean upgrade, got %d err=%v", verClean, err)
 	}
 	legM, err := stClean.GetMemberByEmail(1, "legacy@example.com")
 	if err != nil || legM == nil || !legM.TGNotifyAlerts || !legM.TGNotifyDigest || !legM.TGNotifyPoolLow || legM.TGMutedUntil != "" {
@@ -907,5 +908,261 @@ PRAGMA user_version = 5;
 		if name == "tg_notify_alerts" || name == "tg_notify_digest" || name == "tg_notify_pool_low" || name == "tg_muted_until" {
 			t.Fatalf("column %s must NOT exist after rollback", name)
 		}
+	}
+}
+
+func TestUsageAdjustmentsCRUDAndV7Migration(t *testing.T) {
+	store, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp1, _, err := store.CreateCarpool("车队一", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp1: %v", err)
+	}
+	cp2, _, err := store.CreateCarpool("车队二", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp2: %v", err)
+	}
+	m1, _, err := store.CreateMember(cp1.ID, "alice@example.com", "Alice", "", "", RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m1: %v", err)
+	}
+	m2, _, err := store.CreateMember(cp2.ID, "bob@example.com", "Bob", "", "", RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m2: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	// Validation failures
+	if _, err := store.CreateUsageAdjustment(cp1.ID, m1.ID, "all", 10, now, "bad pool", now); !errors.Is(err, ErrInvalidPool) {
+		t.Fatalf("expected ErrInvalidPool, got %v", err)
+	}
+	if _, err := store.CreateUsageAdjustment(cp1.ID, m1.ID, pricing.PoolGemini, 0.001, now, "too small", now); err == nil {
+		t.Fatalf("expected error for tiny amount")
+	}
+	if _, err := store.CreateUsageAdjustment(cp1.ID, m1.ID, pricing.PoolGemini, math.NaN(), now, "nan", now); err == nil {
+		t.Fatalf("expected error for NaN amount")
+	}
+	if _, err := store.CreateUsageAdjustment(cp1.ID, m1.ID, pricing.PoolGemini, math.Inf(1), now, "inf", now); err == nil {
+		t.Fatalf("expected error for Inf amount")
+	}
+	if _, err := store.CreateUsageAdjustment(cp1.ID, m1.ID, pricing.PoolGemini, 1_000_001, now, "too large", now); err == nil {
+		t.Fatalf("expected error for huge amount")
+	}
+	if _, err := store.CreateUsageAdjustment(cp1.ID, m1.ID, pricing.PoolGemini, 10, now, strings.Repeat("备", 201), now); err == nil {
+		t.Fatalf("expected error for note > 200 runes")
+	}
+	if _, err := store.CreateUsageAdjustment(cp1.ID, m1.ID, pricing.PoolGemini, 10, time.Time{}, "zero eff", now); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("expected ErrInvalidTimestamp, got %v", err)
+	}
+	if _, err := store.CreateUsageAdjustment(cp1.ID, m2.ID, pricing.PoolGemini, 10, now, "cross cp", now); !errors.Is(err, ErrMemberNotFound) {
+		t.Fatalf("expected ErrMemberNotFound for cross-carpool member, got %v", err)
+	}
+
+	// Create positive & negative adjustments
+	a1, err := store.CreateUsageAdjustment(cp1.ID, m1.ID, pricing.PoolGemini, 211.06496, now.Add(-24*time.Hour), "补录历史用量", now)
+	if err != nil {
+		t.Fatalf("CreateUsageAdjustment a1: %v", err)
+	}
+	if a1.AmountUSD != 211.065 || a1.MemberName != "Alice" || a1.MemberEmail != "alice@example.com" {
+		t.Fatalf("unexpected a1: %+v", a1)
+	}
+	a2, err := store.CreateUsageAdjustment(cp1.ID, m1.ID, pricing.PoolClaudeGPT, -5.25, now.Add(-2*time.Hour), "调减误差", now)
+	if err != nil {
+		t.Fatalf("CreateUsageAdjustment a2: %v", err)
+	}
+
+	// List all & filtered
+	allCP1, err := store.ListUsageAdjustments(cp1.ID, 0, 50)
+	if err != nil || len(allCP1) != 2 {
+		t.Fatalf("expected 2 adjustments in cp1, got %d err=%v", len(allCP1), err)
+	}
+	if allCP1[0].ID != a2.ID || allCP1[1].ID != a1.ID {
+		t.Fatalf("expected DESC effective_at ordering, got %+v", allCP1)
+	}
+	allCP2, err := store.ListUsageAdjustments(cp2.ID, 0, 50)
+	if err != nil || len(allCP2) != 0 {
+		t.Fatalf("expected 0 adjustments in cp2, got %d err=%v", len(allCP2), err)
+	}
+	onlyM1, err := store.ListUsageAdjustments(cp1.ID, m1.ID, 50)
+	if err != nil || len(onlyM1) != 2 {
+		t.Fatalf("expected 2 adjustments for m1, got %d err=%v", len(onlyM1), err)
+	}
+
+	// Query by time range
+	qRows, err := store.QueryUsageAdjustments(cp1.ID, now.Add(-12*time.Hour), now)
+	if err != nil || len(qRows) != 1 || qRows[0].ID != a2.ID {
+		t.Fatalf("expected only a2 in range, got %+v err=%v", qRows, err)
+	}
+
+	// Cross-carpool delete fails
+	if err := store.DeleteUsageAdjustment(cp2.ID, a1.ID); !errors.Is(err, ErrAdjustmentNotFound) {
+		t.Fatalf("expected ErrAdjustmentNotFound cross-carpool delete, got %v", err)
+	}
+
+	// Delete a2 succeeds
+	if err := store.DeleteUsageAdjustment(cp1.ID, a2.ID); err != nil {
+		t.Fatalf("DeleteUsageAdjustment a2: %v", err)
+	}
+	if err := store.DeleteUsageAdjustment(cp1.ID, a2.ID); !errors.Is(err, ErrAdjustmentNotFound) {
+		t.Fatalf("expected ErrAdjustmentNotFound on repeat delete, got %v", err)
+	}
+
+	// Cascade delete when member is deleted
+	if err := store.DeleteMember(cp1.ID, m1.ID); err != nil {
+		t.Fatalf("DeleteMember m1: %v", err)
+	}
+	afterDel, err := store.ListUsageAdjustments(cp1.ID, 0, 50)
+	if err != nil || len(afterDel) != 0 {
+		t.Fatalf("expected cascade delete of adjustments, got %+v err=%v", afterDel, err)
+	}
+}
+
+func TestLegacyV6ToV7MigrationAndDirtyRollback(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	legacyV6SQL := `
+CREATE TABLE carpools (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	plan_name TEXT NOT NULL DEFAULT '',
+	code_hash TEXT NOT NULL UNIQUE,
+	code_hint TEXT NOT NULL,
+	code_enc TEXT NOT NULL DEFAULT '',
+	max_seats INTEGER NOT NULL DEFAULT 0,
+	locked INTEGER NOT NULL DEFAULT 0,
+	bound_accounts TEXT NOT NULL DEFAULT '',
+	strict_account_match INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE members (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	carpool_id INTEGER NOT NULL,
+	email TEXT NOT NULL,
+	name TEXT NOT NULL,
+	note TEXT NOT NULL DEFAULT '',
+	tg_user_id TEXT NOT NULL DEFAULT '',
+	tg_notify_alerts INTEGER NOT NULL DEFAULT 1,
+	tg_notify_digest INTEGER NOT NULL DEFAULT 1,
+	tg_notify_pool_low INTEGER NOT NULL DEFAULT 1,
+	tg_muted_until TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT 'member',
+	share_weight REAL NOT NULL DEFAULT 1.0,
+	share_gemini_pct REAL NOT NULL DEFAULT -1.0,
+	share_3p_pct REAL NOT NULL DEFAULT -1.0,
+	device_token_hash TEXT NOT NULL DEFAULT '',
+	device_token_prefix TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_heartbeat_at TEXT NOT NULL DEFAULT '',
+	agent_version TEXT NOT NULL DEFAULT '',
+	agent_os TEXT NOT NULL DEFAULT '',
+	detected_account_mask TEXT NOT NULL DEFAULT '',
+	account_match_status TEXT NOT NULL DEFAULT 'unknown',
+	filtered_count INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	UNIQUE(carpool_id, email),
+	UNIQUE(carpool_id, id),
+	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+);
+CREATE TABLE telegram_configs (
+	carpool_id INTEGER PRIMARY KEY,
+	enabled INTEGER NOT NULL DEFAULT 0,
+	bot_token TEXT NOT NULL DEFAULT '',
+	allow_member_code_bind INTEGER NOT NULL DEFAULT 1,
+	group_chat_id TEXT NOT NULL DEFAULT '',
+	admin_chat_id TEXT NOT NULL DEFAULT '',
+	notify_warn_target TEXT NOT NULL DEFAULT 'admin',
+	notify_critical_target TEXT NOT NULL DEFAULT 'both',
+	notify_digest_target TEXT NOT NULL DEFAULT 'group',
+	digest_enabled INTEGER NOT NULL DEFAULT 0,
+	digest_hour INTEGER NOT NULL DEFAULT 22,
+	gap_alert_pct REAL NOT NULL DEFAULT 15,
+	pool_low_thresholds TEXT NOT NULL DEFAULT '50,20,10',
+	silent_start_hour INTEGER NOT NULL DEFAULT 23,
+	silent_end_hour INTEGER NOT NULL DEFAULT 8,
+	muted_until TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL,
+	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+);
+CREATE TABLE member_tg_bind_tokens (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	carpool_id INTEGER NOT NULL,
+	member_id INTEGER NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	expires_at TEXT NOT NULL,
+	used_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	FOREIGN KEY(carpool_id, member_id) REFERENCES members(carpool_id, id) ON DELETE CASCADE,
+	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+);
+INSERT INTO carpools(name, code_hash, code_hint, created_at, updated_at) VALUES('旧V6车队', '` + HashSecret("AGYS-DDDD-EEEE-FFFF") + `', 'AGYS-****-FFFF', '` + now + `', '` + now + `');
+INSERT INTO members(carpool_id, email, name, created_at) VALUES(1, 'legacyv6@example.com', 'LegacyV6', '` + now + `');
+PRAGMA user_version = 6;
+`
+
+	// 1. Clean legacy v6 upgrade test
+	cleanPath := filepath.Join(dir, "legacy_v6_clean.db")
+	rawClean, err := sql.Open("sqlite", cleanPath)
+	if err != nil {
+		t.Fatalf("open raw clean v6: %v", err)
+	}
+	if _, err := rawClean.Exec(legacyV6SQL); err != nil {
+		_ = rawClean.Close()
+		t.Fatalf("seed clean v6: %v", err)
+	}
+	_ = rawClean.Close()
+
+	stClean, err := OpenServerStore(cleanPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore clean v6->v7: %v", err)
+	}
+	var verClean int
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 7 {
+		t.Fatalf("expected user_version=7 after clean v6 upgrade, got %d err=%v", verClean, err)
+	}
+	adj, err := stClean.CreateUsageAdjustment(1, 1, pricing.PoolGemini, 123.45, time.Now().UTC(), "迁移后补录", time.Now().UTC())
+	if err != nil || adj.ID == 0 {
+		t.Fatalf("expected usage_adjustments usable after v6->v7 upgrade, adj=%+v err=%v", adj, err)
+	}
+	_ = stClean.Close()
+
+	// 2. Dirty v6 rollback test (orphan FK row keeps user_version=6, no usage_adjustments table or indexes)
+	dirtyPath := filepath.Join(dir, "legacy_v6_dirty.db")
+	rawDirty, err := sql.Open("sqlite", dirtyPath)
+	if err != nil {
+		t.Fatalf("open raw dirty v6: %v", err)
+	}
+	if _, err := rawDirty.Exec(`PRAGMA foreign_keys = OFF; ` + legacyV6SQL + ` INSERT INTO members(carpool_id, email, name, created_at) VALUES(999, 'orphanv6@example.com', 'OrphanV6', '` + now + `');`); err != nil {
+		_ = rawDirty.Close()
+		t.Fatalf("seed dirty v6: %v", err)
+	}
+	_ = rawDirty.Close()
+
+	if stDirty, err := OpenServerStore(dirtyPath); err == nil {
+		_ = stDirty.Close()
+		t.Fatalf("expected OpenServerStore to fail on dirty v6 FK violation")
+	}
+
+	checkDB, err := sql.Open("sqlite", dirtyPath)
+	if err != nil {
+		t.Fatalf("reopen dirty v6 for inspection: %v", err)
+	}
+	defer checkDB.Close()
+	var verDirty int
+	if err := checkDB.QueryRow(`PRAGMA user_version`).Scan(&verDirty); err != nil || verDirty != 6 {
+		t.Fatalf("expected dirty v6 to stay at user_version=6, got %d err=%v", verDirty, err)
+	}
+	var tblCnt int
+	if err := checkDB.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='usage_adjustments'`).Scan(&tblCnt); err != nil || tblCnt != 0 {
+		t.Fatalf("expected usage_adjustments NOT created after rollback, got %d err=%v", tblCnt, err)
+	}
+	var idxCnt int
+	if err := checkDB.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name IN ('idx_usage_adjustments_carpool_effective', 'idx_usage_adjustments_carpool_member_effective')`).Scan(&idxCnt); err != nil || idxCnt != 0 {
+		t.Fatalf("expected usage_adjustments indexes NOT created after rollback, got %d err=%v", idxCnt, err)
 	}
 }

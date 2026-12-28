@@ -909,3 +909,275 @@ func TestReceiptAlertDispatcherAdminDedupScenarios(t *testing.T) {
 		t.Fatalf("scenario 3 @07:05: expected 0 new team calls & 0 new DMs, got team=%d dm=%d", disp3.teamCalls, len(disp3.personalAlerts))
 	}
 }
+
+func TestUsageAdjustmentsCalibrationWindowIsolationAndExpiry(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("校准测试车队", 2)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	alice, _, err := store.CreateMember(cp.ID, "alice@gmail.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember alice: %v", err)
+	}
+	bob, _, err := store.CreateMember(cp.ID, "bob@gmail.com", "Bob", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember bob: %v", err)
+	}
+
+	loc := DefaultLocation()
+	// Use 4 days ago so initial snapshots and nextNow (resetAt + 1h) stay strictly in the past relative to wall clock
+	now := time.Now().UTC().Add(-4 * 24 * time.Hour).Truncate(time.Second)
+	resetAt := now.Add(3 * 24 * time.Hour)
+	cycleStart := resetAt.Add(-7 * 24 * time.Hour)
+	obsAt := now.Add(-5 * time.Minute)
+	prevObsAt := now.Add(-2 * time.Hour)
+
+	// Official gemini-weekly snapshot: remaining 60% (used 40%)
+	if err := store.UpsertQuotaSnapshot(cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.70,
+		ResetTime:         resetAt.Format(time.RFC3339),
+		ObservedAt:        prevObsAt.Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, bob.ID); err != nil {
+		t.Fatalf("UpsertQuotaSnapshot prev: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshot(cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.60,
+		ResetTime:         resetAt.Format(time.RFC3339),
+		ObservedAt:        obsAt.Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, bob.ID); err != nil {
+		t.Fatalf("UpsertQuotaSnapshot cur: %v", err)
+	}
+
+	// gemini-4-carbon output price = $60 / 1M tokens -> 1M output tokens = $60
+	// Alice real usage: $200 (200/60 M output at now - 2d)
+	// Bob real usage: $400 (400/60 M output at now - 2d)
+	// Wait use exact integer tokens with gemini-4-carbon input=$12/1M, output=$60/1M:
+	// 10_000_000 input ($120) + 1_333_333? Simpler: use custom model price $100/1M output!
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern:   "gemini-test-100",
+		MatchType:      pricing.MatchTypeExact,
+		Pool:           pricing.PoolGemini,
+		InputPrice:     0,
+		CacheReadPrice: 0,
+		OutputPrice:    100,
+		Enabled:        true,
+	}); err != nil {
+		t.Fatalf("UpsertPricing: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cp.ID, alice.ID, []scanner.UsageRecord{
+		{
+			SessionHash:  "adj_alice_000001",
+			StepIndex:    1,
+			CreatedAt:    now.Add(-2 * 24 * time.Hour).Format(time.RFC3339),
+			Model:        "gemini-test-100",
+			OutputTokens: 2_000_000, // $200
+		},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents alice: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cp.ID, bob.ID, []scanner.UsageRecord{
+		{
+			SessionHash:  "adj_bob_00000001",
+			StepIndex:    1,
+			CreatedAt:    now.Add(-2 * 24 * time.Hour).Format(time.RFC3339),
+			Model:        "gemini-test-100",
+			OutputTokens: 4_000_000, // $400
+		},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents bob: %v", err)
+	}
+
+	eng := New(store, loc, nil)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	// 1. Before adjustment: team=$600, offUsed=0.40 => calibrated cap = $1500, bob seat cap = $750
+	rep0, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool before: %v", err)
+	}
+	gem7d0 := rep0.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if math.Abs(gem7d0.EffectiveCapUSD-1500) > 0.01 || gem7d0.CapSource != "calibrated" {
+		t.Fatalf("expected initial calibrated cap $1500, got %+v", gem7d0)
+	}
+	gapBefore := gem7d0.UnreportedGapPct
+
+	// 2. Resolve 7d adjustment anchor (fixed cycle) -> cycleStart + 10m
+	anchor7d, err := eng.ResolveAdjustmentAnchorContext(context.Background(), cp.ID, alice.ID, pricing.PoolGemini, "7d")
+	if err != nil {
+		t.Fatalf("ResolveAdjustmentAnchorContext 7d: %v", err)
+	}
+	wantEff := cycleStart.Add(10 * time.Minute)
+	if !anchor7d.DefaultEffectiveAt.Equal(wantEff) {
+		t.Fatalf("expected fixed-cycle anchor %v, got %v", wantEff, anchor7d.DefaultEffectiveAt)
+	}
+	if math.Abs(anchor7d.CurrentSpentUSD-200) > 0.01 {
+		t.Fatalf("expected alice current 7d spent $200, got %v", anchor7d.CurrentSpentUSD)
+	}
+
+	// 3. Add +$200 adjustment for Alice at anchor7d.DefaultEffectiveAt
+	adj, err := store.CreateUsageAdjustment(cp.ID, alice.ID, pricing.PoolGemini, 200, anchor7d.DefaultEffectiveAt, "补录旧版记录", now)
+	if err != nil {
+		t.Fatalf("CreateUsageAdjustment +200: %v", err)
+	}
+	rep1, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool after +200: %v", err)
+	}
+	gem7d1 := rep1.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if math.Abs(gem7d1.SpentUSD-800) > 0.01 || math.Abs(gem7d1.ManualAdjustmentUSD-200) > 0.01 {
+		t.Fatalf("expected pool spent=$800 adj=$200, got %+v", gem7d1)
+	}
+	if math.Abs(gem7d1.EffectiveCapUSD-2000) > 0.01 {
+		t.Fatalf("expected recalibrated cap $2000, got %+v", gem7d1)
+	}
+	if math.Abs(gem7d1.UnreportedGapPct-gapBefore) > 0.01 {
+		t.Fatalf("adjustment must NOT pollute unreported gap: before=%.2f after=%.2f", gapBefore, gem7d1.UnreportedGapPct)
+	}
+	if len(rep1.UnconfiguredModels) != 0 {
+		t.Fatalf("adjustment must NOT pollute unconfigured models: %+v", rep1.UnconfiguredModels)
+	}
+	var aliceEval, bobEval *MemberEvaluation
+	for i := range rep1.Members {
+		if rep1.Members[i].Member.ID == alice.ID {
+			aliceEval = &rep1.Members[i]
+		}
+		if rep1.Members[i].Member.ID == bob.ID {
+			bobEval = &rep1.Members[i]
+		}
+	}
+	if aliceEval == nil || bobEval == nil {
+		t.Fatalf("missing member evaluations")
+	}
+	if math.Abs(aliceEval.GeminiSpent-400) > 0.01 || math.Abs(aliceEval.ManualAdjustmentUSD-200) > 0.01 || aliceEval.EventCount != 1 || aliceEval.OutputTokens != 2_000_000 {
+		t.Fatalf("unexpected alice eval after +200: %+v", aliceEval)
+	}
+	if len(aliceEval.TopModels) != 1 || math.Abs(aliceEval.TopModels[0].SpentUSD-200) > 0.01 {
+		t.Fatalf("adjustment must NOT pollute TopModels: %+v", aliceEval.TopModels)
+	}
+	var bobGem7dCap float64
+	for _, q := range bobEval.Quotas {
+		if q.Pool == pricing.PoolGemini && q.WindowKey == "7d" {
+			bobGem7dCap = q.CapUSD
+		}
+	}
+	if math.Abs(bobGem7dCap-1000) > 0.01 {
+		t.Fatalf("expected bob 7d cap raised to $1000, got %.2f", bobGem7dCap)
+	}
+
+	// Verify 5h and today are NOT polluted
+	rep5h, _ := eng.EvaluateCarpool(cp.ID, "5h")
+	if rep5h.AllPoolSummaries[pricing.PoolGemini]["5h"].SpentUSD != 0 {
+		t.Fatalf("expected 5h spent=0, got %+v", rep5h.AllPoolSummaries[pricing.PoolGemini]["5h"])
+	}
+	repToday, _ := eng.EvaluateCarpool(cp.ID, "today")
+	if repToday.AllPoolSummaries[pricing.PoolGemini]["today"].SpentUSD != 0 {
+		t.Fatalf("expected today spent=0, got %+v", repToday.AllPoolSummaries[pricing.PoolGemini]["today"])
+	}
+
+	// 4. Subsequent real usage ($12) continues billing on top of $400 -> $412
+	if _, err := store.InsertUsageEvents(cp.ID, alice.ID, []scanner.UsageRecord{
+		{
+			SessionHash:  "adj_alice_000002",
+			StepIndex:    1,
+			CreatedAt:    now.Add(-1 * time.Minute).Format(time.RFC3339),
+			Model:        "gemini-test-100",
+			OutputTokens: 120_000, // $12
+		},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents alice +12: %v", err)
+	}
+	repCont, _ := eng.EvaluateCarpool(cp.ID, "7d")
+	for _, me := range repCont.Members {
+		if me.Member.ID == alice.ID && math.Abs(me.GeminiSpent-412) > 0.01 {
+			t.Fatalf("expected alice continuous spend $412, got %.2f", me.GeminiSpent)
+		}
+	}
+
+	// 5. Negative adjustment clamping: -$999 clamps Alice to $0 without lowering Bob ($400)
+	negAdj, err := store.CreateUsageAdjustment(cp.ID, alice.ID, pricing.PoolGemini, -999, anchor7d.DefaultEffectiveAt, "极端扣减", now)
+	if err != nil {
+		t.Fatalf("CreateUsageAdjustment -999: %v", err)
+	}
+	repNeg, _ := eng.EvaluateCarpool(cp.ID, "7d")
+	gemNeg := repNeg.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if math.Abs(gemNeg.SpentUSD-400) > 0.01 {
+		t.Fatalf("expected negative clamp to keep pool spent at Bob's $400, got %.2f", gemNeg.SpentUSD)
+	}
+	for _, me := range repNeg.Members {
+		if me.Member.ID == alice.ID && me.GeminiSpent != 0 {
+			t.Fatalf("expected alice clamped to $0, got %.2f", me.GeminiSpent)
+		}
+		if me.Member.ID == bob.ID && math.Abs(me.GeminiSpent-400) > 0.01 {
+			t.Fatalf("expected bob unaffected at $400, got %.2f", me.GeminiSpent)
+		}
+	}
+	_ = store.DeleteUsageAdjustment(cp.ID, negAdj.ID)
+	_ = store.DeleteUsageAdjustment(cp.ID, adj.ID)
+
+	// 6. Advance clock past reset_time -> old cycle adjustment automatically expires
+	if _, err := store.CreateUsageAdjustment(cp.ID, alice.ID, pricing.PoolGemini, 200, anchor7d.DefaultEffectiveAt, "旧周期校准", now); err != nil {
+		t.Fatalf("CreateUsageAdjustment old cycle: %v", err)
+	}
+	nextNow := resetAt.Add(time.Hour)
+	eng.SetNowFunc(func() time.Time { return nextNow })
+	repNext, _ := eng.EvaluateCarpool(cp.ID, "7d")
+	gemNext := repNext.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if gemNext.ManualAdjustmentUSD != 0 || math.Abs(gemNext.SpentUSD-612) > 0.01 {
+		t.Fatalf("expected adjustment to expire after reset_time (leaving only $612 in rolling 7d), got %+v", gemNext)
+	}
+	// With the new cycle's official snapshot active, both old events and adjustments drop to $0
+	if err := store.UpsertQuotaSnapshot(cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 1.0,
+		ResetTime:         resetAt.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+		ObservedAt:        nextNow.Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, bob.ID); err != nil {
+		t.Fatalf("UpsertQuotaSnapshot next cycle: %v", err)
+	}
+	repNewCycle, _ := eng.EvaluateCarpool(cp.ID, "7d")
+	gemNewCycle := repNewCycle.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if gemNewCycle.SpentUSD != 0 || gemNewCycle.ManualAdjustmentUSD != 0 {
+		t.Fatalf("expected new cycle spent=0 adj=0, got %+v", gemNewCycle)
+	}
+
+	// 7. Rolling 7d anchor (no official snapshot) at midday & 02:00 CST
+	cpRoll, _, err := store.CreateCarpool("滚动测试车队", 2)
+	if err != nil {
+		t.Fatalf("CreateCarpool rolling: %v", err)
+	}
+	mRoll, _, err := store.CreateMember(cpRoll.ID, "roll@gmail.com", "Roll", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember roll: %v", err)
+	}
+	checkRollingAnchor := func(label string, localTime time.Time) {
+		t.Helper()
+		utcNow := localTime.UTC()
+		eng.SetNowFunc(func() time.Time { return utcNow })
+		a, err := eng.ResolveAdjustmentAnchorContext(context.Background(), cpRoll.ID, mRoll.ID, pricing.PoolGemini, "7d")
+		if err != nil {
+			t.Fatalf("%s ResolveAdjustmentAnchorContext: %v", label, err)
+		}
+		todayStart := time.Date(localTime.Year(), localTime.Month(), localTime.Day(), 0, 0, 0, 0, loc).UTC()
+		fiveHStart := utcNow.Add(-5 * time.Hour)
+		sevenDStart := utcNow.Add(-7 * 24 * time.Hour)
+		if !a.DefaultEffectiveAt.Before(todayStart) {
+			t.Fatalf("%s expected anchor %v before todayStart %v", label, a.DefaultEffectiveAt, todayStart)
+		}
+		if !a.DefaultEffectiveAt.Before(fiveHStart) {
+			t.Fatalf("%s expected anchor %v before 5hStart %v", label, a.DefaultEffectiveAt, fiveHStart)
+		}
+		if a.DefaultEffectiveAt.Before(sevenDStart) {
+			t.Fatalf("%s expected anchor %v inside 7dStart %v", label, a.DefaultEffectiveAt, sevenDStart)
+		}
+	}
+	checkRollingAnchor("midday", time.Date(2026, 12, 28, 14, 0, 0, 0, loc))
+	checkRollingAnchor("02:00", time.Date(2026, 12, 28, 2, 0, 0, 0, loc))
+}

@@ -796,6 +796,24 @@
       if (m.role === "admin") titleChips.push(U.el("span", { class: "pill", text: "管理员" }));
       if (matchInfo) titleChips.push(U.el("span", { class: matchInfo[1], text: matchInfo[0] }));
       titleChips.push(U.el("span", { class: "pill", text: (m.device_count || 0) + " 台" }));
+      if (Math.abs(Number(me.manual_adjustment_usd || 0)) >= 0.005) {
+        const adjVal = Number(me.manual_adjustment_usd);
+        const signedAdj = (adjVal >= 0 ? "+" : "-") + U.fmtUSD(Math.abs(adjVal));
+        titleChips.push(U.el("span", {
+          class: "pill indigo",
+          text: "含校准 " + signedAdj,
+          title: "当前窗口包含站长手动校准金额，切换周期后自动过期",
+        }));
+      }
+      if (state.auth && state.auth.is_owner) {
+        titleChips.push(U.el("button", {
+          type: "button",
+          class: "pill pill-action",
+          text: "校准用量",
+          title: "手动写入现有用量或增减校准金额",
+          onclick: () => openUsageAdjustModal(m),
+        }));
+      }
 
       const subParts = [m.email];
       if (m.agent_os) subParts.push(m.agent_os);
@@ -1224,6 +1242,7 @@
           U.el("div", { class: "row" }, [
             U.el("button", { type: "button", class: "btn sm ghost", text: "编辑", onclick: () => openMemberModal(m) }),
             U.el("button", { type: "button", class: "btn sm ghost", text: "设备", onclick: () => openDevicesModal(m) }),
+            U.el("button", { type: "button", class: "btn sm ghost", text: "校准用量", onclick: () => openUsageAdjustModal(m) }),
             U.el("button", { type: "button", class: "btn sm danger", text: "删除", onclick: async () => {
               if (!confirm("确认删除成员 " + m.name + "？")) return;
               try {
@@ -1481,6 +1500,204 @@
       ]));
     }
     openModal(m.name + " 的设备列表", box);
+  }
+
+  function fmtSignedUSD(v) {
+    const n = Number(v || 0);
+    if (!isFinite(n)) return "+$0.00";
+    return (n >= 0 ? "+" : "-") + U.fmtUSD(Math.abs(n));
+  }
+
+  async function openUsageAdjustModal(m) {
+    const tok = currentTokens();
+    let data;
+    try {
+      data = await scopedFetch("/api/admin/members/" + m.id + "/usage-adjustments", {}, tok);
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      U.toast("加载失败: " + err.message);
+      return;
+    }
+    if (isStaleToken(tok)) return;
+
+    const currentSpent = data.current_spent || {};
+    const defaultEff = data.default_effective_at || {};
+    const adjustments = data.adjustments || [];
+    const getSpent = (pool, wk) => Number(((currentSpent[pool] || {})[wk]) || 0);
+    const getDefEff = (pool, wk) => String(((defaultEff[pool] || {})[wk]) || "");
+
+    const poolSel = U.el("select", {}, [
+      U.el("option", { value: "gemini", text: "Gemini 池" }),
+      U.el("option", { value: "claude_gpt", text: "Claude & GPT 池" }),
+    ]);
+    const modeSel = U.el("select", {}, [
+      U.el("option", { value: "set_total", text: "设为当前总用量（自动补差额）" }),
+      U.el("option", { value: "delta", text: "直接增减金额（+/- USD）" }),
+    ]);
+    const winSel = U.el("select", {}, [
+      U.el("option", { value: "7d", text: "当前 7d 周期（推荐，换周期自动过期）" }),
+      U.el("option", { value: "5h", text: "当前 5h 短窗" }),
+      U.el("option", { value: "today", text: "今日" }),
+    ]);
+    const amtLabelText = U.el("span", { text: "目标总用量 (USD)" });
+    const amtInput = U.el("input", { type: "number", step: "0.01", placeholder: "例如 662.00", required: true });
+    const noteInput = U.el("input", { type: "text", maxlength: "200", placeholder: "可选，如：补录旧版历史用量" });
+    const effInput = U.el("input", { type: "text", placeholder: "留空自动选择窗口内锚点时间" });
+    const previewEl = U.el("div", { class: "adj-preview hint" });
+    const submitBtn = U.el("button", { type: "submit", class: "btn primary", text: "写入校准并生效" });
+
+    const updatePreview = () => {
+      const pool = poolSel.value;
+      const mode = modeSel.value;
+      const wk = winSel.value;
+      const cur = getSpent(pool, wk);
+      const defIso = getDefEff(pool, wk);
+      const pName = pool === "claude_gpt" ? "Claude & GPT" : "Gemini";
+      amtLabelText.textContent = mode === "set_total" ? "目标总用量 (USD)" : "增减金额 (USD，可填负数)";
+      amtInput.placeholder = mode === "set_total" ? ("例如 " + (cur + 100).toFixed(2)) : "例如 211.06 或 -15.00";
+      effInput.placeholder = defIso ? ("留空自动使用: " + defIso) : "可选 RFC3339 时间";
+
+      const raw = amtInput.value.trim();
+      if (raw === "") {
+        previewEl.textContent = "当前 " + pName + " " + wk + " 已计 " + U.fmtUSD(cur) + "，请输入金额预览校准差额（后续新用量继续累加）。";
+        return;
+      }
+      const val = Number(raw);
+      if (!isFinite(val)) {
+        previewEl.textContent = "请输入有效数字金额。";
+        return;
+      }
+      if (mode === "set_total") {
+        if (val < 0) {
+          previewEl.textContent = "目标总用量不能小于 $0.00。";
+          return;
+        }
+        const delta = val - cur;
+        if (Math.abs(delta) < 0.005) {
+          previewEl.textContent = "当前 " + pName + " " + wk + " 已计 " + U.fmtUSD(cur) + "，与目标金额一致，无需写入。";
+          return;
+        }
+        const verb = delta >= 0 ? "将补录 " : "将扣减 ";
+        previewEl.textContent = "当前 " + pName + " " + wk + " 已计 " + U.fmtUSD(cur) + " → " + verb + fmtSignedUSD(delta) + "（校准后总额 " + U.fmtUSD(val) + "，后续新用量继续累加）";
+      } else {
+        if (Math.abs(val) < 0.005) {
+          previewEl.textContent = "增减金额绝对值需 ≥ $0.005。";
+          return;
+        }
+        const after = Math.max(0, cur + val);
+        previewEl.textContent = "当前 " + pName + " " + wk + " 已计 " + U.fmtUSD(cur) + " → 本次 " + fmtSignedUSD(val) + "（校准后总额 " + U.fmtUSD(after) + "，后续新用量继续累加）";
+      }
+    };
+
+    poolSel.addEventListener("change", updatePreview);
+    modeSel.addEventListener("change", updatePreview);
+    winSel.addEventListener("change", updatePreview);
+    amtInput.addEventListener("input", updatePreview);
+    updatePreview();
+
+    const form = U.el("form", {
+      class: "stack",
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const mode = modeSel.value;
+        const val = Number(amtInput.value);
+        if (!isFinite(val)) {
+          U.toast("请输入有效金额");
+          return;
+        }
+        const body = {
+          pool: poolSel.value,
+          mode,
+          window_key: winSel.value,
+          note: noteInput.value.trim(),
+        };
+        if (effInput.value.trim()) {
+          body.effective_at = effInput.value.trim();
+        }
+        if (mode === "set_total") body.target_usd = val;
+        else body.amount_usd = val;
+
+        submitBtn.disabled = true;
+        try {
+          const res = await scopedFetch("/api/admin/members/" + m.id + "/usage-adjustments", {
+            method: "POST",
+            body,
+          }, tok);
+          if (isStaleToken(tok)) return;
+          const delta = res.adjustment ? res.adjustment.amount_usd : 0;
+          U.toast("已写入校准 " + fmtSignedUSD(delta) + "（" + U.fmtUSD(res.new_spent_usd) + "）");
+          await refreshActiveTab();
+          if (!isStaleToken(tok)) await openUsageAdjustModal(m);
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          U.toast("失败: " + err.message);
+        } finally {
+          submitBtn.disabled = false;
+        }
+      },
+    }, [
+      U.el("div", { class: "adj-summary-box" }, [
+        U.el("div", { class: "adj-summary-row" }, [
+          U.el("span", { text: "Gemini 池" }),
+          U.el("span", { class: "mono", text: "7d " + U.fmtUSD(getSpent("gemini", "7d")) + " · 5h " + U.fmtUSD(getSpent("gemini", "5h")) }),
+        ]),
+        U.el("div", { class: "adj-summary-row" }, [
+          U.el("span", { text: "Claude & GPT 池" }),
+          U.el("span", { class: "mono", text: "7d " + U.fmtUSD(getSpent("claude_gpt", "7d")) + " · 5h " + U.fmtUSD(getSpent("claude_gpt", "5h")) }),
+        ]),
+      ]),
+      U.el("label", {}, ["配额池", poolSel]),
+      U.el("label", {}, ["校准方式", modeSel]),
+      U.el("label", {}, ["生效窗口", winSel]),
+      U.el("label", {}, [amtLabelText, amtInput]),
+      previewEl,
+      U.el("label", {}, ["备注（可选）", noteInput]),
+      U.el("label", {}, ["自定义生效时间（可选 RFC3339）", effInput]),
+      submitBtn,
+    ]);
+
+    const listBox = U.el("div", { class: "stack", style: "margin-top:14px" }, [
+      U.el("div", { class: "hint", text: "已写入的校准记录（撤销后立即回退，换周期后自动过期）" }),
+    ]);
+    if (adjustments.length === 0) {
+      listBox.appendChild(U.el("p", { class: "hint", text: "暂无手动校准记录。" }));
+    } else {
+      for (const adj of adjustments) {
+        const subParts = [adj.effective_at];
+        if (adj.note) subParts.push(adj.note);
+        listBox.appendChild(U.el("div", { class: "rule-item" }, [
+          U.el("div", { class: "meta-row" }, [
+            U.el("div", { style: "min-width:0" }, [
+              U.el("div", {}, [
+                U.el("strong", { text: U.poolLabel(adj.pool) + " " }),
+                U.el("span", { class: "mono", text: fmtSignedUSD(adj.amount_usd) }),
+              ]),
+              U.el("div", { class: "hint mono", text: subParts.join(" · ") }),
+            ]),
+            U.el("button", {
+              type: "button",
+              class: "btn sm danger",
+              text: "撤销",
+              onclick: async () => {
+                if (!confirm("确认撤销这笔校准记录（" + fmtSignedUSD(adj.amount_usd) + "）？")) return;
+                try {
+                  await scopedFetch("/api/admin/usage-adjustments/" + adj.id, { method: "DELETE" }, tok);
+                  if (isStaleToken(tok)) return;
+                  U.toast("已撤销校准记录");
+                  await refreshActiveTab();
+                  if (!isStaleToken(tok)) await openUsageAdjustModal(m);
+                } catch (err) {
+                  if (err && err.name === "AbortError") return;
+                  U.toast("失败: " + err.message);
+                }
+              },
+            }),
+          ]),
+        ]));
+      }
+    }
+
+    openModal(m.name + " · 用量校准", U.el("div", { class: "stack" }, [form, listBox]));
   }
 
   async function loadRulesTab() {

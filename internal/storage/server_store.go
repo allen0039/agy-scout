@@ -86,6 +86,7 @@ var (
 	ErrTGUserInUse             = errors.New("当前 Telegram 账号已绑定到该车队的其他成员")
 	ErrMemberCodeBindDisabled  = errors.New("该车队已关闭「拼车码 + 邮箱」自助绑定，请通过客户端生成一次性绑定码")
 	ErrMemberDisabled          = errors.New("该成员已被管理员禁用")
+	ErrAdjustmentNotFound      = errors.New("未找到对应的用量校准记录")
 )
 
 // Carpool 表示一个独立的多车队租户。
@@ -171,6 +172,20 @@ type UsageEvent struct {
 	CacheReadTokens int64  `json:"cache_read_tokens"`
 	OutputTokens    int64  `json:"output_tokens"`
 	IngestedAt      string `json:"ingested_at"`
+}
+
+// UsageAdjustment 表示站长手动写入的一条成员用量校准/补录记录（以 USD 计，按 effective_at 计入对应窗口并在换周期时自动失效）。
+type UsageAdjustment struct {
+	ID          int64   `json:"id"`
+	CarpoolID   int64   `json:"carpool_id"`
+	MemberID    int64   `json:"member_id"`
+	MemberName  string  `json:"member_name,omitempty"`
+	MemberEmail string  `json:"member_email,omitempty"`
+	Pool        string  `json:"pool"`         // gemini | claude_gpt
+	AmountUSD   float64 `json:"amount_usd"`   // 正数=补录/调增，负数=扣减/调减（不可为 0）
+	EffectiveAt string  `json:"effective_at"` // RFC3339 UTC
+	Note        string  `json:"note"`
+	CreatedAt   string  `json:"created_at"`
 }
 
 // PoolSetting 表示车队单个配额池的参考容量与周期覆写。
@@ -624,6 +639,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_lookup ON alert_events(carpool_id, r
 	}
 	if userVer < 6 {
 		if err := s.migrateV5ToV6(); err != nil {
+			return err
+		}
+	}
+	if userVer < 7 {
+		if err := s.migrateV6ToV7(); err != nil {
 			return err
 		}
 	}
@@ -1206,6 +1226,64 @@ func (s *ServerStore) migrateV5ToV6() error {
 	}
 
 	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 6`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV6ToV7 创建 usage_adjustments 表与索引（仅在事务内建表以保障旧库脏数据回滚语义），
+// 校验外键完整性并推进 PRAGMA user_version = 7。
+func (s *ServerStore) migrateV6ToV7() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS usage_adjustments (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			carpool_id INTEGER NOT NULL,
+			member_id INTEGER NOT NULL,
+			pool TEXT NOT NULL DEFAULT 'gemini' CHECK(pool IN ('gemini', 'claude_gpt')),
+			amount_usd REAL NOT NULL,
+			effective_at TEXT NOT NULL,
+			note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			FOREIGN KEY(carpool_id, member_id) REFERENCES members(carpool_id, id) ON DELETE CASCADE,
+			FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_adjustments_carpool_effective ON usage_adjustments(carpool_id, effective_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_adjustments_carpool_member_effective ON usage_adjustments(carpool_id, member_id, effective_at)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		return fkErr
+	}
+	if hasViolation {
+		return errors.New("v6->v7 迁移后外键完整性校验失败 (foreign_key_check)，已回滚")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 7`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -2588,6 +2666,178 @@ func (s *ServerStore) ListDistinctModels(carpoolID int64) ([]string, error) {
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// --- Usage Adjustments ---
+
+func (s *ServerStore) CreateUsageAdjustment(carpoolID, memberID int64, pool string, amountUSD float64, effectiveAt time.Time, note string, createdAt time.Time) (*UsageAdjustment, error) {
+	return s.CreateUsageAdjustmentContext(context.Background(), carpoolID, memberID, pool, amountUSD, effectiveAt, note, createdAt)
+}
+
+func (s *ServerStore) CreateUsageAdjustmentContext(ctx context.Context, carpoolID, memberID int64, pool string, amountUSD float64, effectiveAt time.Time, note string, createdAt time.Time) (*UsageAdjustment, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p := strings.ToLower(strings.TrimSpace(pool))
+	if p != pricing.PoolGemini && p != pricing.PoolClaudeGPT {
+		return nil, ErrInvalidPool
+	}
+	if math.IsNaN(amountUSD) || math.IsInf(amountUSD, 0) {
+		return nil, errors.New("校准金额必须为有限数值")
+	}
+	absAmt := math.Abs(amountUSD)
+	if absAmt < 0.005 {
+		return nil, errors.New("校准金额绝对值不能小于 $0.005")
+	}
+	if absAmt > 1_000_000 {
+		return nil, errors.New("单笔校准金额绝对值不能超过 $1,000,000")
+	}
+	amountUSD = math.Round(amountUSD*10000) / 10000
+	if effectiveAt.IsZero() {
+		return nil, ErrInvalidTimestamp
+	}
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	trimmedNote := strings.TrimSpace(note)
+	if len([]rune(trimmedNote)) > 200 {
+		return nil, errors.New("备注长度不能超过 200 个字符")
+	}
+
+	m, err := s.GetMemberByIDInCarpoolContext(ctx, carpoolID, memberID)
+	if err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, ErrMemberNotFound
+	}
+
+	effStr := effectiveAt.UTC().Format(time.RFC3339)
+	createdStr := createdAt.UTC().Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO usage_adjustments(carpool_id, member_id, pool, amount_usd, effective_at, note, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)
+	`, carpoolID, memberID, p, amountUSD, effStr, trimmedNote, createdStr)
+	if err != nil {
+		return nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	return &UsageAdjustment{
+		ID:          id,
+		CarpoolID:   carpoolID,
+		MemberID:    memberID,
+		MemberName:  m.Name,
+		MemberEmail: m.Email,
+		Pool:        p,
+		AmountUSD:   amountUSD,
+		EffectiveAt: effStr,
+		Note:        trimmedNote,
+		CreatedAt:   createdStr,
+	}, nil
+}
+
+func (s *ServerStore) ListUsageAdjustments(carpoolID, memberID int64, limit int) ([]UsageAdjustment, error) {
+	return s.ListUsageAdjustmentsContext(context.Background(), carpoolID, memberID, limit)
+}
+
+func (s *ServerStore) ListUsageAdjustmentsContext(ctx context.Context, carpoolID, memberID int64, limit int) ([]UsageAdjustment, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	var rows *sql.Rows
+	var err error
+	if memberID > 0 {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT ua.id, ua.carpool_id, ua.member_id, m.name, m.email, ua.pool, ua.amount_usd, ua.effective_at, ua.note, ua.created_at
+			FROM usage_adjustments ua
+			JOIN members m ON m.carpool_id = ua.carpool_id AND m.id = ua.member_id
+			WHERE ua.carpool_id = ? AND ua.member_id = ?
+			ORDER BY ua.effective_at DESC, ua.id DESC
+			LIMIT ?
+		`, carpoolID, memberID, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT ua.id, ua.carpool_id, ua.member_id, m.name, m.email, ua.pool, ua.amount_usd, ua.effective_at, ua.note, ua.created_at
+			FROM usage_adjustments ua
+			JOIN members m ON m.carpool_id = ua.carpool_id AND m.id = ua.member_id
+			WHERE ua.carpool_id = ?
+			ORDER BY ua.effective_at DESC, ua.id DESC
+			LIMIT ?
+		`, carpoolID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]UsageAdjustment, 0)
+	for rows.Next() {
+		var a UsageAdjustment
+		if err := rows.Scan(&a.ID, &a.CarpoolID, &a.MemberID, &a.MemberName, &a.MemberEmail, &a.Pool, &a.AmountUSD, &a.EffectiveAt, &a.Note, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *ServerStore) QueryUsageAdjustments(carpoolID int64, startUTC, endUTC time.Time) ([]UsageAdjustment, error) {
+	return s.QueryUsageAdjustmentsContext(context.Background(), carpoolID, startUTC, endUTC)
+}
+
+func (s *ServerStore) QueryUsageAdjustmentsContext(ctx context.Context, carpoolID int64, startUTC, endUTC time.Time) ([]UsageAdjustment, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, carpool_id, member_id, pool, amount_usd, effective_at, note, created_at
+		FROM usage_adjustments
+		WHERE carpool_id=? AND effective_at >= ? AND effective_at <= ?
+		ORDER BY effective_at ASC, id ASC
+	`, carpoolID, startUTC.UTC().Format(time.RFC3339), endUTC.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]UsageAdjustment, 0)
+	for rows.Next() {
+		var a UsageAdjustment
+		if err := rows.Scan(&a.ID, &a.CarpoolID, &a.MemberID, &a.Pool, &a.AmountUSD, &a.EffectiveAt, &a.Note, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *ServerStore) DeleteUsageAdjustment(carpoolID, id int64) error {
+	return s.DeleteUsageAdjustmentContext(context.Background(), carpoolID, id)
+}
+
+func (s *ServerStore) DeleteUsageAdjustmentContext(ctx context.Context, carpoolID, id int64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM usage_adjustments WHERE carpool_id=? AND id=?`, carpoolID, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrAdjustmentNotFound
+	}
+	return nil
 }
 
 // --- Model Pricing ---
