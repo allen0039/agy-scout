@@ -17,6 +17,7 @@ import {
   isValidEmail,
   maskEmail,
   maskToken,
+  normalizeCardDensity,
   normalizeCarpoolCode,
   normalizeDashboardPool,
   normalizeDashboardWindow,
@@ -36,9 +37,11 @@ import {
   type DashboardWindow,
   type DisplayMode,
   type FetchDashboardInput,
+  type MemberCardDensity,
   type OfficialQuotaWire,
   type PluginSettings,
   type SaveSettingsInput,
+  type SetCardDensityInput,
   type SetDisplayModeInput,
   type SyncOfficialQuotaResult,
   type WorkerStatusSnapshot
@@ -321,6 +324,9 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     let auth: CachedAuthRecord = emptyAuthRecord()
     let lastPersistedAuthJson = ''
     let lastPersistedPanelPrefsJson = ''
+    let latestQueuedPanelPrefsJson = ''
+    let panelPrefsIntentGen = 0
+    let panelPrefsWriteChain: Promise<void> = Promise.resolve()
     let connectionStatus: ConnectionState = 'unconfigured'
     let lastError = ''
     let lastScanAt = ''
@@ -336,6 +342,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     let dashboardWindow: DashboardWindow = '7d'
     let dashboardPool: DashboardPool = 'all'
     let dashboardDisplayMode: DisplayMode = 'remaining'
+    let dashboardCardDensity: MemberCardDensity = 'compact'
     let dashboardError = ''
 
     interface SyncCycleOptions {
@@ -381,16 +388,19 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
           dashboardWindow = normalizeDashboardWindow(prefs.window)
           dashboardPool = normalizeDashboardPool(prefs.pool)
           dashboardDisplayMode = normalizeDisplayMode(prefs.displayMode)
+          dashboardCardDensity = normalizeCardDensity(prefs.cardDensity)
         }
       } catch {
-        // 使用默认 7d / all / remaining
+        // 使用默认 7d / all / remaining / compact
       }
-      // 无论本地是否曾落盘偏好，都将初始默认值记为已持久化基线，避免默认 7d/all/remaining 自动轮询产生多余刷盘
+      // 无论本地是否曾落盘偏好，都将初始默认值记为已持久化基线，避免默认 7d/all/remaining/compact 自动轮询产生多余刷盘
       lastPersistedPanelPrefsJson = JSON.stringify({
         window: dashboardWindow,
         pool: dashboardPool,
-        displayMode: dashboardDisplayMode
+        displayMode: dashboardDisplayMode,
+        cardDensity: dashboardCardDensity
       })
+      latestQueuedPanelPrefsJson = lastPersistedPanelPrefsJson
 
       if (hasCompleteCoreSettings(settings)) {
         connectionStatus = auth.deviceToken ? 'connected' : 'connecting'
@@ -470,6 +480,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         dashboardWindow,
         dashboardPool,
         displayMode: dashboardDisplayMode,
+        cardDensity: dashboardCardDensity,
         dashboardError
       }
     }
@@ -500,19 +511,32 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     async function persistPanelPrefs(
       win: DashboardWindow,
       pool: DashboardPool,
-      displayMode: DisplayMode = dashboardDisplayMode
+      displayMode: DisplayMode = dashboardDisplayMode,
+      cardDensity: MemberCardDensity = dashboardCardDensity
     ): Promise<void> {
-      const payload = { window: win, pool, displayMode }
+      const payload = { window: win, pool, displayMode, cardDensity }
       const serialized = JSON.stringify(payload)
-      if (serialized === lastPersistedPanelPrefsJson) {
-        return
+      // 只与“最新排队意图”去重：否则 Detail 尚在写盘时回切 Compact 会被旧基线吞掉。
+      if (serialized === latestQueuedPanelPrefsJson) {
+        return panelPrefsWriteChain
       }
-      try {
-        await orca.storage.set(STORAGE_PANEL_PREFS_KEY, payload)
-        lastPersistedPanelPrefsJson = serialized
-      } catch {
-        // 忽略偏好持久化异常
-      }
+      latestQueuedPanelPrefsJson = serialized
+      const myGen = ++panelPrefsIntentGen
+      // 串行化写入：不同意图按调用顺序落盘；真正执行时再对照已持久化基线去重。
+      const queuedWrite = panelPrefsWriteChain.then(async () => {
+        if (serialized === lastPersistedPanelPrefsJson) return
+        try {
+          await orca.storage.set(STORAGE_PANEL_PREFS_KEY, payload)
+          lastPersistedPanelPrefsJson = serialized
+        } catch {
+          // 写入失败不推进基线；仅当该失败仍是最新排队意图时才回退，避免旧失败覆盖新意图
+          if (panelPrefsIntentGen === myGen) {
+            latestQueuedPanelPrefsJson = lastPersistedPanelPrefsJson
+          }
+        }
+      })
+      panelPrefsWriteChain = queuedWrite.catch(() => {})
+      return queuedWrite
     }
 
     async function updateStatusBar(): Promise<void> {
@@ -1305,6 +1329,21 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         const nextMode = normalizeDisplayMode(req.displayMode)
         dashboardDisplayMode = nextMode
         await persistPanelPrefs(dashboardWindow, dashboardPool, nextMode)
+        const snap = buildBroadcastSnapshot(buildSnapshot())
+        broadcastState()
+        return sanitizeForJsonRpc(snap) as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.setCardDensity', async (input) => {
+        const req =
+          input && typeof input === 'object' && !Array.isArray(input)
+            ? (input as unknown as Partial<SetCardDensityInput>)
+            : {}
+        const nextDensity = normalizeCardDensity(req.cardDensity)
+        dashboardCardDensity = nextDensity
+        await persistPanelPrefs(dashboardWindow, dashboardPool, dashboardDisplayMode, nextDensity)
         const snap = buildBroadcastSnapshot(buildSnapshot())
         broadcastState()
         return sanitizeForJsonRpc(snap) as unknown as JsonValue

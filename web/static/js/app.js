@@ -11,6 +11,10 @@
     activeTab: "dashboard",
     windowKey: "7d",
     displayMode: "remaining",
+    cardDensity: "compact",
+    expandedMemberIds: new Set(),
+    lastDashboardCache: null,
+    dashboardFetchSeq: 0,
     poolFilter: "all",
     themeMode: "auto",
     members: [],
@@ -103,6 +107,89 @@
     applyTheme(next);
   }
 
+  const CARD_DENSITY_STORAGE_KEY = "agy_scout_web_card_density";
+
+  function normalizeCardDensity(raw) {
+    return raw === "detail" ? "detail" : "compact";
+  }
+
+  function loadCardDensity() {
+    try {
+      return normalizeCardDensity(window.localStorage.getItem(CARD_DENSITY_STORAGE_KEY));
+    } catch (_) {
+      return "compact";
+    }
+  }
+
+  function saveCardDensity(density) {
+    const norm = normalizeCardDensity(density);
+    try { window.localStorage.setItem(CARD_DENSITY_STORAGE_KEY, norm); } catch (_) {}
+    return norm;
+  }
+
+  function syncCardDensityButtons() {
+    document.querySelectorAll("#card-density-tabs .seg-btn").forEach((btn) => {
+      const active = normalizeCardDensity(btn.dataset.cardDensity) === state.cardDensity;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+  }
+
+  /** 仅预警冒泡：保留 warn / critical 规则，隐藏所有 ok 规则。 */
+  function filterAlertRules(raw) {
+    const list = Array.isArray(raw) ? raw : [];
+    return list.filter((r) => r && (r.status === "warn" || r.status === "critical"));
+  }
+
+  const RULE_SHORT_NAMES = new Map([
+    ["Claude/GPT 自然日限", "日限"],
+    ["Claude/GPT 15分钟突增保护", "15m突增"],
+  ]);
+
+  function shortRuleName(name) {
+    const raw = String(name || "");
+    return RULE_SHORT_NAMES.get(raw) ?? raw;
+  }
+
+  /** 点击目标是否落在卡片内嵌交互元素上（此类点击不得触发展开）。 */
+  function isInteractiveTarget(target) {
+    if (!target || typeof target.closest !== "function") return false;
+    return Boolean(target.closest("button, a, input, select, textarea, label"));
+  }
+
+  /** 当前焦点所在成员卡 ID（仅卡片本身）。 */
+  function getFocusedMemberCardId() {
+    if (typeof document === "undefined") return null;
+    const el = document.activeElement;
+    if (!el || typeof el.getAttribute !== "function" || typeof el.matches !== "function") return null;
+    return el.matches("[data-member-card-id]") ? el.getAttribute("data-member-card-id") : null;
+  }
+
+  /** 重绘后若目标卡片仍可聚焦则恢复焦点，不滚动页面。 */
+  function restoreMemberCardFocus(id) {
+    if (!id || typeof document === "undefined") return;
+    const cards = document.querySelectorAll("#member-cards [data-member-card-id]");
+    for (const card of cards) {
+      if (card.getAttribute("data-member-card-id") === id && card.getAttribute("tabindex") === "0") {
+        try { card.focus({ preventScroll: true }); } catch (_) { try { card.focus(); } catch (_) {} }
+        return;
+      }
+    }
+  }
+
+  function toggleMemberCardExpand(rawId) {
+    if (state.switchingCarpool) return;
+    const cache = getUsableDashboardCache();
+    if (!cache) return;
+    const id = String(rawId ?? "");
+    if (!id) return;
+    if (state.cardDensity !== "compact") return;
+    if (state.expandedMemberIds.has(id)) state.expandedMemberIds.delete(id);
+    else state.expandedMemberIds.add(id);
+    const view = dashboardViewFromCache(cache);
+    if (!renderMemberCards(cache.data, id, view)) renderMemberCards(cache.data, null, view);
+  }
+
   function renderServerVersion(ver) {
     const raw = typeof ver === "string" ? ver.trim() : "";
     if (raw) {
@@ -126,7 +213,9 @@
   async function init() {
     state.themeMode = loadThemePreference();
     applyTheme(state.themeMode);
+    state.cardDensity = loadCardDensity();
     bindEvents();
+    syncCardDensityButtons();
     try {
       const me = await U.api("/api/auth/me");
       renderServerVersion(me && me.version);
@@ -176,6 +265,7 @@
   function beginAuthTransition() {
     state.authGeneration += 1;
     state.carpoolGeneration += 1;
+    invalidateDashboardCache();
     invalidateCodeOperations();
     state.switchingCarpool = false;
     state.rotatingCode = false;
@@ -198,6 +288,35 @@
 
   function isStaleToken(tok) {
     return tok.gen !== state.authGeneration || tok.cpGen !== state.carpoolGeneration;
+  }
+
+  function currentAuthKey() {
+    const role = state.auth ? (state.auth.is_owner ? "owner" : "viewer") : "anon";
+    return state.authGeneration + "|" + role;
+  }
+
+  function currentCarpoolId() {
+    return state.currentCarpool ? String(state.currentCarpool.id) : "";
+  }
+
+  /** 仅当缓存属于当前认证身份与当前车队时才可用于纯本地 UI 交互。 */
+  function getUsableDashboardCache() {
+    const cache = state.lastDashboardCache;
+    if (!cache) return null;
+    if (cache.authKey !== currentAuthKey()) return null;
+    if (String(cache.carpoolId) !== currentCarpoolId()) return null;
+    return cache;
+  }
+
+  /** 用缓存中实际展示的过滤条件重绘，避免与已显示卡片的数据口径不一致。 */
+  function dashboardViewFromCache(cache) {
+    return cache ? { poolFilter: cache.poolFilter, windowKey: cache.windowKey } : null;
+  }
+
+  /** 登录/登出/切车等身份变化时立即失效本地看板缓存并在途响应。 */
+  function invalidateDashboardCache() {
+    state.dashboardFetchSeq += 1;
+    state.lastDashboardCache = null;
   }
 
   function rotateFetchController() {
@@ -226,6 +345,7 @@
   function resetToDashboardState() {
     beginAuthTransition();
     state.activeTab = "dashboard";
+    state.expandedMemberIds.clear();
     state.members = [];
     state.pricing = [];
     state.rules = [];
@@ -377,6 +497,43 @@
       });
     });
 
+    const densityTabs = $("card-density-tabs");
+    if (densityTabs) {
+      densityTabs.addEventListener("click", (e) => {
+        if (state.switchingCarpool) return;
+        const cache = getUsableDashboardCache();
+        if (!cache) return;
+        const btn = e.target.closest("button[data-card-density]");
+        if (!btn) return;
+        const nextDensity = normalizeCardDensity(btn.dataset.cardDensity);
+        if (nextDensity === state.cardDensity) return;
+        state.cardDensity = saveCardDensity(nextDensity);
+        state.expandedMemberIds.clear();
+        syncCardDensityButtons();
+        renderMemberCards(cache.data, null, dashboardViewFromCache(cache));
+      });
+    }
+
+    const memberCardsBox = $("member-cards");
+    if (memberCardsBox) {
+      memberCardsBox.addEventListener("click", (e) => {
+        if (isInteractiveTarget(e.target)) return;
+        const card = e.target.closest("[data-card-toggle]");
+        if (!card) return;
+        toggleMemberCardExpand(card.dataset.cardToggle);
+      });
+      memberCardsBox.addEventListener("keydown", (e) => {
+        if (state.switchingCarpool) return;
+        if (!getUsableDashboardCache()) return;
+        if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+        if (isInteractiveTarget(e.target)) return;
+        const card = e.target.closest("[data-card-toggle]");
+        if (!card) return;
+        e.preventDefault();
+        toggleMemberCardExpand(card.dataset.cardToggle);
+      });
+    }
+
     $("pool-filter").addEventListener("change", (e) => {
       if (state.switchingCarpool) return;
       state.poolFilter = e.target.value;
@@ -400,10 +557,14 @@
       const id = Number(sel.value);
       if (!id) return;
       state.carpoolGeneration += 1;
+      state.expandedMemberIds.clear();
+      invalidateDashboardCache();
       invalidateCodeOperations();
       state.rotatingCode = false;
       state.deletingCarpool = false;
       state.switchingCarpool = true;
+      const cardsDuringSwitch = $("member-cards");
+      if (cardsDuringSwitch) cardsDuringSwitch.setAttribute("inert", "");
       state.tgFormHydratedCarpoolId = 0;
       resetTelegramFormFields();
       setTelegramFormDisabled(true);
@@ -450,6 +611,9 @@
         setControlsDisabled(false);
         if (!isStaleToken(tok)) {
           state.switchingCarpool = false;
+          state.expandedMemberIds.clear();
+          const cardsAfterSwitch = $("member-cards");
+          if (cardsAfterSwitch) cardsAfterSwitch.removeAttribute("inert");
           if (state.currentCarpool) sel.value = String(state.currentCarpool.id);
           renderCarpoolCodeBar(state.currentCarpool);
         }
@@ -512,6 +676,9 @@
   }
 
   async function loadDashboard(tok = currentTokens()) {
+    const seq = ++state.dashboardFetchSeq;
+    const authGen = state.authGeneration;
+    const carpoolGen = state.carpoolGeneration;
     let data;
     try {
       data = await scopedFetch(
@@ -523,11 +690,24 @@
       if (err && err.name === "AbortError") return;
       throw err;
     }
+    if (seq !== state.dashboardFetchSeq) return;
+    if (authGen !== state.authGeneration || carpoolGen !== state.carpoolGeneration) return;
     if (isStaleToken(tok)) return;
     if (state.currentCarpool && data.carpool && Number(data.carpool.id) !== Number(state.currentCarpool.id)) {
       return;
     }
     state.currentCarpool = data.carpool;
+    state.lastDashboardCache = {
+      authKey: currentAuthKey(),
+      carpoolId: currentCarpoolId(),
+      poolFilter: state.poolFilter,
+      windowKey: state.windowKey,
+      data,
+    };
+    renderDashboardData(data);
+  }
+
+  function renderDashboardData(data) {
     const planBadgeEl = $("plan-badge");
     if (planBadgeEl) {
       const pName = typeof data.plan_name === "string" ? data.plan_name.trim() : "";
@@ -748,22 +928,147 @@
       distBox.classList.add("hidden");
     }
 
-    // 3. Member Aurora Cards (2-col grid)
+    renderMemberCards(data);
+  }
+
+  /** 按缓存数据本地渲染成员卡；onlyCardId 存在时仅替换该单卡节点。 */
+  function renderMemberCards(data, onlyCardId = null, view = null) {
+    const members = data.members || [];
+    const pools = data.pools || [];
     const memBox = $("member-cards");
-    U.clear(memBox);
-    memBox.className = "members-aurora-grid";
-    if (members.length === 0) {
-      memBox.className = "";
-      memBox.appendChild(U.el("div", { class: "card" }, [
-        U.el("p", { class: "hint", text: "暂无成员数据。请让队友在 Go Agent / Orca / Magpie 插件填入拼车码与邮箱自动上车。" }),
-      ]));
-      return;
-    }
+    if (!memBox) return false;
+    if (!state.switchingCarpool) memBox.removeAttribute("inert");
+    const viewPoolFilter = view && typeof view.poolFilter === "string" ? view.poolFilter : state.poolFilter;
+    const viewWindowKey = view && typeof view.windowKey === "string" ? view.windowKey : state.windowKey;
+    const memberSpentForActivePool = (me) => {
+      if (viewPoolFilter === "gemini") return Number(me.gemini_spent_usd || 0);
+      if (viewPoolFilter === "claude_gpt") return Number(me.claude_spent_usd || 0);
+      return Number(me.total_spent_usd || 0);
+    };
+    const summedSpend = members.reduce((acc, me) => acc + memberSpentForActivePool(me), 0);
+    const GEM_SHADES = ["var(--gemini)", "var(--gemini-2)", "#0EA5E9", "#14B8A6"];
+    const CLA_SHADES = ["var(--claude)", "var(--claude-2)", "#F97316", "#EAB308"];
 
     const enabledCountForFallback = members.filter((me) => me.member && me.member.enabled).length;
     const defaultEvenBench = enabledCountForFallback > 0 ? (100 / enabledCountForFallback) : 0;
+    const isCompactMode = state.cardDensity === "compact";
+    const activePoolKeys = (q) => (q.pool === "claude_gpt" ? "claude_gpt" : "gemini");
+    const poolMetaFor = (key) => (pools || []).find((p) => p.pool === key) || null;
+    const quotaSource = (key) => {
+      const pm = poolMetaFor(key);
+      return pm && pm.cap_source === "calibrated" ? "实测" : "参考";
+    };
+    const quotaTone = (q, key) => {
+      const used = Number(q.used_pct || 0);
+      if (q.status === "critical" || used >= 95) return "over";
+      if (q.status === "warn" || used >= 75) return "warn";
+      return key === "claude_gpt" ? "claude" : "gemini";
+    };
+    const quotaDisplay = (q) => {
+      const isRem = state.displayMode === "remaining";
+      const usedPct = Number(q.used_pct || 0);
+      const remPct = Math.max(0, 100 - usedPct);
+      const barW = isRem ? (usedPct >= 100 ? 0 : Math.min(100, remPct)) : Math.min(100, Math.max(0, usedPct));
+      const valueText = isRem
+        ? usedPct >= 100
+          ? "超 +" + U.fmtPct(usedPct - 100)
+          : "剩 " + U.fmtPct(remPct)
+        : "用 " + U.fmtPct(usedPct);
+      return { isRem, usedPct, remPct, barW, valueText };
+    };
+    const buildTile = (q, key, useLetter) => {
+      const poolName = key === "claude_gpt" ? "Claude" : "Gemini";
+      const letter = key === "claude_gpt" ? "C" : "G";
+      const src = quotaSource(key);
+      const d = quotaDisplay(q);
+      const idleMuted = !d.isRem && d.usedPct <= 0.001;
+      const tone = idleMuted ? "muted" : quotaTone(q, key);
+      const title = poolName + " " + src + " · 已用 " + U.fmtUSD(q.spent_usd) + " / " + U.fmtUSD(q.cap_usd) + " (" + U.fmtPct(d.usedPct) + ")";
+      return U.el("div", { class: "mc-tile", title }, [
+        U.el("span", { class: "mc-tile-label", text: (useLetter ? letter : poolName) + " " + src }),
+        U.el("span", { class: "mc-tile-val mc-tone-" + tone, text: d.valueText }),
+        U.el("span", { class: "mc-tile-track" }, [
+          U.el("span", { class: "mc-tile-fill mc-fill-" + tone, style: "display:block;width:" + d.barW + "%" }),
+        ]),
+      ]);
+    };
+    const buildShareTile = (teamSharePct, benchPct) => {
+      const width = Math.max(0, Math.min(100, Number(teamSharePct || 0)));
+      return U.el("div", {
+        class: "mc-tile",
+        title: "占全队 " + U.fmtPct(teamSharePct) + " · 均摊基准 " + U.fmtPct(benchPct),
+      }, [
+        U.el("span", { class: "mc-tile-label", text: "占全队" }),
+        U.el("span", { class: "mc-tile-val mc-tone-accent", text: U.fmtPct(teamSharePct) }),
+        U.el("span", { class: "mc-tile-track" }, [
+          U.el("span", { class: "mc-tile-fill mc-fill-accent", style: "display:block;width:" + width + "%" }),
+          benchPct > 0 ? U.el("span", { class: "mc-tile-tick", style: "left:" + Math.min(100, benchPct) + "%" }) : null,
+        ]),
+      ]);
+    };
+    const buildDetailRow = (q, key, useLetter) => {
+      const poolName = key === "claude_gpt" ? "Claude" : "Gemini";
+      const letter = key === "claude_gpt" ? "C" : "G";
+      const src = quotaSource(key);
+      const d = quotaDisplay(q);
+      const idleMuted = !d.isRem && d.usedPct <= 0.001;
+      const tone = idleMuted ? "muted" : quotaTone(q, key);
+      const fillCls = idleMuted ? "muted" : tone === "over" ? "critical" : tone === "warn" ? "warn" : (key === "claude_gpt" ? "claude_gpt" : "gemini");
+      const pctText = U.fmtPct(d.isRem ? d.remPct : d.usedPct);
+      const spent = Number(q.spent_usd || 0);
+      const cap = Number(q.cap_usd || 0);
+      const capText = d.isRem
+        ? d.usedPct >= 100
+          ? "超 " + U.fmtUSD(Math.max(0, spent - cap))
+          : "剩 " + U.fmtUSD(Math.max(0, cap - spent))
+        : U.fmtUSD(spent) + " / " + U.fmtUSD(cap);
+      const title = poolName + " " + src + " · 已用 " + U.fmtUSD(spent) + " / " + U.fmtUSD(cap) + " (" + U.fmtPct(d.usedPct) + ")";
+      return U.el("div", { class: "mbar-row", title }, [
+        U.el("span", { class: "mbar-label", text: (useLetter ? letter : poolName) + " " + src }),
+        U.el("div", { class: "mbar-track" }, [
+          U.el("div", { class: "mbar-fill " + fillCls, style: "width:" + d.barW.toFixed(1) + "%" }),
+        ]),
+        U.el("span", { class: "mbar-val" }, [
+          U.el("span", { class: "mbar-pct mc-tone-" + tone, text: pctText }),
+          U.el("span", { class: "mbar-cap", text: capText }),
+        ]),
+      ]);
+    };
+    const buildShareRow = (teamSharePct, benchPct) => {
+      const tickLeft = Math.max(0, Math.min(100, benchPct));
+      return U.el("div", {
+        class: "mbar-row",
+        title: "占全队 " + U.fmtPct(teamSharePct) + " · 均摊基准 " + U.fmtPct(benchPct),
+      }, [
+        U.el("span", { class: "mbar-label", text: "占全队" }),
+        U.el("div", { class: "mbar-track" }, [
+          U.el("div", { class: "mbar-fill indigo", style: "width:" + Math.max(0, Math.min(100, teamSharePct)).toFixed(1) + "%" }),
+          benchPct > 0 ? U.el("div", { class: "mbar-tick", style: "left:" + tickLeft.toFixed(1) + "%", title: "均摊基准 " + U.fmtPct(benchPct) }) : null,
+        ]),
+        U.el("span", { class: "mbar-val" }, [
+          U.el("span", { class: "mbar-pct mc-tone-accent", text: U.fmtPct(teamSharePct) }),
+          U.el("span", { class: "mbar-cap", text: "均 " + Math.round(benchPct) + "%" }),
+        ]),
+      ]);
+    };
+    const buildAlerts = (alertRules, detailed) => {
+      if (!alertRules.length) return null;
+      const pills = alertRules.map((rs) => {
+        const st = rs.status === "critical" ? "critical" : "warn";
+        const name = detailed ? String(rs.name || "") : shortRuleName(rs.name);
+        const val = detailed
+          ? U.fmtPct(rs.used_pct) + " / " + U.fmtPct(rs.limit_pct)
+          : Math.round(Number(rs.used_pct || 0)) + "%/" + Math.round(Number(rs.limit_pct || 0)) + "%";
+        return U.el("span", {
+          class: "mc-alert-pill is-" + st,
+          title: String(rs.name || "") + "：" + U.fmtPct(rs.used_pct) + " / " + U.fmtPct(rs.limit_pct) + " · " + U.fmtUSD(rs.spent_usd) + " / " + U.fmtUSD(rs.base_usd),
+          text: "⚠ " + name + " " + val,
+        });
+      });
+      return U.el("div", { class: detailed ? "mc-pills-foot" : "mc-alerts" }, pills);
+    };
 
-    for (const me of members) {
+    function buildCard(me) {
       const m = me.member;
       const spent = memberSpentForActivePool(me);
       const teamSharePct = summedSpend > 0 ? ((spent / summedSpend) * 100) : 0;
@@ -771,11 +1076,12 @@
       const delta = summedSpend > 0 && benchPct > 0 ? (teamSharePct - benchPct) : 0;
 
       const quotas = (me.quotas || []).filter((q) => {
-        if (q.window_key !== state.windowKey) return false;
-        if (state.poolFilter !== "all" && q.pool !== state.poolFilter) return false;
+        if (q.window_key !== viewWindowKey) return false;
+        if (viewPoolFilter !== "all" && q.pool !== viewPoolFilter) return false;
         return true;
       });
       const rules = me.rule_statuses || [];
+      const alertRules = filterAlertRules(rules);
       let cardSeverity = "ok";
       if (quotas.some((q) => q.status === "critical") || rules.some((r) => r.status === "critical")) {
         cardSeverity = "critical";
@@ -783,37 +1089,102 @@
         cardSeverity = "warn";
       }
 
+      const memberId = String(m.id ?? "");
+      const expanded = state.expandedMemberIds.has(memberId);
+      const isDetail = !isCompactMode || expanded;
+      const isDual = viewPoolFilter === "all" && quotas.some((q) => q.pool === "gemini") && quotas.some((q) => q.pool === "claude_gpt");
+      const interactiveAttrs = isCompactMode
+        ? {
+            "data-card-toggle": memberId,
+            role: "button",
+            tabindex: "0",
+            "aria-expanded": isDetail ? "true" : "false",
+            title: isDetail ? "点击收起为精简视图" : "点击单独展开详细视图",
+          }
+        : {};
+      const chev = isCompactMode ? U.el("span", { class: "mc-chev", text: isDetail ? "▾" : "▸" }) : null;
+
       const hbStatus = me.heartbeat_status || (me.online ? "online" : (m.last_heartbeat_at ? "offline_warn" : "never"));
       const hbTitleMap = { online: "在线（10m 内有心跳）", recent: "近期在线（60m 内）", offline_warn: "离线超过 1 小时", never: "从未上报心跳" };
-      const matchMap = { matched: ["已匹配", "pill ok"], mismatched: ["未匹配", "pill warn"], unidentified: ["未校验", "pill"] };
-      const matchInfo = matchMap[m.account_match_status] || null;
+      const roleChip = (m.role === "admin" || m.role === "captain") ? U.el("span", { class: "pill", text: "管理员" }) : null;
+      const selfChip = me.is_self ? U.el("span", { class: "pill indigo", text: "我" }) : null;
+      const calibChip = Math.abs(Number(me.manual_adjustment_usd || 0)) >= 0.005
+        ? U.el("span", {
+            class: "pill indigo",
+            text: "含校准 " + (Number(me.manual_adjustment_usd) >= 0 ? "+" : "-") + U.fmtUSD(Math.abs(Number(me.manual_adjustment_usd))),
+            title: "当前窗口包含站长手动校准金额，切换周期后自动过期",
+          })
+        : null;
+      const adjustBtn = (state.auth && state.auth.is_owner)
+        ? U.el("button", {
+            type: "button",
+            class: "pill pill-action",
+            text: "校准用量",
+            title: "手动写入现有用量或增减校准金额",
+            onclick: () => openUsageAdjustModal(m),
+          })
+        : null;
 
+      if (!isDetail) {
+        const left = [
+          U.el("span", { class: "status-dot " + hbStatus, title: hbTitleMap[hbStatus] || hbStatus }),
+          U.el("span", { class: "mcard-name", text: m.name }),
+          selfChip,
+          roleChip,
+          calibChip,
+          adjustBtn,
+          isDual ? U.el("span", { class: "mc-share", text: "占 " + U.fmtPct(teamSharePct) }) : null,
+        ];
+        const tiles = [];
+        if (isDual) {
+          tiles.push(buildTile(quotas.find((q) => q.pool === "gemini"), "gemini", true));
+          tiles.push(buildTile(quotas.find((q) => q.pool === "claude_gpt"), "claude_gpt", true));
+        } else {
+          const active = quotas[0];
+          if (active) {
+            const key = activePoolKeys(active);
+            tiles.push(buildTile(active, key, false));
+          } else {
+            tiles.push(U.el("div", { class: "mc-tile" }, [
+              U.el("span", { class: "mc-tile-label", text: "额度" }),
+              U.el("span", { class: "mc-tile-val mc-tone-muted", text: "—" }),
+              U.el("span", { class: "mc-tile-track" }, []),
+            ]));
+          }
+          tiles.push(buildShareTile(teamSharePct, benchPct));
+        }
+        const compactChildren = [
+          U.el("div", { class: "mc-top" }, [
+            U.el("div", { class: "mc-left" }, left),
+            U.el("div", { class: "mc-right" }, [
+              U.el("span", { class: "mcard-spend", text: U.fmtUSD(spent) }),
+              chev,
+            ]),
+          ]),
+          U.el("div", { class: "mc-tiles" }, tiles),
+          buildAlerts(alertRules, false),
+        ];
+        return U.el("article", {
+          id: "member-card-" + m.id,
+          "data-member-card-id": memberId,
+          class: "card member-aurora-card mc-compact is-" + cardSeverity + (me.is_self ? " is-self" : "") + (isCompactMode ? " is-clickable" : ""),
+          ...interactiveAttrs,
+        }, compactChildren);
+      }
+
+      // Detail (A style): full identity chips + email/OS subtitle
       const titleChips = [
         U.el("span", { class: "status-dot " + hbStatus, title: hbTitleMap[hbStatus] || hbStatus }),
         U.el("span", { class: "mcard-name", text: m.name }),
       ];
       if (me.is_self) titleChips.push(U.el("span", { class: "pill indigo", text: "我" }));
-      if (m.role === "admin") titleChips.push(U.el("span", { class: "pill", text: "管理员" }));
+      if (m.role === "admin" || m.role === "captain") titleChips.push(U.el("span", { class: "pill", text: "管理员" }));
+      const matchMap = { matched: ["已匹配", "pill ok"], mismatched: ["未匹配", "pill warn"], unidentified: ["未校验", "pill"] };
+      const matchInfo = matchMap[m.account_match_status] || null;
       if (matchInfo) titleChips.push(U.el("span", { class: matchInfo[1], text: matchInfo[0] }));
       titleChips.push(U.el("span", { class: "pill", text: (m.device_count || 0) + " 台" }));
-      if (Math.abs(Number(me.manual_adjustment_usd || 0)) >= 0.005) {
-        const adjVal = Number(me.manual_adjustment_usd);
-        const signedAdj = (adjVal >= 0 ? "+" : "-") + U.fmtUSD(Math.abs(adjVal));
-        titleChips.push(U.el("span", {
-          class: "pill indigo",
-          text: "含校准 " + signedAdj,
-          title: "当前窗口包含站长手动校准金额，切换周期后自动过期",
-        }));
-      }
-      if (state.auth && state.auth.is_owner) {
-        titleChips.push(U.el("button", {
-          type: "button",
-          class: "pill pill-action",
-          text: "校准用量",
-          title: "手动写入现有用量或增减校准金额",
-          onclick: () => openUsageAdjustModal(m),
-        }));
-      }
+      if (calibChip) titleChips.push(calibChip);
+      if (adjustBtn) titleChips.push(adjustBtn);
 
       const subParts = [m.email];
       if (m.agent_os) subParts.push(m.agent_os);
@@ -837,43 +1208,15 @@
         }
       }
 
-      // Stacked 3-col bars
       const barRows = [];
-      for (const q of quotas) {
-        const displayVal = state.displayMode === "remaining" ? Math.max(0, 100 - Number(q.used_pct || 0)) : Number(q.used_pct || 0);
-        const fillWidth = Math.max(0, Math.min(100, displayVal));
-        const fillCls = q.status === "critical" ? "critical" : (q.status === "warn" ? "warn" : (q.pool === "claude_gpt" ? "claude_gpt" : "gemini"));
-        const shortLabel = (q.pool === "claude_gpt" ? "C " : "G ") + q.window_key;
-        const valText = (state.displayMode === "remaining" ? "剩 " : "用 ") + U.fmtPct(displayVal);
-        barRows.push(U.el("div", {
-          class: "mbar-row",
-          title: (q.pool === "claude_gpt" ? "Claude & GPT " : "Gemini ") + q.window_key + " · " + U.fmtUSD(q.spent_usd) + " / " + U.fmtUSD(q.cap_usd) + " · 份额 " + U.fmtPct(q.quota_pct),
-        }, [
-          U.el("span", { class: "mbar-label", text: shortLabel }),
-          U.el("div", { class: "mbar-track" }, [
-            U.el("div", { class: "mbar-fill " + fillCls, style: "width:" + fillWidth.toFixed(1) + "%" }),
-          ]),
-          U.el("span", { class: "mbar-val", text: valText }),
-        ]));
+      if (isDual) {
+        barRows.push(buildDetailRow(quotas.find((q) => q.pool === "gemini"), "gemini", true));
+        barRows.push(buildDetailRow(quotas.find((q) => q.pool === "claude_gpt"), "claude_gpt", true));
+      } else if (quotas[0]) {
+        barRows.push(buildDetailRow(quotas[0], activePoolKeys(quotas[0]), false));
       }
+      barRows.push(buildShareRow(teamSharePct, benchPct));
 
-      // 占全队 Indigo bar with benchmark tick
-      const tickLeft = Math.max(0, Math.min(100, benchPct));
-      barRows.push(U.el("div", {
-        class: "mbar-row",
-        title: "占全队 " + U.fmtPct(teamSharePct) + " · 均摊基准 " + U.fmtPct(benchPct),
-      }, [
-        U.el("span", { class: "mbar-label", text: "占全队" }),
-        U.el("div", { class: "mbar-track" }, [
-          U.el("div", { class: "mbar-fill indigo", style: "width:" + Math.max(0, Math.min(100, teamSharePct)).toFixed(1) + "%" }),
-          benchPct > 0
-            ? U.el("div", { class: "mbar-tick", style: "left:" + tickLeft.toFixed(1) + "%", title: "均摊基准 " + U.fmtPct(benchPct) })
-            : null,
-        ]),
-        U.el("span", { class: "mbar-val", text: U.fmtPct(teamSharePct) }),
-      ]));
-
-      // Proportional model spend strip + inline mono legend
       const models = (me.top_models || []).slice(0, 6);
       const modelTotal = models.reduce((acc, md) => acc + Number(md.spent_usd || 0), 0);
       let modelNode;
@@ -906,7 +1249,6 @@
         modelNode = U.el("div", { class: "hint", text: "当前窗口暂无模型消耗明细" });
       }
 
-      // 4-item inline Token strip
       const tokenNode = U.el("div", { class: "token-strip" }, [
         U.el("div", { class: "token-item" }, [
           U.el("span", { class: "token-label", text: "入" }),
@@ -935,33 +1277,54 @@
           U.el("div", { class: "mcard-head-right" }, [
             U.el("span", { class: "mcard-spend", text: U.fmtUSD(spent) }),
             U.el("span", { class: verdictCls, text: verdictText }),
+            chev,
           ]),
         ]),
         U.el("div", { class: "mcard-bars" }, barRows),
         modelNode,
         tokenNode,
+        buildAlerts(alertRules, true),
       ];
 
-      if (rules.length > 0) {
-        const gItems = rules.map((rs) => {
-          const rStatus = rs.status === "critical" ? "critical" : (rs.status === "warn" ? "warn" : "ok");
-          return U.el("div", {
-            class: "guardrail-item is-" + rStatus,
-            title: rs.name + "：" + U.fmtUSD(rs.spent_usd) + " / " + U.fmtUSD(rs.base_usd),
-          }, [
-            U.el("span", { class: "status-dot " + rStatus }),
-            U.el("span", { text: rs.name }),
-            U.el("span", { class: "guardrail-pct", text: U.fmtPct(rs.used_pct) + " / " + U.fmtPct(rs.limit_pct) }),
-          ]);
-        });
-        cardChildren.push(U.el("div", { class: "guardrail-footer" }, gItems));
-      }
-
-      memBox.appendChild(U.el("article", {
+      return U.el("article", {
         id: "member-card-" + m.id,
-        class: "card member-aurora-card is-" + cardSeverity,
-      }, cardChildren));
+        "data-member-card-id": memberId,
+        class: "card member-aurora-card mc-detail is-" + cardSeverity + (me.is_self ? " is-self" : "") + (isCompactMode ? " is-clickable" : ""),
+        ...interactiveAttrs,
+      }, cardChildren);
     }
+    if (onlyCardId !== null) {
+      const wantedId = String(onlyCardId);
+      let target = null;
+      const existingCards = memBox.querySelectorAll("[data-member-card-id]");
+      for (const card of existingCards) {
+        if (card.getAttribute("data-member-card-id") === wantedId) { target = card; break; }
+      }
+      const targetMember = members.find((me) => String((me.member && me.member.id) ?? "") === wantedId);
+      if (target && targetMember) {
+        const wasFocused = typeof document !== "undefined" && document.activeElement === target;
+        const next = buildCard(targetMember);
+        target.replaceWith(next);
+        if (wasFocused && next.getAttribute("tabindex") === "0") {
+          try { next.focus({ preventScroll: true }); } catch (_) { try { next.focus(); } catch (_) {} }
+        }
+        return true;
+      }
+    }
+
+    const focusId = getFocusedMemberCardId();
+    U.clear(memBox);
+    memBox.className = "members-aurora-grid";
+    if (members.length === 0) {
+      memBox.className = "";
+      memBox.appendChild(U.el("div", { class: "card" }, [
+        U.el("p", { class: "hint", text: "暂无成员数据。请让队友在 Go Agent / Orca / Magpie 插件填入拼车码与邮箱自动上车。" }),
+      ]));
+      return true;
+    }
+    for (const me of members) memBox.appendChild(buildCard(me));
+    restoreMemberCardFocus(focusId);
+    return true;
   }
 
   function openManualOfficialModal() {

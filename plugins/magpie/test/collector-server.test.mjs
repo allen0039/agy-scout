@@ -1372,29 +1372,39 @@ test('Magpie 成员卡片双比例口径：已校准优先显示实测均摊与�
   assert.equal(qCal.effectiveUsedPct, 44.32);
   assert.equal(qCal.status, 'ok');
 
+  // 默认精简态：个人实测指标块 + 占全队基准
   const htmlCal = helpers.renderMemberCard(calMember, 'used');
-  assert.ok(htmlCal.includes('实测均摊 ≈ $381.63'), '应主显实测均摊金额');
-  assert.ok(htmlCal.includes('参考 $612.50'), '应附注静态参考金额');
-  assert.ok(htmlCal.includes('个人实测额度进度'), '已用模式应标明个人实测额度进度');
-  assert.ok(htmlCal.includes('44.3%'), '已用模式应显示 effective_used_pct');
+  assert.ok(htmlCal.includes('mc-compact'), '默认应为精简卡片');
+  assert.ok(htmlCal.includes('个人实测'), '已用模式应标明个人实测指标块');
+  assert.ok(htmlCal.includes('用 44.3%'), '已用模式应显示 effective_used_pct');
   assert.ok(htmlCal.includes('34.8%'), '应显示占全队比例');
-  assert.ok(htmlCal.includes('fill-ok'), '<75% 应使用绿色 fill-ok');
-  assert.ok(htmlCal.includes('benchmark-line'), '占全队条应带均摊竖线');
+  assert.ok(htmlCal.includes('mc-tone-gemini'), '<75% 已校准应使用 Gemini 正常色调');
+  assert.ok(htmlCal.includes('mc-tile-tick'), '占全队指标块应带均摊基准竖线');
+  assert.ok(htmlCal.includes('data-card-toggle="1"'), '精简态应带整卡展开交互');
 
-  // 1.5 默认「剩余」模式：个人额度条满条往下掉（55.7%），占全队比例（34.8%）不受切换影响
+  // 1.5 默认「剩余」模式：个人额度满条往下掉（55.7%），占全队比例（34.8%）不受切换影响
   const htmlCalRem = helpers.renderMemberCard(calMember);
-  assert.ok(htmlCalRem.includes('个人实测剩余额度'), '默认剩余模式应标明个人实测剩余额度');
+  assert.ok(htmlCalRem.includes('个人实测'), '默认剩余模式应标明个人实测');
   assert.ok(htmlCalRem.includes('剩 55.7%'), '剩余模式应显示 100 - 44.32 = 55.7%');
   assert.ok(htmlCalRem.includes('34.8%'), '占全队消耗比例不受剩余/已用切换影响');
 
+  // 1.6 详细态：实测均摊主显 + 参考对照，并保留对齐行与占全队
+  const htmlCalDetail = helpers.renderMemberCard(calMember, 'used', 'all', '7d', 'detail');
+  assert.ok(htmlCalDetail.includes('mc-detail') && htmlCalDetail.includes('mc-hrow'), '详细态应渲染对齐三列行');
+  assert.ok(htmlCalDetail.includes('实测均摊 ≈ $381.63'), '应主显实测均摊金额');
+  assert.ok(htmlCalDetail.includes('参考 $612.50'), '应附注静态参考金额');
+  assert.ok(htmlCalDetail.includes('个人实测'), '已用模式应标明个人实测额度');
+  assert.ok(htmlCalDetail.includes('占全队') && htmlCalDetail.includes('benchmark-line'), '占全队行应带均摊竖线');
+  assert.ok(!htmlCalDetail.includes('data-card-toggle'), '全局详细态不应显示单卡展开交互');
+
   // 2. 警戒区间 (75~95% -> warn)、超额区间 (>=95% -> over) 及 >=100% 超额标注
   const htmlWarn = helpers.renderMemberCard({ ...calMember, effective_used_pct: 82.0, quota_status: 'warn' }, 'used');
-  assert.ok(htmlWarn.includes('fill-warn'), '75~95% 应使用橙色 fill-warn');
+  assert.ok(htmlWarn.includes('mc-tone-warn'), '75~95% 应使用橙色告警色调');
   const htmlOver = helpers.renderMemberCard({ ...calMember, effective_used_pct: 96.5, quota_status: 'over' }, 'used');
-  assert.ok(htmlOver.includes('fill-danger'), '>=95% 应使用红色 fill-danger');
+  assert.ok(htmlOver.includes('mc-tone-over'), '>=95% 应使用红色危险色调');
   const htmlExceededRem = helpers.renderMemberCard({ ...calMember, cost_usd: 450, effective_used_pct: 117.9, quota_status: 'over' }, 'remaining');
-  assert.ok(htmlExceededRem.includes('已超额 +17.9%'), '超额时剩余模式应明确标注超额百分比');
-  assert.ok(htmlExceededRem.includes('width: 0%'), '超额时剩余模式进度条宽度应归零');
+  assert.ok(htmlExceededRem.includes('超 +17.9%'), '超额时剩余模式应明确标注超额百分比');
+  assert.ok(htmlExceededRem.includes('width:0%') || htmlExceededRem.includes('width: 0%'), '超额时剩余模式进度条宽度应归零');
 
   // 3. 未校准：回退静态参考 $612.50
   const htmlRef = helpers.renderMemberCard({
@@ -1403,8 +1413,15 @@ test('Magpie 成员卡片双比例口径：已校准优先显示实测均摊与�
     effective_cap_source: 'reference',
     effective_used_pct: 27.61,
   }, 'used');
-  assert.ok(htmlRef.includes('参考均摊 $612.50'));
-  assert.ok(htmlRef.includes('个人参考额度进度'));
+  assert.ok(htmlRef.includes('个人参考'), '未校准应标注个人参考指标块');
+  const htmlRefDetail = helpers.renderMemberCard({
+    ...calMember,
+    effective_cap_usd: 612.5,
+    effective_cap_source: 'reference',
+    effective_used_pct: 27.61,
+  }, 'used', 'all', '7d', 'detail');
+  assert.ok(htmlRefDetail.includes('参考均摊 $612.50'));
+  assert.ok(htmlRefDetail.includes('个人参考'));
 
   // 3.5 共享池展示模式（剩余/已用）计算与持久化（含受限沙盒 SecurityError 回退）
   const memMap = new Map();
@@ -1809,16 +1826,25 @@ test('双池独立展示与校准状态透传（7d + all + remaining 实测场�
   assert.equal(mGem.reference_cap_usd, 2400);
   assert.ok(Math.abs(mGem.effective_used_pct - 30.0) < 0.05);
 
-  // 3. renderMemberCard with default state (pool='all', window='7d', displayMode='remaining')
+  // 3. renderMemberCard 精简态（pool='all', window='7d', displayMode='remaining'）
   const cardHtml = helpers.renderMemberCard(mAll, 'remaining');
-  assert.ok(cardHtml.includes('Gemini 实测剩余额度'), 'expected Gemini 实测剩余额度 in card HTML');
-  assert.ok(cardHtml.includes('70.0%'), 'expected 70.0% in card HTML');
-  assert.ok(cardHtml.includes('Claude 参考剩余额度'), 'expected Claude 参考剩余额度 in card HTML');
-  assert.ok(cardHtml.includes('100.0%'), 'expected 100.0% in card HTML');
-  assert.ok(cardHtml.includes('G 实测≈') && cardHtml.includes('C 参'), 'expected G 实测≈ and C 参 in card HTML');
+  assert.ok(cardHtml.includes('mc-compact'), '默认应为精简卡片');
+  assert.ok(cardHtml.includes('G 实测') && cardHtml.includes('C 参考'), 'expected symmetric G 实测 / C 参考 tiles');
+  assert.ok(cardHtml.includes('剩 70.0%'), 'expected 70.0% in compact tile');
+  assert.ok(cardHtml.includes('剩 100.0%'), 'expected 100.0% in compact tile');
+  assert.ok(cardHtml.includes('占 100.0%'), 'expected dual 占 全队 share in compact header');
+  assert.ok(cardHtml.includes(`id="member-card-1"`), 'distribution chip jump 依赖的卡片 id 必须保留');
   assert.ok(!cardHtml.includes('3P'), 'must NOT contain 3P in card HTML');
   assert.ok(!cardHtml.includes('74.0%'), 'must NOT contain mixed 74.0%');
   assert.ok(!cardHtml.includes('$377'), 'must NOT contain mixed $377');
+
+  // 3.5 renderMemberCard 详细态：对齐三列行 + used 模式对称 spent/cap
+  const detailCard = helpers.renderMemberCard(mAll, 'used', 'all', '7d', 'detail');
+  assert.ok(detailCard.includes('mc-detail') && detailCard.includes('mc-hrow'), '详细态应渲染对齐行');
+  assert.ok(detailCard.includes('$98.00 / $326.67') && detailCard.includes('$0.00 / $50.00'), '详细态应展示对称 G/C spent/cap');
+  assert.ok(detailCard.includes('占全队') && detailCard.includes('均 100%'), '详细态应展示占全队与均摊附注');
+  assert.ok(detailCard.includes(`id="member-card-1"`), 'detail 态亦保留卡片 id');
+  assert.ok(!detailCard.includes('74.0%') && !detailCard.includes('$377'), '详细态亦不得混算');
 
   // 4. cap_usd: 0 边界兜底：无 NaN/Infinity，且回退 q.used_pct
   const zeroCapFixture = {
@@ -2351,4 +2377,203 @@ test('Magpie 断连竞态：信号合成、延迟返回的 bind-token/status/pre
   assert.equal(els.get('tg-pref-alerts').checked, true, 'late prefs must not flip notify_alerts to false');
   assert.equal(els.get('tg-pref-digest').checked, true, 'late prefs must not flip notify_digest to false');
   assert.equal(els.get('tg-pref-pool-low').checked, true, 'late prefs must not flip notify_pool_low to false');
+});
+
+test('Magpie 卡片密度：normalize/load/save 与受限沙盒 SecurityError 回退', () => {
+  const appSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page/app.js'),
+    'utf8',
+  );
+  const sandbox = {
+    URL, URLSearchParams, console, setTimeout, clearTimeout, setInterval, clearInterval, Buffer, TextDecoder, globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+  assert.equal(helpers.CARD_DENSITY_STORAGE_KEY, 'agy_scout_magpie_card_density');
+  assert.equal(helpers.normalizeCardDensity(undefined), 'compact');
+  assert.equal(helpers.normalizeCardDensity(null), 'compact');
+  assert.equal(helpers.normalizeCardDensity('compact'), 'compact');
+  assert.equal(helpers.normalizeCardDensity('detail'), 'detail');
+  assert.equal(helpers.normalizeCardDensity('DETAIL'), 'compact');
+
+  const memMap = new Map();
+  const fakeStorage = {
+    getItem: (k) => (memMap.has(k) ? memMap.get(k) : null),
+    setItem: (k, v) => { memMap.set(k, String(v)); },
+  };
+  assert.equal(helpers.loadCardDensity(fakeStorage), 'compact');
+  assert.equal(helpers.saveCardDensity('detail', fakeStorage), 'detail');
+  assert.equal(fakeStorage.getItem('agy_scout_magpie_card_density'), 'detail');
+  assert.equal(helpers.loadCardDensity(fakeStorage), 'detail');
+
+  const throwingStorage = {
+    getItem: () => { throw new Error('SecurityError'); },
+    setItem: () => { throw new Error('SecurityError'); },
+  };
+  assert.equal(helpers.loadCardDensity(throwingStorage), 'compact', 'SecurityError 时安全回退精简');
+  assert.equal(helpers.saveCardDensity('detail', throwingStorage), 'detail', '写入失败仍返回内存态值');
+});
+
+test('Magpie 仅预警冒泡过滤、短名映射与详细/精简规则胶囊渲染', () => {
+  const appSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page/app.js'),
+    'utf8',
+  );
+  const sandbox = {
+    URL, URLSearchParams, console, setTimeout, clearTimeout, setInterval, clearInterval, Buffer, TextDecoder, globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+
+  const filtered = helpers.filterAlertRules([
+    { name: 'Claude/GPT 自然日限', status: 'ok', used_pct: 0, limit_pct: 35 },
+    { name: 'Claude/GPT 自然日限', status: 'warn', used_pct: 31, limit_pct: 35, spent_usd: 10, base_usd: 50 },
+    { name: 'Claude/GPT 15分钟突增保护', status: 'critical', used_pct: 28, limit_pct: 25, spent_usd: 6, base_usd: 10 },
+  ]);
+  assert.equal(filtered.length, 2, 'ok 规则必须被隐藏');
+  assert.equal(helpers.shortRuleName('Claude/GPT 自然日限'), '日限');
+  assert.equal(helpers.shortRuleName('Claude/GPT 15分钟突增保护'), '15m突增');
+  assert.equal(helpers.shortRuleName('自定义规则'), '自定义规则');
+
+  const member = {
+    id: 42,
+    name: 'Alice',
+    is_self: true,
+    role: 'member',
+    device_count: 1,
+    share_pct: 25,
+    cost_usd: 100,
+    team_share_pct: 30,
+    effective_cap_usd: 500,
+    effective_cap_source: 'calibrated',
+    effective_used_pct: 20,
+    reference_cap_usd: 600,
+    quota_status: 'ok',
+    heartbeat_status: 'online',
+    account_match_status: 'matched',
+    input_tokens: 1, cache_read_tokens: 2, output_tokens: 3, cache_hit_rate: 50, event_count: 5,
+    models: [],
+    rule_statuses: [
+      { name: 'Claude/GPT 自然日限', status: 'ok', used_pct: 0, limit_pct: 35, spent_usd: 0, base_usd: 50 },
+      { name: 'Claude/GPT 自然日限', status: 'warn', used_pct: 31, limit_pct: 35, spent_usd: 10, base_usd: 50 },
+    ],
+  };
+
+  const compact = helpers.renderMemberCard(member, 'used', 'all', '7d', 'compact');
+  assert.ok(compact.includes('⚠ 日限 31%/35%'), '精简态应渲染短名胶囊');
+  assert.ok(!compact.includes('15分钟突增') && !compact.includes('0.0% / 35.0%'), 'ok 规则不得出现');
+  assert.ok(!compact.includes('member-rules') && !compact.includes('member-rule-row'), '不得渲染规则进度条墙');
+  assert.ok(compact.includes('member-card-42'), '卡片 id 必须保留供分布芯片跳转');
+
+  const detail = helpers.renderMemberCard(member, 'used', 'all', '7d', 'detail');
+  assert.ok(detail.includes('⚠ Claude/GPT 自然日限'), '详细态应渲染全名胶囊');
+  assert.ok(detail.includes('mc-pills-foot'), '详细态胶囊应位于底部细条');
+  assert.ok(!detail.includes('member-rule-row'), '详细态同样不得渲染规则进度条');
+});
+
+test('Magpie 单卡展开交互守卫与展开/收起渲染', () => {
+  const appSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page/app.js'),
+    'utf8',
+  );
+  const sandbox = {
+    URL, URLSearchParams, console, setTimeout, clearTimeout, setInterval, clearInterval, Buffer, TextDecoder, globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+
+  // 真实元素链遍历：嵌套交互元素必须阻断卡片展开，普通 span / 卡片本身不阻断
+  const makeNode = (tagName, parent = null) => ({
+    tagName: String(tagName).toUpperCase(),
+    parentElement: parent,
+    closest(selector) {
+      const names = String(selector).split(',').map((x) => x.trim().toLowerCase());
+      let node = this;
+      while (node) {
+        if (names.includes(String(node.tagName || '').toLowerCase())) return node;
+        node = node.parentElement || null;
+      }
+      return null;
+    },
+  });
+  const cardNode = makeNode('article');
+  const wrapperNode = makeNode('span', cardNode);
+  for (const sel of ['button', 'a', 'input', 'select', 'textarea', 'label']) {
+    const nested = makeNode(sel, wrapperNode);
+    const clickEvent = { target: nested, currentTarget: cardNode };
+    assert.equal(helpers.isInteractiveTarget(clickEvent.target), true, `${sel} 内部点击不得触发卡片展开`);
+    assert.equal(helpers.isInteractiveTarget(nested), true);
+  }
+  assert.equal(helpers.isInteractiveTarget(wrapperNode), false, '普通内容 span 应允许冒泡展开');
+  assert.equal(helpers.isInteractiveTarget(cardNode), false, '卡片自身点击应允许展开');
+  assert.equal(helpers.isInteractiveTarget(null), false);
+
+  const member = {
+    id: 9, name: 'Lin', is_self: false, role: 'member', device_count: 1, share_pct: 25,
+    cost_usd: 50, team_share_pct: 20, effective_cap_usd: 500, effective_cap_source: 'calibrated',
+    effective_used_pct: 10, reference_cap_usd: 600, quota_status: 'ok', heartbeat_status: 'online',
+    account_match_status: 'matched', input_tokens: 1, cache_read_tokens: 2, output_tokens: 3,
+    cache_hit_rate: 50, event_count: 5, models: [], rule_statuses: [],
+  };
+  const compact = helpers.renderMemberCard(member, 'used', 'all', '7d', 'compact', false);
+  assert.ok(compact.includes('aria-expanded="false"') && compact.includes('▸'), '默认精简应显示 ▸ 收起提示');
+  assert.ok(compact.includes('data-member-card-id="9"'), '精简卡必须暴露稳定成员 ID');
+  const expanded = helpers.renderMemberCard(member, 'used', 'all', '7d', 'compact', true);
+  assert.ok(expanded.includes('mc-detail'), '单卡展开应切换为详细布局');
+  assert.ok(expanded.includes('aria-expanded="true"') && expanded.includes('▾'), '展开态应显示 ▾');
+  const globalDetail = helpers.renderMemberCard(member, 'used', 'all', '7d', 'detail', false);
+  assert.ok(!globalDetail.includes('data-card-toggle'), '全局详细态不得显示单卡展开交互');
+});
+
+test('Magpie 成员卡对恶意计数/自定义文本严格转义，构造函数名不会被当函数输出', () => {
+  const appSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page/app.js'),
+    'utf8',
+  );
+  const sandbox = {
+    URL, URLSearchParams, console, setTimeout, clearTimeout, setInterval, clearInterval, Buffer, TextDecoder, globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+  const evil = '<img src=x onerror=1>';
+  const member = {
+    id: evil,
+    name: evil,
+    email: evil,
+    device_count: evil,
+    event_count: evil,
+    share_pct: 25,
+    cost_usd: 10,
+    team_share_pct: 10,
+    effective_cap_usd: 100,
+    effective_used_pct: 10,
+    quota_status: 'ok',
+    heartbeat_status: 'online',
+    account_match_status: 'matched',
+    input_tokens: 1,
+    cache_read_tokens: 2,
+    output_tokens: 3,
+    cache_hit_rate: evil,
+    models: [{ model: evil, cost_usd: 1, pool: 'gemini' }],
+    rule_statuses: [
+      { name: evil, status: 'warn', used_pct: 1, limit_pct: 2, spent_usd: 1, base_usd: 2 },
+    ],
+  };
+
+  for (const density of ['compact', 'detail']) {
+    const html = helpers.renderMemberCard(member, 'used', 'all', '7d', density);
+    assert.ok(!html.includes('<img'), `${density} 不得生成真实 img 元素`);
+    assert.ok(html.includes('data-member-card-id="'), `${density} 需保留成员卡 ID 属性`);
+    assert.ok(html.includes('&lt;img'), `${density} 恶意文本必须被转义`);
+  }
+
+  const detail = helpers.renderMemberCard(member, 'used', 'all', '7d', 'detail');
+  assert.ok(detail.includes('0 次'), '非法 event_count 必须归一为 0');
+  assert.ok(!detail.includes('台设备'), '非法 device_count 归一为 0 后不得渲染设备徽标');
+  assert.equal(helpers.shortRuleName('constructor'), 'constructor');
+  assert.equal(helpers.shortRuleName('toString'), 'toString');
 });

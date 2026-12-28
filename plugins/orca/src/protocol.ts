@@ -10,6 +10,8 @@ export const STORAGE_PANEL_PREFS_KEY = 'agyScout.panelPrefs.v1'
 export type DashboardWindow = '5h' | '7d' | 'today' | '30d'
 export type DashboardPool = 'all' | 'gemini' | 'claude_gpt'
 export type DisplayMode = 'remaining' | 'used'
+/** 成员卡片密度：精简（C 风格指标块，默认）或详细（A 风格对齐行）。 */
+export type MemberCardDensity = 'compact' | 'detail'
 
 /** 插件设置项（与 orca-plugin.json contributes.settings 严格对齐）。 */
 export interface PluginSettings {
@@ -260,6 +262,7 @@ export interface WorkerStatusSnapshot {
   dashboardWindow: DashboardWindow
   dashboardPool: DashboardPool
   displayMode: DisplayMode
+  cardDensity: MemberCardDensity
   dashboardError: string
 }
 
@@ -311,6 +314,10 @@ export interface FetchDashboardInput {
 
 export interface SetDisplayModeInput {
   displayMode: DisplayMode
+}
+
+export interface SetCardDensityInput {
+  cardDensity: MemberCardDensity
 }
 
 export interface MemberTelegramPrefs {
@@ -463,6 +470,11 @@ export function normalizeDashboardPool(raw: unknown): DashboardPool {
 
 export function normalizeDisplayMode(raw: unknown): DisplayMode {
   return raw === 'used' ? 'used' : 'remaining'
+}
+
+/** 卡片密度归一化：仅当显式为 'detail' 时使用详细态，其余一律回退到默认精简态。 */
+export function normalizeCardDensity(raw: unknown): MemberCardDensity {
+  return raw === 'detail' ? 'detail' : 'compact'
 }
 
 /** 递归清洗载荷为严格合法的 JSON-RPC 值：省略 undefined 键、NaN/Infinity 归零、丢弃 function/symbol/bigint。 */

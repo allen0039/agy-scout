@@ -11,6 +11,7 @@ import {
   type DashboardWindow,
   type DisplayMode,
   type MemberCard,
+  type MemberCardDensity,
   type MemberPoolQuota,
   type PluginSettings,
   type PoolSummary,
@@ -37,6 +38,63 @@ export const DISPLAY_MODE_OPTIONS: ReadonlyArray<{ value: DisplayMode; label: st
   { value: 'remaining', label: '剩余' },
   { value: 'used', label: '已用' }
 ]
+
+export const CARD_DENSITY_OPTIONS: ReadonlyArray<{ value: MemberCardDensity; label: string }> = [
+  { value: 'compact', label: '精简' },
+  { value: 'detail', label: '详细' }
+]
+
+/** 默认护栏规则名的精简别名映射（Map 避免 constructor/toString 等原型键误命中）。 */
+const RULE_SHORT_NAME_MAP: ReadonlyMap<string, string> = new Map([
+  ['Claude/GPT 自然日限', '日限'],
+  ['Claude/GPT 15分钟突增保护', '15m突增']
+])
+
+/** 将默认长规则名压缩为紧凑别名，未知/自定义/原型键名称原样返回。 */
+export function resolveRuleShortName(name: string): string {
+  const raw = String(name ?? '')
+  return RULE_SHORT_NAME_MAP.get(raw) ?? raw
+}
+
+export interface GuardrailRuleView {
+  name: string
+  shortName: string
+  usedPct: number
+  limitPct: number
+  status: 'warn' | 'critical'
+  spentUsd: number
+  baseUsd: number
+}
+
+/**
+ * 仅预警冒泡策略：只保留 status 为 warn / critical 的护栏规则，
+ * 完全隐藏正常 ok 规则（即使非零），避免 0.0% / 35.0% 进度条墙。
+ */
+export function toGuardrailRuleViews(raw: unknown): GuardrailRuleView[] {
+  if (!Array.isArray(raw)) return []
+  const out: GuardrailRuleView[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const status = String(rec.status ?? '')
+    if (status !== 'warn' && status !== 'critical') continue
+    const name = String(rec.name ?? '')
+    const usedPct = Number(rec.used_pct ?? 0)
+    const limitPct = Number(rec.limit_pct ?? 0)
+    const spentUsd = Number(rec.spent_usd ?? 0)
+    const baseUsd = Number(rec.base_usd ?? 0)
+    out.push({
+      name,
+      shortName: resolveRuleShortName(name),
+      usedPct: Number.isFinite(usedPct) ? usedPct : 0,
+      limitPct: Number.isFinite(limitPct) ? limitPct : 0,
+      status,
+      spentUsd: Number.isFinite(spentUsd) ? spentUsd : 0,
+      baseUsd: Number.isFinite(baseUsd) ? baseUsd : 0
+    })
+  }
+  return out
+}
 
 export function formatUsd(amount: number): string {
   if (!Number.isFinite(amount) || amount <= 0) return '$0.00'

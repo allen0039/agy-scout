@@ -5,6 +5,7 @@ import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from './test-helpers.ts'
 import type { HttpRequestSpec, HttpResponseData, HttpTransport } from './api-client.ts'
 import {
+  CARD_DENSITY_OPTIONS,
   clampProgressPct,
   createPanelAutoRefreshController,
   formatAccountMatchBanner,
@@ -26,13 +27,16 @@ import {
   resolveMemberEffectiveQuota,
   resolvePoolDisplayState,
   resolveProgressTone,
+  resolveRuleShortName,
   shouldAutoExpandConfig,
+  toGuardrailRuleViews,
   validateCoreConfigForm
 } from './panel-state.ts'
 import { PANEL_CSS } from './panel-styles.ts'
 import {
   DEFAULT_SETTINGS,
   formatOfficialQuotaSummary,
+  normalizeCardDensity,
   PLUGIN_VERSION,
   STORAGE_AUTH_KEY,
   STORAGE_PANEL_PREFS_KEY,
@@ -221,13 +225,17 @@ test('PANEL_CSS 包含 Orca 双主题变量、极简顶栏、共享池主卡、�
   assert.ok(PANEL_CSS.includes('@container (max-width: 319px)'))
 })
 
-test('Orca 规则进度条使用已定义的 tone-* 与 aq-bar-thin 样式类', () => {
+test('Orca 成员卡使用已定义的 tone-*、aq-bar-thin 与 C+A 密度样式类', () => {
   const panelSrc = fs.readFileSync(new URL('./panel.ts', import.meta.url), 'utf8')
-  assert.ok(panelSrc.includes("'tone-over' : (status === 'warn' ? 'tone-warn' : 'tone-ok')"))
   assert.ok(!panelSrc.includes("'is-danger'"))
-  assert.ok(!panelSrc.includes("'is-warn'"))
   assert.ok(!panelSrc.includes("'is-ok'"))
   assert.ok(panelSrc.includes('aq-bar-track aq-bar-thin'))
+  assert.ok(panelSrc.includes('aq-mc-tile-fill'))
+  assert.ok(panelSrc.includes('aq-mc-tile-tick'))
+  assert.ok(panelSrc.includes('aq-mc-hrow-pct'))
+  assert.ok(panelSrc.includes('aq-mc-alert-pill'))
+  assert.ok(panelSrc.includes('data-card-density'))
+  assert.ok(!panelSrc.includes('aq-member-rule-row'), '仅预警冒泡后不应再渲染全量规则进度条行')
 })
 
 test('formatOfficialQuotaSummary 正确格式化官方余量提示', () => {
@@ -1158,19 +1166,29 @@ test('双池独立展示与校准状态透传（7d + all + remaining 实测场�
     dashboardError: ''
   }
   const html = renderDashboardArea(snap)
-  assert.ok(html.includes('Gemini 实测剩余'), 'expected Gemini 实测剩余 in rendered HTML')
-  assert.ok(html.includes('70.0%'), 'expected 70.0% in rendered HTML')
-  assert.ok(html.includes('Claude 参考剩余'), 'expected Claude 参考剩余 in rendered HTML')
-  assert.ok(html.includes('100.0%'), 'expected 100.0% in rendered HTML')
-  assert.ok(html.includes('G 实测≈') && html.includes('· C 参'), 'expected symmetric G 实测≈ · C 参 capText in rendered HTML')
-  assert.ok(html.includes('G 剩 ') && html.includes('· C 剩 '), 'expected symmetric G 剩 / C 剩 in rendered HTML')
+  assert.ok(html.includes('aq-mc-compact'), '默认应为精简卡片')
+  assert.ok(html.includes('data-card-density="compact"') && html.includes('data-card-density="detail"'), '应渲染精简/详细分段切换')
+  assert.ok(html.includes('G 实测') && html.includes('C 参考'), 'expected symmetric G 实测 / C 参考 tile labels')
+  assert.ok(html.includes('剩 70.0%'), 'expected 70.0% in compact tile')
+  assert.ok(html.includes('剩 100.0%'), 'expected 100.0% in compact tile')
+  assert.ok(html.includes('aq-mc-tile-fill tone-gemini') && html.includes('aq-mc-tile-fill tone-claude'), '双池应分别使用对称 Gemini/Claude 指标块')
+  assert.ok(html.includes('占 100.0%'), 'expected dual 占 全队 muted share in compact header')
   assert.ok(!html.includes('3P'), 'must NOT contain 3P in rendered HTML')
   assert.ok(!html.includes('74.0%'), 'must NOT contain mixed 74.0%')
   assert.ok(!html.includes('$377'), 'must NOT contain mixed $377')
 
   const usedHtml = renderDashboardArea({ ...snap, displayMode: 'used' })
-  assert.match(usedHtml, /G \$98\/\$327 · C \$0\/\$50/, 'expected symmetric used-mode G ... · C ... in rendered HTML')
+  assert.ok(usedHtml.includes('用 30.0%'), 'expected used-mode G pct in compact tile')
+  assert.ok(usedHtml.includes('aq-mc-tile-val aq-num tone-muted'), '0% 空闲 Claude 池应柔和静默为灰色')
   assert.ok(!usedHtml.includes('3P'), 'must NOT contain 3P in rendered used-mode HTML')
+
+  // 详细态：对齐三列行 + $spent/$cap 右侧附注，仍无横溢/混算
+  const detailHtml = renderDashboardArea({ ...snap, cardDensity: 'detail', displayMode: 'used' })
+  assert.ok(detailHtml.includes('aq-mc-detail') && detailHtml.includes('aq-mc-hrow'), '详细态应渲染对齐三列行')
+  assert.ok(detailHtml.includes('$98/$327') && detailHtml.includes('$0/$50'), '详细态应展示对称 G/C 已用/额度')
+  assert.ok(detailHtml.includes('占全队') && detailHtml.includes('均 100%'), '详细态应展示占全队与均摊基准')
+  assert.ok(!detailHtml.includes('aq-mc-tiles'), '详细态不应渲染精简指标块')
+  assert.ok(!detailHtml.includes('74.0%') && !detailHtml.includes('$377'), '详细态亦不得混算')
 
   // 5. cap_usd: 0 边界兜底：无 NaN/Infinity，且回退 q.used_pct
   const zeroCapFixture = {
@@ -1484,5 +1502,893 @@ test('Orca 面板 URL 变更清空 TG 状态且丢弃跨身份延迟返回的 RP
     } else {
       ;(globalThis as Record<string, unknown>).window = prevWindow
     }
+  }
+})
+
+test('normalizeCardDensity 与 CARD_DENSITY_OPTIONS 默认精简并仅在显式 detail 时详细', () => {
+  assert.equal(normalizeCardDensity(undefined), 'compact')
+  assert.equal(normalizeCardDensity(null), 'compact')
+  assert.equal(normalizeCardDensity('compact'), 'compact')
+  assert.equal(normalizeCardDensity('detail'), 'detail')
+  assert.equal(normalizeCardDensity('DETAIL'), 'compact')
+  assert.equal(normalizeCardDensity({}), 'compact')
+  assert.deepEqual(
+    CARD_DENSITY_OPTIONS.map((o) => o.value),
+    ['compact', 'detail']
+  )
+  assert.deepEqual(
+    CARD_DENSITY_OPTIONS.map((o) => o.label),
+    ['精简', '详细']
+  )
+})
+
+test('仅预警冒泡：toGuardrailRuleViews 隐藏 ok、保留 warn/critical 并生成短名', () => {
+  const views = toGuardrailRuleViews([
+    { name: 'Claude/GPT 自然日限', used_pct: 31, limit_pct: 35, status: 'warn', spent_usd: 10, base_usd: 50 },
+    { name: 'Claude/GPT 15分钟突增保护', used_pct: 8, limit_pct: 25, status: 'ok', spent_usd: 2, base_usd: 10 },
+    { name: 'Claude/GPT 15分钟突增保护', used_pct: 26, limit_pct: 25, status: 'critical', spent_usd: 6, base_usd: 10 },
+    { name: '自定义规则', used_pct: 12, limit_pct: 20, status: 'warn', spent_usd: 1, base_usd: 5 }
+  ])
+  assert.equal(views.length, 3, 'ok 规则必须被隐藏')
+  assert.deepEqual(
+    views.map((v) => v.shortName),
+    ['日限', '15m突增', '自定义规则']
+  )
+  assert.equal(views[0].status, 'warn')
+  assert.equal(views[1].status, 'critical')
+  assert.equal(resolveRuleShortName('Claude/GPT 自然日限'), '日限')
+  assert.equal(resolveRuleShortName('Claude/GPT 15分钟突增保护'), '15m突增')
+  assert.equal(resolveRuleShortName('任意自定义'), '任意自定义')
+  assert.equal(resolveRuleShortName('constructor'), 'constructor')
+  assert.equal(resolveRuleShortName('toString'), 'toString')
+  assert.deepEqual(toGuardrailRuleViews(undefined), [])
+  const protoSafe = toGuardrailRuleViews([
+    { name: 'constructor', used_pct: 1, limit_pct: 2, status: 'warn', spent_usd: 1, base_usd: 2 }
+  ])
+  assert.equal(protoSafe[0].shortName, 'constructor', '原型键必须原样返回而不是函数')
+})
+
+function makeDualMember(): MemberCard {
+  return {
+    id: 7,
+    name: 'Mamba',
+    device_count: 1,
+    is_self: false,
+    role: 'member',
+    enabled: true,
+    share_weight: 1,
+    share_pct: 25,
+    quota_cap_usd: 100,
+    cost_usd: 663.77,
+    team_share_pct: 43.1,
+    quota_usage_pct: 50,
+    quota_status: 'ok',
+    input_tokens: 1000,
+    cache_read_tokens: 2000,
+    output_tokens: 500,
+    cache_hit_rate: 66.7,
+    event_count: 2339,
+    heartbeat_status: 'online',
+    last_heartbeat_at: '2026-12-24T00:00:00Z',
+    agent_version: '0.6.2',
+    agent_os: 'darwin/arm64',
+    account_match_status: 'matched',
+    account_masked: 'al***@gmail.com',
+    filtered_count: 0,
+    pool_quotas: {
+      gemini: {
+        pool: 'gemini',
+        window_key: '7d',
+        quota_pct: 100,
+        cap_usd: 897,
+        reference_cap_usd: 2400,
+        cap_source: 'calibrated',
+        spent_usd: 664,
+        used_pct: 74,
+        remaining_pct: 26,
+        remaining_usd: 233,
+        status: 'ok'
+      },
+      claude_gpt: {
+        pool: 'claude_gpt',
+        window_key: '7d',
+        quota_pct: 100,
+        cap_usd: 12.5,
+        reference_cap_usd: 50,
+        cap_source: 'reference',
+        spent_usd: 0,
+        used_pct: 0,
+        remaining_pct: 100,
+        remaining_usd: 12.5,
+        status: 'ok'
+      }
+    }
+  }
+}
+
+test('C 精简双池指标块：已用/剩余双模式、0% 空闲池静默与 2.5px 进度边线', async () => {
+  const { renderMemberCard } = await import('./panel.ts')
+  const member = makeDualMember()
+
+  const usedHtml = renderMemberCard(member, 'used', 'all', '7d', 'compact')
+  assert.ok(usedHtml.includes('aq-mc-compact'), '默认精简外壳')
+  assert.ok(usedHtml.includes('G 实测') && usedHtml.includes('C 参考'), '应分别标注 G 实测 / C 参考')
+  assert.ok(usedHtml.includes('用 74.0%'), '已用模式应显示用 74.0%')
+  assert.ok(usedHtml.includes('用 0.0%'), '已用模式仍显示 Claude 0.0%')
+  assert.ok(usedHtml.includes('tone-muted'), '已用模式下 0% 空闲池必须柔和静默为灰色')
+  assert.ok(usedHtml.includes('aq-mc-tile-track'), '指标块应带 2.5px 进度底边')
+  assert.ok(usedHtml.includes('占 43.1%'), '双池头部应显示占全队比例')
+  assert.ok(usedHtml.includes('▸') && usedHtml.includes('data-card-toggle="7"'), '精简态应显示展开箭头与整卡交互')
+
+  const remHtml = renderMemberCard(member, 'remaining', 'all', '7d', 'compact')
+  assert.ok(remHtml.includes('剩 26.0%'), '剩余模式应显示剩 26.0%')
+  assert.ok(remHtml.includes('剩 100.0%'), '剩余模式应显示 Claude 剩 100.0%')
+  assert.ok(!remHtml.includes('tone-muted'), '剩余模式不应对空闲池做灰色静默')
+})
+
+test('C 精简单池指标块：活动池 + 占全队基准竖线', async () => {
+  const { renderMemberCard } = await import('./panel.ts')
+  const member = makeDualMember()
+  const html = renderMemberCard(member, 'remaining', 'gemini', '7d', 'compact')
+  assert.ok(html.includes('Gemini 实测'), '单池左侧应为活动池全名')
+  assert.ok(html.includes('占全队'), '单池右侧应为占全队指标块')
+  assert.ok(html.includes('aq-mc-tile-tick'), '占全队指标块应带均摊基准竖线')
+  assert.ok(html.includes('占 43.1%') === false, '单池模式头部不再重复 muted 占比')
+  assert.ok(html.includes('剩 26.0%'), '应显示活动池剩余')
+})
+
+test('A 详细态：水平对齐三列行、右侧 pct + capText 与占全队均摊附注', async () => {
+  const { renderMemberCard } = await import('./panel.ts')
+  const member = makeDualMember()
+  const html = renderMemberCard(member, 'used', 'all', '7d', 'detail')
+  assert.ok(html.includes('aq-mc-detail') && html.includes('aq-mc-hrow'), '应渲染对齐行')
+  assert.ok(!html.includes('aq-mc-tiles'), '详细态不渲染精简指标块')
+  assert.ok(html.includes('G 实测') && html.includes('C 参考'), '行标签应保留来源')
+  assert.ok(html.includes('74.0%') && html.includes('$664/$897'), 'G 行应有 pct + spent/cap')
+  assert.ok(html.includes('均 25%'), '占全队行应显示均摊基准')
+  assert.ok(!html.includes('data-card-toggle'), '全局详细态不应显示单卡展开交互')
+})
+
+test('仅预警冒泡：精简短名胶囊、详细全名胶囊且无规则进度条', async () => {
+  const { renderMemberCard } = await import('./panel.ts')
+  const member: MemberCard = {
+    ...makeDualMember(),
+    rule_statuses: [
+      { name: 'Claude/GPT 自然日限', used_pct: 31, limit_pct: 35, status: 'warn', spent_usd: 10, base_usd: 50 },
+      { name: 'Claude/GPT 15分钟突增保护', used_pct: 0, limit_pct: 25, status: 'ok', spent_usd: 0, base_usd: 10 }
+    ]
+  }
+  const compact = renderMemberCard(member, 'used', 'all', '7d', 'compact')
+  assert.ok(compact.includes('⚠ 日限 31%/35%'), '精简态应渲染短名胶囊')
+  assert.ok(!compact.includes('15分钟突增保护'), 'ok 规则必须完全隐藏')
+  assert.ok(!compact.includes('aq-member-rule-row'), '不得渲染规则进度条行')
+
+  const detail = renderMemberCard(member, 'used', 'all', '7d', 'detail')
+  assert.ok(detail.includes('⚠ Claude/GPT 自然日限'), '详细态应渲染全名胶囊')
+  assert.ok(detail.includes('aq-mc-pills-foot'), '详细态胶囊应位于底部细条')
+  assert.ok(!detail.includes('15分钟突增保护'), 'ok 规则在详细态同样隐藏')
+  assert.ok(!detail.includes('aq-member-rule-row'), '详细态同样不得渲染规则进度条')
+})
+
+test('精简态单卡原地展开/收起，并在全局密度切换、断连重置时清空', async () => {
+  const { applySnapshot, toggleMemberCardExpand, getPanelCardDensityDebugState } = await import('./panel.ts')
+
+  const makeSnap = (serverUrl: string, cardDensity: 'compact' | 'detail' = 'compact', status: 'connected' | 'unconfigured' = 'connected'): WorkerStatusSnapshot => ({
+    settings: { ...DEFAULT_SETTINGS, serverUrl },
+    connection: {
+      status,
+      error: '',
+      serverUrl,
+      carpoolName: status === 'connected' ? '车队A' : '',
+      memberName: 'Alice',
+      memberEmail: 'alice@gmail.com',
+      memberRole: 'member',
+      tokenPrefix: status === 'connected' ? 'agys_dev_1234...' : '',
+      strictAccountMatch: true,
+      paused: false,
+      lastScanAt: '',
+      lastSyncAt: '',
+      lastDashboardAt: ''
+    },
+    detectedAccount: { masked: '', source: 'orca_log', matchStatus: 'matched' },
+    stats: { filesDiscovered: 0, pendingUsage: 0, syncedUsageTotal: 0, filteredCount: 0 },
+    dashboard: null,
+    dashboardWindow: '7d',
+    dashboardPool: 'all',
+    displayMode: 'remaining',
+    cardDensity,
+    dashboardError: ''
+  })
+
+  applySnapshot(makeSnap('https://a.example.com'))
+  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, [])
+  toggleMemberCardExpand('7')
+  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, ['7'], '首次点击应展开单卡')
+  toggleMemberCardExpand('7')
+  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, [], '再次点击应收起单卡')
+
+  // 常规刷新（同身份/同密度）不得清空已展开状态
+  toggleMemberCardExpand('7')
+  applySnapshot(makeSnap('https://a.example.com'))
+  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, ['7'], '常规刷新应保留展开态')
+
+  // 全局密度切换 -> 清空
+  applySnapshot(makeSnap('https://a.example.com', 'detail'))
+  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, [], '全局切换详细态应清空单卡展开')
+  // 详细态下点击单卡不展开
+  toggleMemberCardExpand('7')
+  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, [], '全局详细态下不应单卡展开')
+
+  // 断连/身份重置 -> 清空
+  applySnapshot(makeSnap('https://a.example.com', 'compact'))
+  toggleMemberCardExpand('7')
+  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, ['7'])
+  applySnapshot(makeSnap('https://a.example.com', 'compact', 'unconfigured'))
+  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, [], '断连/未配置应清空展开态')
+
+  // 恢复一个干净的已配置快照，避免影响后续用例
+  applySnapshot(makeSnap('https://a.example.com'))
+})
+
+test('Orca Worker cardDensity 切换按需持久化、重复点击零多余 storage.set 且重启自动恢复', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-card-density-'))
+  try {
+    const storageSetCalls: Array<{ key: string; value: unknown }> = []
+    const persistedStorage = new Map<string, unknown>()
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'quota.example.com',
+        carpoolCode: 'AGYS-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const transport: HttpTransport = async (req: HttpRequestSpec): Promise<HttpResponseData> => {
+      const u = new URL(req.url)
+      if (u.pathname === '/api/carpool/join') {
+        return {
+          status: 201,
+          body: JSON.stringify({
+            carpool: { id: 1, name: '家庭组', strict_account_match: true },
+            member: { id: 1, email: 'alice@gmail.com', name: 'Alice', role: 'captain' },
+            device_token: 'agys_dev_density_tok',
+            reclaimed: false
+          })
+        }
+      }
+      if (u.pathname === '/api/agent/config') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            carpool_id: 1,
+            carpool_name: '家庭组',
+            member_name: 'Alice',
+            member_email: 'alice@gmail.com',
+            member_role: 'captain',
+            bound_accounts: ['alice@gmail.com'],
+            bound_accounts_raw: 'alice@gmail.com',
+            bound_accounts_configured: true,
+            strict_account_match: true,
+            updated_at: '2026-12-25T00:00:00Z'
+          })
+        }
+      }
+      return { status: 200, body: JSON.stringify({ ok: true, usage_inserted: 0 }) }
+    }
+
+    const mountWithSpy = async () => {
+      const baseActivate = createWorkerActivation({
+        transport,
+        sourceRoots: [],
+        appStoragePath: path.join(dir, 'missing.json'),
+        stateFilePath: path.join(dir, 'state.json'),
+        autoStartBackground: false
+      })
+      return mountWorker(
+        {
+          default: async (orca) =>
+            baseActivate({
+              ...orca,
+              storage: {
+                ...orca.storage,
+                get: async (key) => (persistedStorage.has(key) ? (persistedStorage.get(key) as never) : undefined),
+                set: async (key, value) => {
+                  storageSetCalls.push({ key, value })
+                  persistedStorage.set(key, value)
+                }
+              }
+            }),
+          deactivate
+        },
+        { host }
+      )
+    }
+
+    const prefsWrites = () => storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length
+
+    const w1 = await mountWithSpy()
+    try {
+      const initSnap = (await w1.request('quota.getState')) as WorkerStatusSnapshot
+      assert.equal(initSnap.cardDensity, 'compact', '默认应为精简态')
+      assert.equal(prefsWrites(), 0, '初始化默认值不得产生多余 storage.set')
+
+      // 点击已激活的 compact -> 零写入
+      await w1.request('quota.setCardDensity', { cardDensity: 'compact' })
+      assert.equal(prefsWrites(), 0)
+
+      // 切换为 detail -> 恰好 1 次写入，且载荷包含 cardDensity 与既有偏好
+      const detailSnap = (await w1.request('quota.setCardDensity', { cardDensity: 'detail' })) as WorkerStatusSnapshot
+      assert.equal(detailSnap.cardDensity, 'detail')
+      assert.equal(prefsWrites(), 1)
+      const payload = storageSetCalls.find((c) => c.key === STORAGE_PANEL_PREFS_KEY)?.value as Record<string, unknown>
+      assert.equal(payload.cardDensity, 'detail')
+      assert.equal(payload.window, '7d')
+      assert.equal(payload.pool, 'all')
+      assert.equal(payload.displayMode, 'remaining')
+
+      // 重复点击 detail -> 零写入
+      await w1.request('quota.setCardDensity', { cardDensity: 'detail' })
+      assert.equal(prefsWrites(), 1)
+    } finally {
+      await w1.deactivate()
+    }
+
+    // 重启恢复 detail
+    const w2 = await mountWithSpy()
+    try {
+      const restored = (await w2.request('quota.getState')) as WorkerStatusSnapshot
+      assert.equal(restored.cardDensity, 'detail', '重启后应恢复已持久化的详细态')
+      assert.equal(prefsWrites(), 1, '恢复偏好本身不应再次写盘')
+    } finally {
+      await w2.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('C/A 成员卡暴露 data-member-card-id 且预警胶囊容器无进度条后代', async () => {
+  const { renderMemberCard } = await import('./panel.ts')
+  const member: MemberCard = {
+    ...makeDualMember(),
+    rule_statuses: [
+      {
+        name: 'Claude/GPT 15分钟突增保护',
+        used_pct: 26,
+        limit_pct: 25,
+        status: 'critical',
+        spent_usd: 6,
+        base_usd: 10
+      }
+    ]
+  }
+  const compact = renderMemberCard(member, 'used', 'all', '7d', 'compact')
+  assert.ok(compact.includes('data-member-card-id="7"'), '精简卡必须暴露稳定成员 ID')
+  assert.ok(
+    /data-member-card-id="7"[^>]*role="button"[^>]*tabindex="0"/.test(compact),
+    '精简卡应为可聚焦展开按钮'
+  )
+  const detail = renderMemberCard(member, 'used', 'all', '7d', 'detail')
+  assert.ok(detail.includes('data-member-card-id="7"'), '详细卡也必须暴露稳定成员 ID')
+  assert.ok(!detail.includes('data-card-toggle'), '详细态不得带展开交互')
+
+  for (const density of ['compact', 'detail'] as const) {
+    const html = renderMemberCard(member, 'used', 'all', '7d', density)
+    const alerts = html.match(/<div class="aq-(?:mc-alerts|mc-pills-foot)">([\s\S]*?)<\/div>/)
+    assert.ok(alerts, `${density} 应渲染预警胶囊容器`)
+    assert.ok(
+      !/aq-bar-track|aq-bar-fill|aq-mc-tile-track|aq-mc-tile-fill/.test(alerts[1]),
+      `${density} 胶囊容器内不得混入任何进度条/填充后代`
+    )
+  }
+
+  const panelSrc = fs.readFileSync(new URL('./panel.ts', import.meta.url), 'utf8')
+  assert.ok(panelSrc.includes('export function captureFocusSnapshot'), '必须导出焦点快照捕获助手')
+  assert.ok(panelSrc.includes('export function restoreFocusSnapshot'), '必须导出焦点快照恢复助手')
+})
+
+test('Orca Worker 并发相同 cardDensity RPC 仅落盘一次', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-card-density-concurrent-'))
+  try {
+    const storageSetCalls: Array<{ key: string; value: unknown }> = []
+    const persistedStorage = new Map<string, unknown>()
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'quota.example.com',
+        carpoolCode: 'AGYS-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+    const transport: HttpTransport = async (req: HttpRequestSpec): Promise<HttpResponseData> => {
+      const u = new URL(req.url)
+      if (u.pathname === '/api/carpool/join') {
+        return {
+          status: 201,
+          body: JSON.stringify({
+            carpool: { id: 1, name: '家庭组', strict_account_match: true },
+            member: { id: 1, email: 'alice@gmail.com', name: 'Alice', role: 'captain' },
+            device_token: 'agys_dev_density_concurrent',
+            reclaimed: false
+          })
+        }
+      }
+      if (u.pathname === '/api/agent/config') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            carpool_id: 1,
+            carpool_name: '家庭组',
+            member_name: 'Alice',
+            member_email: 'alice@gmail.com',
+            member_role: 'captain',
+            bound_accounts: ['alice@gmail.com'],
+            bound_accounts_raw: 'alice@gmail.com',
+            bound_accounts_configured: true,
+            strict_account_match: true,
+            updated_at: '2026-12-25T00:00:00Z'
+          })
+        }
+      }
+      return { status: 200, body: JSON.stringify({ ok: true, usage_inserted: 0 }) }
+    }
+    const baseActivate = createWorkerActivation({
+      transport,
+      sourceRoots: [],
+      appStoragePath: path.join(dir, 'missing.json'),
+      stateFilePath: path.join(dir, 'state.json'),
+      autoStartBackground: false
+    })
+    const w = await mountWorker(
+      {
+        default: async (orca) =>
+          baseActivate({
+            ...orca,
+            storage: {
+              ...orca.storage,
+              get: async (key) => (persistedStorage.has(key) ? (persistedStorage.get(key) as never) : undefined),
+              set: async (key, value) => {
+                storageSetCalls.push({ key, value })
+                persistedStorage.set(key, value)
+              }
+            }
+          }),
+        deactivate
+      },
+      { host }
+    )
+    try {
+      const prefsWrites = () => storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length
+      await w.request('quota.getState')
+      assert.equal(prefsWrites(), 0)
+      await Promise.all([
+        w.request('quota.setCardDensity', { cardDensity: 'detail' }),
+        w.request('quota.setCardDensity', { cardDensity: 'detail' })
+      ])
+      assert.equal(prefsWrites(), 1, '并发相同载荷必须合并为一次 storage.set')
+    } finally {
+      await w.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+async function mountDensityWorkerForPrefs(
+  dir: string,
+  onSet: (key: string, value: unknown) => Promise<void>,
+  onGet: (key: string) => unknown
+) {
+  const host = mockHost({
+    capabilities: ['storage:own', 'settings:own'],
+    settings: {
+      serverUrl: 'quota.example.com',
+      carpoolCode: 'AGYS-ABCD-2345-WXYZ',
+      email: 'alice@gmail.com',
+      syncIntervalSec: 15,
+      paused: false,
+      statusBarEnabled: false
+    }
+  })
+  const transport: HttpTransport = async (req: HttpRequestSpec): Promise<HttpResponseData> => {
+    const u = new URL(req.url)
+    if (u.pathname === '/api/carpool/join') {
+      return {
+        status: 201,
+        body: JSON.stringify({
+          carpool: { id: 1, name: '家庭组', strict_account_match: true },
+          member: { id: 1, email: 'alice@gmail.com', name: 'Alice', role: 'captain' },
+          device_token: 'agys_dev_density_prefs',
+          reclaimed: false
+        })
+      }
+    }
+    if (u.pathname === '/api/agent/config') {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          carpool_id: 1,
+          carpool_name: '家庭组',
+          member_name: 'Alice',
+          member_email: 'alice@gmail.com',
+          member_role: 'captain',
+          bound_accounts: ['alice@gmail.com'],
+          bound_accounts_raw: 'alice@gmail.com',
+          bound_accounts_configured: true,
+          strict_account_match: true,
+          updated_at: '2026-12-25T00:00:00Z'
+        })
+      }
+    }
+    return { status: 200, body: JSON.stringify({ ok: true, usage_inserted: 0 }) }
+  }
+  const baseActivate = createWorkerActivation({
+    transport,
+    sourceRoots: [],
+    appStoragePath: path.join(dir, 'missing.json'),
+    stateFilePath: path.join(dir, 'state.json'),
+    autoStartBackground: false
+  })
+  return mountWorker(
+    {
+      default: async (orca) =>
+        baseActivate({
+          ...orca,
+          storage: {
+            ...orca.storage,
+            get: async (key) => (onGet(key) === undefined ? undefined : (onGet(key) as never)),
+            set: onSet
+          }
+        }),
+      deactivate
+    },
+    { host }
+  )
+}
+
+test('Orca 焦点快照：配置输入恢复焦点与光标区间', async () => {
+  const { captureFocusSnapshot, restoreFocusSnapshot } = await import('./panel.ts')
+  const attrs = (values: Record<string, string>): Record<string, string> => values
+  const oldInput = {
+    attrs: attrs({ 'data-field': 'serverUrl' }),
+    disabled: false,
+    selectionStart: 3,
+    selectionEnd: 7,
+    selectionDirection: 'forward' as const,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    }
+  }
+  const oldRoot = { contains: (el: unknown) => el === oldInput, querySelectorAll: () => [] }
+  const snap = captureFocusSnapshot(oldRoot as never, oldInput as never)
+  assert.deepEqual(snap, {
+    kind: 'field',
+    key: 'serverUrl',
+    selectionStart: 3,
+    selectionEnd: 7,
+    selectionDirection: 'forward'
+  })
+  const newInput = {
+    attrs: attrs({ 'data-field': 'serverUrl' }),
+    disabled: false,
+    focused: false,
+    focusOptions: null as unknown,
+    selection: null as unknown,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    },
+    focus(options?: unknown) {
+      this.focused = true
+      this.focusOptions = options
+    },
+    setSelectionRange(start: number, end: number, direction?: string) {
+      this.selection = [start, end, direction]
+    }
+  }
+  const newRoot = { querySelectorAll: (sel: string) => (sel === '[data-field]' ? [newInput] : []) }
+  restoreFocusSnapshot(newRoot as never, snap)
+  assert.equal(newInput.focused, true)
+  assert.deepEqual(newInput.focusOptions, { preventScroll: true })
+  assert.deepEqual(newInput.selection, [3, 7, 'forward'])
+})
+
+test('Orca 焦点快照：配置动作按钮恢复焦点', async () => {
+  const { captureFocusSnapshot, restoreFocusSnapshot } = await import('./panel.ts')
+  const oldButton = {
+    attrs: { 'data-action': 'toggle-config' },
+    disabled: false,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    }
+  }
+  const oldRoot = { contains: (el: unknown) => el === oldButton, querySelectorAll: () => [] }
+  const snap = captureFocusSnapshot(oldRoot as never, oldButton as never)
+  assert.deepEqual(snap, { kind: 'action', key: 'toggle-config' })
+  const newButton = {
+    attrs: { 'data-action': 'toggle-config' },
+    disabled: false,
+    focused: false,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    },
+    focus() {
+      this.focused = true
+    }
+  }
+  const newRoot = { querySelectorAll: (sel: string) => (sel === '[data-action]' ? [newButton] : []) }
+  restoreFocusSnapshot(newRoot as never, snap)
+  assert.equal(newButton.focused, true)
+})
+
+test('Orca 焦点快照：成员卡仅在 tabindex=0 时恢复焦点', async () => {
+  const { captureFocusSnapshot, restoreFocusSnapshot } = await import('./panel.ts')
+  const oldCard = {
+    attrs: { 'data-member-card-id': '7', tabindex: '0' },
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    }
+  }
+  const oldRoot = { contains: (el: unknown) => el === oldCard, querySelectorAll: () => [] }
+  const snap = captureFocusSnapshot(oldRoot as never, oldCard as never)
+  assert.deepEqual(snap, { kind: 'member', key: '7' })
+  const nonFocusable = {
+    attrs: { 'data-member-card-id': '7', tabindex: '-1' },
+    focused: false,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    },
+    focus() {
+      this.focused = true
+    }
+  }
+  restoreFocusSnapshot({ querySelectorAll: () => [nonFocusable] } as never, snap)
+  assert.equal(nonFocusable.focused, false)
+  const focusable = {
+    attrs: { 'data-member-card-id': '7', tabindex: '0' },
+    focused: false,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    },
+    focus() {
+      this.focused = true
+    }
+  }
+  restoreFocusSnapshot({ querySelectorAll: () => [nonFocusable, focusable] } as never, snap)
+  assert.equal(focusable.focused, true)
+})
+
+test('Orca 焦点快照：配置区 sync-official 使用唯一键，不跳到顶栏同名动作', async () => {
+  const { captureFocusSnapshot, restoreFocusSnapshot } = await import('./panel.ts')
+  const makeEl = (attrs: Record<string, string>) => ({
+    attrs,
+    disabled: false,
+    focused: false,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    },
+    hasAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name)
+    },
+    focus() {
+      this.focused = true
+    }
+  })
+  const oldConfigBtn = makeEl({ 'data-action': 'sync-official', 'data-focus-key': 'config:sync-official' })
+  const snap = captureFocusSnapshot(
+    { contains: (el: unknown) => el === oldConfigBtn, querySelectorAll: () => [] } as never,
+    oldConfigBtn as never
+  )
+  assert.deepEqual(snap, { kind: 'focus-key', key: 'config:sync-official' })
+  const topbarBtn = makeEl({ 'data-action': 'sync-official', 'data-focus-key': 'topbar:sync-official' })
+  const newConfigBtn = makeEl({ 'data-action': 'sync-official', 'data-focus-key': 'config:sync-official' })
+  restoreFocusSnapshot(
+    { querySelectorAll: (sel: string) => (sel === '[data-focus-key]' ? [topbarBtn, newConfigBtn] : []) } as never,
+    snap
+  )
+  assert.equal(newConfigBtn.focused, true, '焦点必须落在配置区按钮')
+  assert.equal(topbarBtn.focused, false, '顶栏同 data-action 按钮不得抢焦点')
+})
+
+test('Orca 焦点快照：配置表单提交按钮重绘后保持焦点', async () => {
+  const { captureFocusSnapshot, restoreFocusSnapshot } = await import('./panel.ts')
+  const oldSubmit = {
+    attrs: { 'data-focus-key': 'config:submit' },
+    disabled: false,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    }
+  }
+  const snap = captureFocusSnapshot(
+    { contains: (el: unknown) => el === oldSubmit, querySelectorAll: () => [] } as never,
+    oldSubmit as never
+  )
+  assert.deepEqual(snap, { kind: 'focus-key', key: 'config:submit' })
+  const newSubmit = {
+    attrs: { 'data-focus-key': 'config:submit' },
+    disabled: false,
+    focused: false,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    },
+    focus() {
+      this.focused = true
+    }
+  }
+  restoreFocusSnapshot(
+    { querySelectorAll: (sel: string) => (sel === '[data-focus-key]' ? [newSubmit] : []) } as never,
+    snap
+  )
+  assert.equal(newSubmit.focused, true, '配置提交按钮必须恢复焦点而非落到 BODY')
+})
+
+test('Orca 焦点快照：非成员卡控件 tabindex=-1 时同样拒绝恢复', async () => {
+  const { captureFocusSnapshot, restoreFocusSnapshot } = await import('./panel.ts')
+  const oldBtn = {
+    attrs: { 'data-focus-key': 'config:rescan-all', tabindex: '0' },
+    disabled: false,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    }
+  }
+  const snap = captureFocusSnapshot(
+    { contains: (el: unknown) => el === oldBtn, querySelectorAll: () => [] } as never,
+    oldBtn as never
+  )
+  assert.deepEqual(snap, { kind: 'focus-key', key: 'config:rescan-all' })
+  const negative = {
+    attrs: { 'data-focus-key': 'config:rescan-all', tabindex: '-1' },
+    disabled: false,
+    tabIndex: -1,
+    focused: false,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
+    },
+    hasAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name)
+    },
+    focus() {
+      this.focused = true
+    }
+  }
+  restoreFocusSnapshot(
+    { querySelectorAll: (sel: string) => (sel === '[data-focus-key]' ? [negative] : []) } as never,
+    snap
+  )
+  assert.equal(negative.focused, false, 'tabindex=-1 的非成员卡控件不得被恢复焦点')
+})
+
+test('Orca Worker 旧写盘被拒不得吞掉更新的同值意图（A 拒绝 → C 落 detail → D compact 必须写盘）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-card-density-gen-'))
+  try {
+    const persisted = new Map<string, unknown>()
+    const attempts: string[] = []
+    let releaseFirst: (() => void) | null = null
+    let firstHeld = true
+    const onSet = async (key: string, value: unknown) => {
+      if (key === STORAGE_PANEL_PREFS_KEY) {
+        attempts.push(String((value as Record<string, unknown>).cardDensity))
+        if (firstHeld) {
+          firstHeld = false
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve
+          })
+          throw new Error('disk unavailable')
+        }
+      }
+      persisted.set(key, value)
+    }
+    const w = await mountDensityWorkerForPrefs(dir, onSet, (key) => persisted.get(key))
+    try {
+      await w.request('quota.getState')
+      const pA = w.request('quota.setCardDensity', { cardDensity: 'detail' })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const pB = w.request('quota.setCardDensity', { cardDensity: 'compact' })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const pC = w.request('quota.setCardDensity', { cardDensity: 'detail' })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.ok(releaseFirst, '首个 detail 写入应已被挂起')
+      ;(releaseFirst as () => void)()
+      await Promise.all([pA, pB, pC])
+      const afterC = persisted.get(STORAGE_PANEL_PREFS_KEY) as Record<string, unknown>
+      assert.equal(afterC.cardDensity, 'detail', 'C 应成功落盘 detail')
+      await w.request('quota.setCardDensity', { cardDensity: 'compact' })
+      const afterD = persisted.get(STORAGE_PANEL_PREFS_KEY) as Record<string, unknown>
+      assert.equal(afterD.cardDensity, 'compact', 'D 必须写盘 compact，不能被 A 的拒绝回退吞掉')
+      assert.deepEqual(attempts, ['detail', 'detail', 'compact'], '写入序列应为 A 拒绝、C 落盘、D 落盘')
+    } finally {
+      await w.deactivate()
+    }
+    const w2 = await mountDensityWorkerForPrefs(dir, async (key, value) => { persisted.set(key, value) }, (key) => persisted.get(key))
+    try {
+      const restored = (await w2.request('quota.getState')) as WorkerStatusSnapshot
+      assert.equal(restored.cardDensity, 'compact', '重启后必须恢复 compact')
+    } finally {
+      await w2.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Orca Worker compact→detail(挂起)→compact 最终落盘 compact 且重启恢复', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-card-density-queue-'))
+  try {
+    const persisted = new Map<string, unknown>()
+    let releaseDetail: (() => void) | null = null
+    let gateArmed = true
+    const onSet = async (key: string, value: unknown) => {
+      if (key === STORAGE_PANEL_PREFS_KEY && gateArmed) {
+        gateArmed = false
+        await new Promise<void>((resolve) => {
+          releaseDetail = resolve
+        })
+      }
+      persisted.set(key, value)
+    }
+    const w = await mountDensityWorkerForPrefs(dir, onSet, (key) => persisted.get(key))
+    try {
+      await w.request('quota.getState')
+      const pDetail = w.request('quota.setCardDensity', { cardDensity: 'detail' })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const pCompact = w.request('quota.setCardDensity', { cardDensity: 'compact' })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.ok(releaseDetail, 'Detail 写入应已被挂起')
+      ;(releaseDetail as () => void)()
+      await Promise.all([pDetail, pCompact])
+      const stored = persisted.get(STORAGE_PANEL_PREFS_KEY) as Record<string, unknown>
+      assert.equal(stored.cardDensity, 'compact', '最终磁盘值必须是后到的 compact')
+    } finally {
+      await w.deactivate()
+    }
+    const w2 = await mountDensityWorkerForPrefs(dir, async (key, value) => { persisted.set(key, value) }, (key) => persisted.get(key))
+    try {
+      const restored = (await w2.request('quota.getState')) as WorkerStatusSnapshot
+      assert.equal(restored.cardDensity, 'compact', '重启后必须恢复 compact')
+    } finally {
+      await w2.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Orca Worker 偏好写入失败后相同值可重试并落盘', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-card-density-retry-'))
+  try {
+    const persisted = new Map<string, unknown>()
+    const attempts: string[] = []
+    let failOnce = true
+    const onSet = async (key: string, value: unknown) => {
+      if (key === STORAGE_PANEL_PREFS_KEY) {
+        attempts.push(String((value as Record<string, unknown>).cardDensity))
+        if (failOnce) {
+          failOnce = false
+          throw new Error('disk unavailable')
+        }
+      }
+      persisted.set(key, value)
+    }
+    const w = await mountDensityWorkerForPrefs(dir, onSet, (key) => persisted.get(key))
+    try {
+      await w.request('quota.getState')
+      await w.request('quota.setCardDensity', { cardDensity: 'detail' })
+      assert.deepEqual(attempts, ['detail'])
+      assert.equal(persisted.has(STORAGE_PANEL_PREFS_KEY), false, '失败写入不得留下偏好')
+      await w.request('quota.setCardDensity', { cardDensity: 'detail' })
+      assert.deepEqual(attempts, ['detail', 'detail'], '相同值必须允许重试')
+      const stored = persisted.get(STORAGE_PANEL_PREFS_KEY) as Record<string, unknown>
+      assert.equal(stored.cardDensity, 'detail')
+    } finally {
+      await w.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

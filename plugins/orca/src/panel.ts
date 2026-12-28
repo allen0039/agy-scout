@@ -1,6 +1,7 @@
 // AGY Scout 右侧栏 HTML 面板（零外部 CDN，通过 window.orca 与后台 Worker 通信）。
 import type {} from 'orca/frame'
 import {
+  CARD_DENSITY_OPTIONS,
   clampProgressPct,
   createPanelAutoRefreshController,
   DISPLAY_MODE_OPTIONS,
@@ -23,13 +24,16 @@ import {
   resolvePoolDisplayState,
   resolvePoolQuotaDisplay,
   shouldAutoExpandConfig,
+  toGuardrailRuleViews,
   validateCoreConfigForm,
   WINDOW_OPTIONS,
+  type GuardrailRuleView,
   type PanelAutoRefreshController
 } from './panel-state.ts'
 import { PANEL_CSS } from './panel-styles.ts'
 import {
   DEFAULT_SETTINGS,
+  normalizeCardDensity,
   normalizeDisplayMode,
   normalizeEmail,
   PLUGIN_VERSION,
@@ -37,6 +41,7 @@ import {
   type DashboardWindow,
   type DisplayMode,
   type MemberCard,
+  type MemberCardDensity,
   type MemberTelegramBindToken,
   type MemberTelegramStatus,
   type PluginSettings,
@@ -85,7 +90,9 @@ const uiState = {
   tgStatus: null as MemberTelegramStatus | null,
   tgBindToken: null as MemberTelegramBindToken | null,
   tgBusy: false,
-  tgOpGen: 0
+  tgOpGen: 0,
+  /** 精简态下被单独原地展开的成员 id（仅内存态，随全局密度/身份切换清空）。 */
+  expandedMemberIds: new Set<string>()
 }
 
 const TG_DEEP_LINK_RE = /^https:\/\/t\.me\/[A-Za-z0-9_]{3,64}\?start=bind_[A-Za-z0-9_-]{8,64}$/
@@ -135,9 +142,9 @@ export function renderMemberTelegramCard(
         </label>
       </div>
       <div class="aq-tg-actions">
-        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-create-bind" ${tgBusy ? 'disabled' : ''}>${esc(bindBtnLabel)}</button>
-        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-refresh" ${tgBusy ? 'disabled' : ''}>刷新状态</button>
-        ${bound ? `<button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-unbind" ${tgBusy ? 'disabled' : ''}>解绑</button>` : ''}
+        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-create-bind" data-focus-key="tg:create-bind" ${tgBusy ? 'disabled' : ''}>${esc(bindBtnLabel)}</button>
+        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-refresh" data-focus-key="tg:refresh" ${tgBusy ? 'disabled' : ''}>刷新状态</button>
+        ${bound ? `<button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-unbind" data-focus-key="tg:unbind" ${tgBusy ? 'disabled' : ''}>解绑</button>` : ''}
       </div>
       ${
         tgBindToken
@@ -184,11 +191,23 @@ export function resetTelegramPanelState(): void {
 }
 
 export function applySnapshot(next: WorkerStatusSnapshot): void {
-  const prevDashboardAt = uiState.snapshot?.connection.lastDashboardAt ?? ''
-  const hadDashboard = Boolean(uiState.snapshot?.dashboard)
+  const prevSnapshot = uiState.snapshot
+  const prevDashboardAt = prevSnapshot?.connection.lastDashboardAt ?? ''
+  const hadDashboard = Boolean(prevSnapshot?.dashboard)
   const connKey = computeConnectionIdentityKey(next)
-  if ((lastConnectionIdentityKey && connKey !== lastConnectionIdentityKey) || next.connection.status === 'unconfigured') {
+  const identityReset =
+    (lastConnectionIdentityKey && connKey !== lastConnectionIdentityKey) ||
+    next.connection.status === 'unconfigured'
+  if (identityReset) {
     resetTelegramPanelState()
+    uiState.expandedMemberIds.clear()
+  }
+  // 仅当全局密度真正变化时清空单卡展开态，常规轮询刷新不得打断展开
+  if (
+    prevSnapshot &&
+    normalizeCardDensity(prevSnapshot.cardDensity) !== normalizeCardDensity(next.cardDensity)
+  ) {
+    uiState.expandedMemberIds.clear()
   }
   lastConnectionIdentityKey = connKey
   uiState.snapshot = next
@@ -435,6 +454,38 @@ async function handleDisplayModeChange(mode: DisplayMode): Promise<void> {
   }
 }
 
+async function handleCardDensityChange(density: MemberCardDensity): Promise<void> {
+  const nextDensity = normalizeCardDensity(density)
+  if (uiState.snapshot?.cardDensity === nextDensity) return
+  uiState.expandedMemberIds.clear()
+  if (uiState.snapshot) {
+    uiState.snapshot = { ...uiState.snapshot, cardDensity: nextDensity }
+    render()
+  }
+  try {
+    const snap = (await window.orca.plugin.request('quota.setCardDensity', {
+      cardDensity: nextDensity
+    })) as unknown as WorkerStatusSnapshot
+    applySnapshot(snap)
+    render()
+  } catch (err) {
+    showNotice(err instanceof Error ? err.message : '切换卡片密度失败', 'err')
+  }
+}
+
+/** 精简态单卡原地展开/收起（全局详细态或非精简密度下不响应）。 */
+export function toggleMemberCardExpand(rawId: string): void {
+  const id = String(rawId ?? '')
+  if (!id) return
+  if (normalizeCardDensity(uiState.snapshot?.cardDensity) !== 'compact') return
+  if (uiState.expandedMemberIds.has(id)) {
+    uiState.expandedMemberIds.delete(id)
+  } else {
+    uiState.expandedMemberIds.add(id)
+  }
+  render()
+}
+
 async function refreshDashboardSilently(): Promise<boolean> {
   const snap = uiState.snapshot
   if (!snap) return false
@@ -480,6 +531,7 @@ export function renderTopBar(snap: WorkerStatusSnapshot): string {
                 type="button"
                 class="aq-btn-icon aq-btn-wide"
                 data-action="sync-official"
+                data-focus-key="topbar:sync-official"
                 title="单次只读采集 agy usage --json 并上传官方剩余百分比与重置时间"
                 ${uiState.syncingOfficial ? 'disabled' : ''}
               >
@@ -492,6 +544,7 @@ export function renderTopBar(snap: WorkerStatusSnapshot): string {
           type="button"
           class="aq-btn-icon"
           data-action="sync-now"
+          data-focus-key="topbar:sync-now"
           title="立即扫描并同步"
           ${uiState.syncing ? 'disabled' : ''}
         >
@@ -502,6 +555,7 @@ export function renderTopBar(snap: WorkerStatusSnapshot): string {
           type="button"
           class="aq-btn-icon ${uiState.configOpen ? 'is-active' : ''}"
           data-action="toggle-config"
+          data-focus-key="topbar:toggle-config"
           title="展开或收起配置与本机同步详情"
         >
           ${SVG.settings}
@@ -538,7 +592,7 @@ function renderAlertStrip(snap: WorkerStatusSnapshot): string {
     return `
       <div class="aq-alert-strip tone-warn">
         <span class="aq-alert-strip-text">已暂停上报（个人号模式 · 仅保持心跳）</span>
-        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="toggle-paused">恢复</button>
+        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="toggle-paused" data-focus-key="alert:toggle-paused">恢复</button>
       </div>
     `
   }
@@ -586,6 +640,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
               type="button"
               class="aq-btn-icon"
               data-action="toggle-paused"
+              data-focus-key="config:toggle-paused"
               title="${conn.paused ? '恢复后台自动上报' : '暂停后台上报'}"
             >
               ${conn.paused ? SVG.play : SVG.pause}
@@ -692,6 +747,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
               type="button"
               class="aq-btn-ghost aq-btn-xs"
               data-action="sync-official"
+              data-focus-key="config:sync-official"
               title="手动执行一次只读 agy usage --json 并上传官方余量"
               ${uiState.syncingOfficial ? 'disabled' : ''}
             >${uiState.syncingOfficial ? '上传中…' : '上传官方余量'}</button>
@@ -700,7 +756,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
         </div>
 
         <div class="aq-form-actions">
-          <button type="submit" class="aq-btn-primary" ${uiState.saving ? 'disabled' : ''}>
+          <button type="submit" class="aq-btn-primary" data-focus-key="config:submit" ${uiState.saving ? 'disabled' : ''}>
             ${uiState.saving ? '正在自动上车...' : '保存并自动上车'}
           </button>
           ${
@@ -709,6 +765,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
                   type="button"
                   class="aq-btn-ghost"
                   data-action="rescan-all"
+                  data-focus-key="config:rescan-all"
                   title="重置偏移并按当前邮箱重扫本地日志"
                   ${uiState.syncing ? 'disabled' : ''}
                 >全量重扫</button>`
@@ -727,7 +784,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
               placeholder="agys_enr_..."
               style="flex:1;min-width:0;"
             />
-            <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="rebind-grant">使用授权码重绑</button>
+            <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="rebind-grant" data-focus-key="config:rebind-grant">使用授权码重绑</button>
           </div>
         </div>
 
@@ -868,6 +925,7 @@ export function renderSharedPoolHero(
                 type="button"
                 class="aq-btn-ghost aq-btn-xs"
                 data-action="sync-official"
+                data-focus-key="hero:sync-official"
                 ${uiState.syncingOfficial ? 'disabled' : ''}
               >${uiState.syncingOfficial ? '上传中…' : '上传官方余量'}</button>`
         }
@@ -1034,149 +1092,280 @@ export function renderSelfFocusStrip(
   `
 }
 
-/** 清爽双列成员卡片：全部池且非今日时独立展示 Gemini 与 Claude 双池进度，占全队已用不受切换影响。 */
+/** 仅预警冒泡：渲染已触发护栏规则胶囊（精简态短名，详细态全名），绝不渲染进度条。 */
+function renderGuardrailPills(rules: GuardrailRuleView[], detailed: boolean): string {
+  if (rules.length === 0) return ''
+  const pills = rules
+    .map((r) => {
+      const cls = r.status === 'critical' ? 'is-critical' : 'is-warn'
+      const label = detailed ? r.name : r.shortName
+      const val = detailed
+        ? `${formatPercent(r.usedPct)} / ${formatPercent(r.limitPct)}`
+        : `${Math.round(r.usedPct)}%/${Math.round(r.limitPct)}%`
+      const title = `${r.name}：${formatPercent(r.usedPct)} / ${formatPercent(r.limitPct)} · ${formatUsd(
+        r.spentUsd
+      )} / ${formatUsd(r.baseUsd)}`
+      return `<span class="aq-mc-alert-pill ${cls} aq-num" title="${esc(title)}">⚠ ${esc(label)} ${esc(val)}</span>`
+    })
+    .join('')
+  return detailed ? `<div class="aq-mc-pills-foot">${pills}</div>` : `<div class="aq-mc-alerts">${pills}</div>`
+}
+
+interface MemberTileView {
+  label: string
+  valueText: string
+  tone: string
+  widthPct: number
+  title: string
+}
+
+/** 单个独立配额池的精简指标块（G/C 实测或参考 + 底部 2.5px 进度边线，已用模式下静默 0% 空闲池）。 */
+function buildPoolTileView(
+  pq: MemberPoolQuota,
+  key: string,
+  displayMode: DisplayMode,
+  useLetter: boolean
+): MemberTileView {
+  const disp = resolvePoolQuotaDisplay(pq, displayMode, key)
+  const poolName = key === 'claude_gpt' ? 'Claude' : 'Gemini'
+  const letter = key === 'claude_gpt' ? 'C' : 'G'
+  const src = disp.isCalibrated ? '实测' : '参考'
+  const idleMuted = !disp.isRemaining && disp.usedPct <= 0.001
+  const tone = idleMuted ? 'muted' : disp.tone
+  const title = `${poolName} ${src} · 已用 ${formatUsd(pq.spent_usd)} / ${formatUsd(pq.cap_usd)} (${formatPercent(
+    disp.usedPct
+  )})`
+  return {
+    label: useLetter ? `${letter} ${src}` : `${poolName} ${src}`,
+    valueText: disp.valueText,
+    tone,
+    widthPct: disp.barWidthPct,
+    title
+  }
+}
+
+/** 无独立池配额时的个人额度指标块（兼容旧版服务端）。 */
+function buildPersonalTileView(
+  q: ReturnType<typeof resolveMemberDisplayState>,
+  member: MemberCard
+): MemberTileView {
+  const isRemaining = q.isRemaining
+  const valueText = isRemaining
+    ? q.isOver
+      ? `超 +${formatPercent(q.overPct)}`
+      : `剩 ${formatPercent(q.remainingPct)}`
+    : `用 ${formatPercent(q.effectiveUsedPct)}`
+  const title = `${q.personalLabel} · 已用 ${formatUsd(member.cost_usd)} / ${formatUsd(
+    q.effectiveCapUsd
+  )} (${formatPercent(q.effectiveUsedPct)})`
+  return {
+    label: q.isCalibrated ? '个人实测' : '个人参考',
+    valueText,
+    tone: q.tone,
+    widthPct: q.barWidthPct,
+    title
+  }
+}
+
+function renderCompactTile(tile: MemberTileView): string {
+  return `<div class="aq-mc-tile" title="${esc(tile.title)}">
+    <span class="aq-mc-tile-label">${esc(tile.label)}</span>
+    <span class="aq-mc-tile-val aq-num tone-${esc(tile.tone)}">${esc(tile.valueText)}</span>
+    <span class="aq-mc-tile-track"><span class="aq-mc-tile-fill tone-${esc(
+      tile.tone
+    )}" style="display:block;width:${tile.widthPct}%"></span></span>
+  </div>`
+}
+
+function renderShareTile(q: ReturnType<typeof resolveMemberDisplayState>): string {
+  const width = clampProgressPct(q.teamSharePct)
+  const title = `占全队 ${formatPercent(q.teamSharePct)} · 均摊基准 ${formatPercent(q.benchmarkPct)}`
+  return `<div class="aq-mc-tile" title="${esc(title)}">
+    <span class="aq-mc-tile-label">占全队</span>
+    <span class="aq-mc-tile-val aq-num tone-accent">${esc(formatPercent(q.teamSharePct))}</span>
+    <span class="aq-mc-tile-track">
+      <span class="aq-mc-tile-fill tone-accent" style="display:block;width:${width}%"></span>
+      ${q.benchmarkPct > 0 ? `<span class="aq-mc-tile-tick" style="left:${q.benchmarkPct}%"></span>` : ''}
+    </span>
+  </div>`
+}
+
+/** 详细态：水平对齐三列进度行（标签 | 进度条 | 右侧定宽数值 + 附注）。 */
+function renderDetailPoolRow(
+  pq: MemberPoolQuota,
+  key: string,
+  displayMode: DisplayMode,
+  useLetter: boolean
+): string {
+  const disp = resolvePoolQuotaDisplay(pq, displayMode, key)
+  const poolName = key === 'claude_gpt' ? 'Claude' : 'Gemini'
+  const letter = key === 'claude_gpt' ? 'C' : 'G'
+  const src = disp.isCalibrated ? '实测' : '参考'
+  const idleMuted = !disp.isRemaining && disp.usedPct <= 0.001
+  const tone = idleMuted ? 'muted' : disp.tone
+  const pctText = formatPercent(disp.isRemaining ? disp.remainingPct : disp.usedPct)
+  const capText = disp.isRemaining
+    ? disp.isOver
+      ? `超 ${formatUsd(Math.max(0, Number(pq.spent_usd) - Number(pq.cap_usd)))}`
+      : `剩 ${formatUsdCompact(disp.remainingUsd)}`
+    : `${formatUsdCompact(pq.spent_usd)}/${formatUsdCompact(pq.cap_usd)}`
+  const title = `${poolName} ${src} · 已用 ${formatUsd(pq.spent_usd)} / ${formatUsd(pq.cap_usd)} (${formatPercent(
+    disp.usedPct
+  )})`
+  return `<div class="aq-mc-hrow" title="${esc(title)}">
+    <span class="aq-mc-hrow-label">${esc(useLetter ? `${letter} ${src}` : `${poolName} ${src}`)}</span>
+    <div class="aq-bar-track aq-bar-thin"><div class="aq-bar-fill tone-${esc(
+      tone
+    )}" style="width:${disp.barWidthPct}%"></div></div>
+    <span class="aq-mc-hrow-val aq-num"><span class="aq-mc-hrow-pct tone-${esc(
+      tone
+    )}">${esc(pctText)}</span><span class="aq-mc-hrow-cap">${esc(capText)}</span></span>
+  </div>`
+}
+
+function renderDetailShareRow(q: ReturnType<typeof resolveMemberDisplayState>): string {
+  const width = clampProgressPct(q.teamSharePct)
+  const title = `占全队 ${formatPercent(q.teamSharePct)} · 均摊基准 ${formatPercent(q.benchmarkPct)}`
+  return `<div class="aq-mc-hrow" title="${esc(title)}">
+    <span class="aq-mc-hrow-label">占全队</span>
+    <div class="aq-bar-track aq-bar-thin has-benchmark">
+      <div class="aq-bar-fill tone-accent" style="width:${width}%"></div>
+      ${q.benchmarkPct > 0 ? `<span class="aq-benchmark" style="left:${q.benchmarkPct}%"></span>` : ''}
+    </div>
+    <span class="aq-mc-hrow-val aq-num"><span class="aq-mc-hrow-pct tone-accent">${esc(
+      formatPercent(q.teamSharePct)
+    )}</span><span class="aq-mc-hrow-cap">${esc(`均 ${Math.round(q.benchmarkPct)}%`)}</span></span>
+  </div>`
+}
+
+/**
+ * 成员卡片：全局「精简 / 详细」双密度 + 精简态单卡原地展开。
+ * - 仅预警冒泡：两种密度均只展示 warn / critical 护栏规则胶囊，绝不渲染 0% 进度条墙；
+ * - 占全队比例与均摊基准竖线在剩余 / 已用双模式下永不反转。
+ */
 export function renderMemberCard(
   member: MemberCard,
   displayMode: DisplayMode,
   pool: DashboardPool = 'all',
-  win: DashboardWindow = '7d'
+  win: DashboardWindow = '7d',
+  cardDensity: MemberCardDensity = 'compact',
+  expanded = false
 ): string {
+  const density = normalizeCardDensity(cardDensity)
+  const isDetail = density === 'detail' || expanded
+  const isCompactGlobal = density === 'compact'
   const q = resolveMemberDisplayState(member, displayMode)
   const hb = formatHeartbeatLabel(member.heartbeat_status)
-  const teamBarW = clampProgressPct(q.teamSharePct)
   const dualG = member.pool_quotas?.gemini
   const dualC = member.pool_quotas?.claude_gpt
   const isDual = pool === 'all' && Boolean(dualG && dualC)
+  const rules = toGuardrailRuleViews((member as unknown as Record<string, unknown>).rule_statuses)
+  const memberKey = String(member.id ?? '')
 
-  const rules = Array.isArray((member as unknown as Record<string, unknown>).rule_statuses)
-    ? ((member as unknown as Record<string, unknown>).rule_statuses as Array<Record<string, unknown>>)
-    : []
+  const gDisp = dualG ? resolvePoolQuotaDisplay(dualG, displayMode, 'gemini') : null
+  const cDisp = dualC ? resolvePoolQuotaDisplay(dualC, displayMode, 'claude_gpt') : null
 
-  let personalBarsHtml = ''
-  let capShort = ''
-  let footTitle = ''
-  let cardToneClass = 'card-ok'
+  // 单池场景：按当前过滤池优先，其次回落到唯一存在的池
+  const singlePoolKey = pool === 'claude_gpt' ? 'claude_gpt' : 'gemini'
+  const singlePq =
+    (singlePoolKey === 'claude_gpt' ? dualC : dualG) ?? (dualG ?? dualC) ?? null
+  const singleKey = singlePq
+    ? singlePq === dualC && dualC
+      ? 'claude_gpt'
+      : 'gemini'
+    : singlePoolKey
 
-  if (isDual && dualG && dualC) {
-    const gDisp = resolvePoolQuotaDisplay(dualG, displayMode, 'gemini')
-    const cDisp = resolvePoolQuotaDisplay(dualC, displayMode, 'claude_gpt')
-    const gTooltip = `已用 ${formatUsd(dualG.spent_usd)} / ${gDisp.isCalibrated ? '实测≈' : '参考'}${formatUsd(dualG.cap_usd)} · 份额 ${formatPercent(dualG.quota_pct)}`
-    const cTooltip = `已用 ${formatUsd(dualC.spent_usd)} / ${cDisp.isCalibrated ? '实测≈' : '参考'}${formatUsd(dualC.cap_usd)} · 份额 ${formatPercent(dualC.quota_pct)}`
+  let toneClass = 'card-ok'
+  const hasCritical =
+    member.quota_status === 'critical' ||
+    member.quota_status === 'over' ||
+    rules.some((r) => r.status === 'critical') ||
+    (isDual && Boolean((gDisp && gDisp.tone === 'over') || (cDisp && cDisp.tone === 'over'))) ||
+    (!isDual && q.tone === 'over')
+  const hasWarn =
+    member.quota_status === 'warn' ||
+    rules.some((r) => r.status === 'warn') ||
+    (isDual && Boolean((gDisp && gDisp.tone === 'warn') || (cDisp && cDisp.tone === 'warn'))) ||
+    (!isDual && q.tone === 'warn')
+  if (hasCritical) toneClass = 'card-over'
+  else if (hasWarn) toneClass = 'card-warn'
 
-    personalBarsHtml = `
-      <div class="aq-ratio-block" title="${esc(gTooltip)}">
-        <div class="aq-ratio-meta">
-          <span>${esc(gDisp.label)}</span>
-          <strong class="aq-ratio-val tone-${gDisp.tone} aq-num">${esc(gDisp.valueText)}</strong>
-        </div>
-        <div class="aq-bar-track aq-bar-thin">
-          <div class="aq-bar-fill tone-${gDisp.tone}" style="width: ${gDisp.barWidthPct}%"></div>
-        </div>
-      </div>
+  const interactiveAttrs = isCompactGlobal
+    ? ` data-card-toggle="${esc(memberKey)}" role="button" tabindex="0" aria-expanded="${
+        isDetail ? 'true' : 'false'
+      }" title="${isDetail ? '点击收起为精简视图' : '点击单独展开详细视图'}"`
+    : ''
+  const chev = isCompactGlobal ? `<span class="aq-mc-chev" aria-hidden="true">${isDetail ? '▾' : '▸'}</span>` : ''
+  const costHtml = `<span class="aq-member-cost aq-num">${esc(formatUsd(member.cost_usd))}</span>`
+  const selfTag = member.is_self ? '<span class="aq-tag aq-tag-self">我</span>' : ''
 
-      <div class="aq-ratio-block" title="${esc(cTooltip)}">
-        <div class="aq-ratio-meta">
-          <span>${esc(cDisp.label)}</span>
-          <strong class="aq-ratio-val tone-${cDisp.tone} aq-num">${esc(cDisp.valueText)}</strong>
-        </div>
-        <div class="aq-bar-track aq-bar-thin">
-          <div class="aq-bar-fill tone-${cDisp.tone}" style="width: ${cDisp.barWidthPct}%"></div>
-        </div>
-      </div>
-    `
-    capShort = gDisp.isRemaining
-      ? `G ${dualG.used_pct >= 100 ? '超 ' + formatUsd(dualG.spent_usd - dualG.cap_usd) : '剩 ' + formatUsdCompact(dualG.remaining_usd)} · C ${dualC.used_pct >= 100 ? '超 ' + formatUsd(dualC.spent_usd - dualC.cap_usd) : '剩 ' + formatUsdCompact(dualC.remaining_usd)}`
-      : `G ${formatUsdCompact(dualG.spent_usd)}/${formatUsdCompact(dualG.cap_usd)} · C ${formatUsdCompact(dualC.spent_usd)}/${formatUsdCompact(dualC.cap_usd)}`
-    footTitle = `${gTooltip} | ${cTooltip}`
+  const headLeft = `<div class="aq-mc-left">
+      <span class="aq-hb-dot tone-${hb.tone}" title="${esc(hb.label)}"></span>
+      <span class="aq-member-name" title="${esc(member.name)}">${esc(member.name)}</span>
+      ${selfTag}
+      ${isDual ? `<span class="aq-mc-share aq-num">占 ${esc(formatPercent(q.teamSharePct))}</span>` : ''}
+    </div>`
 
-    if (
-      gDisp.tone === 'over' ||
-      cDisp.tone === 'over' ||
-      member.quota_status === 'critical' ||
-      member.quota_status === 'over' ||
-      rules.some((r) => r.status === 'critical')
-    ) {
-      cardToneClass = 'card-over'
-    } else if (
-      gDisp.tone === 'warn' ||
-      cDisp.tone === 'warn' ||
-      member.quota_status === 'warn' ||
-      rules.some((r) => r.status === 'warn')
-    ) {
-      cardToneClass = 'card-warn'
+  if (!isDetail) {
+    const tiles: string[] = []
+    if (isDual && dualG && dualC) {
+      tiles.push(renderCompactTile(buildPoolTileView(dualG, 'gemini', displayMode, true)))
+      tiles.push(renderCompactTile(buildPoolTileView(dualC, 'claude_gpt', displayMode, true)))
+    } else {
+      tiles.push(
+        renderCompactTile(
+          singlePq ? buildPoolTileView(singlePq, singleKey, displayMode, false) : buildPersonalTileView(q, member)
+        )
+      )
+      tiles.push(renderShareTile(q))
     }
-  } else {
-    personalBarsHtml = `
-      <div class="aq-ratio-block">
-        <div class="aq-ratio-meta">
-          <span>${esc(q.displayLabel)}</span>
-          <strong class="aq-ratio-val tone-${q.tone} aq-num">${esc(q.displayValueText)}</strong>
-        </div>
-        <div class="aq-bar-track aq-bar-thin">
-          <div class="aq-bar-fill tone-${q.tone}" style="width: ${q.barWidthPct}%"></div>
-        </div>
+    return `
+    <article data-member-card-id="${esc(memberKey)}" class="aq-member-card aq-mc-compact ${toneClass} ${member.is_self ? 'is-self' : ''}${interactiveAttrs ? ' is-clickable' : ''}"${interactiveAttrs}>
+      <div class="aq-mc-top">
+        ${headLeft}
+        <div class="aq-mc-right">${costHtml}${chev}</div>
       </div>
-    `
-    capShort = q.isRemaining
-      ? q.isOver
-        ? `超 ${formatUsd(member.cost_usd - q.effectiveCapUsd)}`
-        : `剩 ${formatUsdCompact(q.remainingUsd)}`
-      : q.isCalibrated
-        ? `均摊 ≈ ${formatUsdCompact(q.effectiveCapUsd)}`
-        : `均摊 ${formatUsdCompact(q.effectiveCapUsd)}`
-    footTitle = q.isCalibrated
-      ? `实测满池均摊 ${formatUsd(q.effectiveCapUsd)} · 静态参考均摊 ${formatUsd(q.referenceCapUsd)}`
-      : `静态参考均摊 ${formatUsd(q.effectiveCapUsd)}`
-
-    if (q.tone === 'over' || member.quota_status === 'critical' || member.quota_status === 'over' || rules.some((r) => r.status === 'critical')) {
-      cardToneClass = 'card-over'
-    } else if (q.tone === 'warn' || member.quota_status === 'warn' || rules.some((r) => r.status === 'warn')) {
-      cardToneClass = 'card-warn'
-    }
+      <div class="aq-mc-tiles">${tiles.join('')}</div>
+      ${renderGuardrailPills(rules, false)}
+    </article>
+  `
   }
 
+  const rows: string[] = []
+  if (isDual && dualG && dualC) {
+    rows.push(renderDetailPoolRow(dualG, 'gemini', displayMode, true))
+    rows.push(renderDetailPoolRow(dualC, 'claude_gpt', displayMode, true))
+  } else if (singlePq) {
+    rows.push(renderDetailPoolRow(singlePq, singleKey, displayMode, false))
+  } else {
+    const pctText = formatPercent(q.isRemaining ? (q.isOver ? 0 : q.remainingPct) : q.effectiveUsedPct)
+    const capText = q.isRemaining
+      ? q.isOver
+        ? `超 ${formatUsd(Math.max(0, Number(member.cost_usd) - Number(q.effectiveCapUsd)))}`
+        : `剩 ${formatUsdCompact(q.remainingUsd)}`
+      : `${formatUsdCompact(member.cost_usd)}/${formatUsdCompact(q.effectiveCapUsd)}`
+    rows.push(`<div class="aq-mc-hrow" title="${esc(q.personalLabel)}">
+      <span class="aq-mc-hrow-label">${esc(q.isCalibrated ? '个人实测' : '个人参考')}</span>
+      <div class="aq-bar-track aq-bar-thin"><div class="aq-bar-fill tone-${esc(
+        q.tone
+      )}" style="width:${q.barWidthPct}%"></div></div>
+      <span class="aq-mc-hrow-val aq-num"><span class="aq-mc-hrow-pct tone-${esc(
+        q.tone
+      )}">${esc(pctText)}</span><span class="aq-mc-hrow-cap">${esc(capText)}</span></span>
+    </div>`)
+  }
+  rows.push(renderDetailShareRow(q))
+
   return `
-    <article class="aq-member-card ${cardToneClass} ${member.is_self ? 'is-self' : ''}">
-      <div class="aq-member-top">
-        <div class="aq-member-name-wrap">
-          <span class="aq-hb-dot tone-${hb.tone}" title="${esc(hb.label)}"></span>
-          <span class="aq-member-name" title="${esc(member.name)}">${esc(member.name)}</span>
-          ${member.is_self ? '<span class="aq-tag aq-tag-self">我</span>' : ''}
-        </div>
-        <span class="aq-member-cost aq-num">${esc(formatUsd(member.cost_usd))}</span>
+    <article data-member-card-id="${esc(memberKey)}" class="aq-member-card aq-mc-detail ${toneClass} ${member.is_self ? 'is-self' : ''}${interactiveAttrs ? ' is-clickable' : ''}"${interactiveAttrs}>
+      <div class="aq-mc-top">
+        ${headLeft}
+        <div class="aq-mc-right">${costHtml}<span class="aq-mc-events aq-num">${esc(
+          `${member.event_count ?? 0} 次`
+        )}</span>${chev}</div>
       </div>
-
-      ${personalBarsHtml}
-
-      <div class="aq-ratio-block">
-        <div class="aq-ratio-meta">
-          <span>占全队已用</span>
-          <strong class="aq-ratio-val tone-accent aq-num">${esc(formatPercent(q.teamSharePct))}</strong>
-        </div>
-        <div class="aq-bar-track aq-bar-thin has-benchmark">
-          <div class="aq-bar-fill tone-accent" style="width: ${teamBarW}%"></div>
-          ${q.benchmarkPct > 0 ? `<span class="aq-benchmark" style="left: ${q.benchmarkPct}%" title="均摊基准 ${esc(formatPercent(member.share_pct))}"></span>` : ''}
-        </div>
-      </div>
-
-      <div class="aq-member-foot aq-num">
-        <span class="aq-member-foot-item" title="${esc(footTitle)}">${esc(capShort)}</span>
-        <span class="aq-member-foot-item">${member.event_count ?? 0} 次</span>
-      </div>
-      ${rules.length > 0
-        ? `<div class="aq-member-rules">
-          ${rules.map((rs) => {
-            const pct = Math.max(0, Math.min(100, Number(rs.used_pct ?? 0)))
-            const status = String(rs.status ?? 'ok')
-            const tone = status === 'critical' ? 'tone-over' : (status === 'warn' ? 'tone-warn' : 'tone-ok')
-            return `<div class="aq-member-rule-row">
-              <span class="aq-member-rule-name">${esc(String(rs.name ?? ''))}</span>
-              <span class="aq-num">${esc(formatPercent(Number(rs.used_pct ?? 0)))} / ${esc(formatPercent(Number(rs.limit_pct ?? 0)))}</span>
-              <div class="aq-bar-track aq-bar-thin"><div class="aq-bar-fill ${tone}" style="width: ${pct}%"></div></div>
-            </div>`
-          }).join('')}
-        </div>`
-        : ''}
+      <div class="aq-mc-rows">${rows.join('')}</div>
+      ${renderGuardrailPills(rules, true)}
     </article>
   `
 }
@@ -1189,6 +1378,7 @@ export function renderDashboardArea(snap: WorkerStatusSnapshot): string {
   const win = snap.dashboardWindow
   const pool = snap.dashboardPool
   const displayMode = normalizeDisplayMode(snap.displayMode)
+  const cardDensity = normalizeCardDensity(snap.cardDensity)
 
   const filtersHtml = `
     <div class="aq-filters">
@@ -1262,7 +1452,22 @@ export function renderDashboardArea(snap: WorkerStatusSnapshot): string {
 
     <div class="aq-section-head">
       <span class="aq-section-title">全队成员（${members.length}）</span>
-      <span class="aq-field-hint aq-num">${team.event_count} 次 · 缓存 ${esc(formatPercent(team.cache_hit_rate))}</span>
+      <div class="aq-section-actions">
+        <span class="aq-field-hint aq-num">${team.event_count} 次 · 缓存 ${esc(formatPercent(team.cache_hit_rate))}</span>
+        <div class="aq-seg aq-seg-2 aq-density-seg" role="tablist" aria-label="成员卡片密度">
+          ${CARD_DENSITY_OPTIONS.map(
+            (opt) => `
+            <button
+              type="button"
+              class="aq-seg-btn ${cardDensity === opt.value ? 'is-active' : ''}"
+              role="tab"
+              aria-selected="${cardDensity === opt.value ? 'true' : 'false'}"
+              data-card-density="${opt.value}"
+            >${esc(opt.label)}</button>
+          `
+          ).join('')}
+        </div>
+      </div>
     </div>
     ${
       members.length > 1
@@ -1284,7 +1489,18 @@ export function renderDashboardArea(snap: WorkerStatusSnapshot): string {
     <div class="aq-member-list">
       ${
         members.length > 0
-          ? members.map((m) => renderMemberCard(m, displayMode, pool, win)).join('')
+          ? members
+              .map((m) =>
+                renderMemberCard(
+                  m,
+                  displayMode,
+                  pool,
+                  win,
+                  cardDensity,
+                  uiState.expandedMemberIds.has(String(m.id ?? ''))
+                )
+              )
+              .join('')
           : '<div class="aq-card aq-empty">当前时间窗口暂无成员用量记录</div>'
       }
     </div>
@@ -1292,7 +1508,7 @@ export function renderDashboardArea(snap: WorkerStatusSnapshot): string {
     ${
       snap.connection.serverUrl
         ? `
-      <button type="button" class="aq-footer-link" data-action="open-web">
+      <button type="button" class="aq-footer-link" data-action="open-web" data-focus-key="footer:open-web">
         <span>在浏览器打开完整网页看板</span>
         ${SVG.external}
       </button>
@@ -1300,6 +1516,131 @@ export function renderDashboardArea(snap: WorkerStatusSnapshot): string {
         : ''
     }
   `
+}
+
+export type FocusKind =
+  | 'focus-key'
+  | 'member'
+  | 'field'
+  | 'tg-pref'
+  | 'action'
+  | 'window'
+  | 'pool'
+  | 'display-mode'
+  | 'card-density'
+
+export interface FocusSnapshot {
+  kind: FocusKind
+  key: string
+  selectionStart?: number
+  selectionEnd?: number
+  selectionDirection?: 'forward' | 'backward' | 'none'
+}
+
+const FOCUS_KINDS: ReadonlyArray<{ kind: FocusKind; attr: string }> = [
+  { kind: 'focus-key', attr: 'data-focus-key' },
+  { kind: 'member', attr: 'data-member-card-id' },
+  { kind: 'field', attr: 'data-field' },
+  { kind: 'tg-pref', attr: 'data-tg-pref' },
+  { kind: 'action', attr: 'data-action' },
+  { kind: 'window', attr: 'data-window' },
+  { kind: 'pool', attr: 'data-pool' },
+  { kind: 'display-mode', attr: 'data-display-mode' },
+  { kind: 'card-density', attr: 'data-card-density' }
+]
+
+/** 重绘目标是否仍可安全聚焦：通用排除禁用、inert 与显式负 tabindex，成员卡还需保持 tabindex=0。 */
+function isRestorableFocusTarget(el: Element, kind: FocusKind): boolean {
+  const target = el as unknown as { disabled?: unknown; tabIndex?: unknown }
+  if (target.disabled === true) return false
+  if (typeof el.hasAttribute === 'function') {
+    if (el.hasAttribute('disabled') || el.hasAttribute('inert')) return false
+    if (typeof el.closest === 'function' && el.closest('[inert]')) return false
+  }
+  const tabAttr = typeof el.getAttribute === 'function' ? el.getAttribute('tabindex') : null
+  if (tabAttr !== null && Number(tabAttr) < 0) return false
+  if (typeof target.tabIndex === 'number' && target.tabIndex < 0) return false
+  if (kind === 'member' && tabAttr !== '0') return false
+  return true
+}
+
+/** 捕获 root 内当前焦点控件的最小稳定描述（优先区域唯一 data-focus-key，再回退到成员卡/字段/动作/分段按钮），供整树重绘后恢复。 */
+export function captureFocusSnapshot(
+  root: ParentNode,
+  activeElement?: Element | null
+): FocusSnapshot | null {
+  const doc: Document | null = typeof document !== 'undefined' ? document : null
+  const active = activeElement !== undefined ? activeElement : doc ? doc.activeElement : null
+  if (!active) return null
+  const rootNode = root as unknown as Node
+  if (typeof rootNode.contains === 'function' && active !== (root as unknown as Node) && !rootNode.contains(active)) {
+    return null
+  }
+  for (const { kind, attr } of FOCUS_KINDS) {
+    const el = active as Element
+    if (typeof el.getAttribute !== 'function') continue
+    const value = el.getAttribute(attr)
+    if (value === null) continue
+    const snap: FocusSnapshot = { kind, key: value }
+    if (kind === 'field') {
+      const input = active as HTMLInputElement
+      try {
+        if (typeof input.selectionStart === 'number') {
+          snap.selectionStart = input.selectionStart
+          snap.selectionEnd =
+            typeof input.selectionEnd === 'number' ? input.selectionEnd : input.selectionStart
+          snap.selectionDirection = input.selectionDirection ?? 'none'
+        }
+      } catch {
+        // number 等输入类型不支持 selectionStart，仅恢复焦点
+      }
+    }
+    return snap
+  }
+  return null
+}
+
+/** 重绘后按稳定键恢复焦点（成员卡必须仍可聚焦），文本输入同时恢复光标区间。 */
+export function restoreFocusSnapshot(root: ParentNode, snap: FocusSnapshot | null): void {
+  if (!snap) return
+  const entry = FOCUS_KINDS.find((item) => item.kind === snap.kind)
+  if (!entry) return
+  if (typeof (root as unknown as ParentNode).querySelectorAll !== 'function') return
+  const nodes = Array.from((root as unknown as ParentNode).querySelectorAll(`[${entry.attr}]`))
+  let match: HTMLElement | null = null
+  for (const node of nodes) {
+    const el = node as Element
+    if (el.getAttribute(entry.attr) !== snap.key) continue
+    if (!isRestorableFocusTarget(el, snap.kind)) continue
+    match = node as HTMLElement
+    break
+  }
+  if (!match || (match as HTMLButtonElement).disabled) return
+  if (typeof match.focus !== 'function') return
+  try {
+    match.focus({ preventScroll: true })
+  } catch {
+    try {
+      match.focus()
+    } catch {
+      return
+    }
+  }
+  if (
+    snap.kind === 'field' &&
+    snap.selectionStart !== undefined &&
+    typeof (match as HTMLInputElement).setSelectionRange === 'function'
+  ) {
+    try {
+      ;(match as HTMLInputElement).setSelectionRange(
+        snap.selectionStart,
+        snap.selectionEnd ?? snap.selectionStart,
+        snap.selectionDirection
+      )
+    } catch {
+      // 某些 input 类型不支持 setSelectionRange，焦点已恢复即可
+    }
+  }
 }
 
 function render(): void {
@@ -1314,6 +1655,7 @@ function render(): void {
   }
 
   const snap = uiState.snapshot
+  const focusSnapshot = captureFocusSnapshot(rootEl)
   rootEl.innerHTML = `
     <div class="aq-app">
       ${renderTopBar(snap)}
@@ -1328,6 +1670,7 @@ function render(): void {
       ${renderDashboardArea(snap)}
     </div>
   `
+  restoreFocusSnapshot(rootEl, focusSnapshot)
 }
 
 function bindEvents(signal: AbortSignal): void {
@@ -1335,7 +1678,7 @@ function bindEvents(signal: AbortSignal): void {
     'click',
     (event) => {
       const target = (event.target as HTMLElement | null)?.closest<HTMLElement>(
-        '[data-action], [data-window], [data-pool], [data-display-mode]'
+        '[data-action], [data-window], [data-pool], [data-display-mode], [data-card-density]'
       )
       if (!target) return
 
@@ -1401,7 +1744,42 @@ function bindEvents(signal: AbortSignal): void {
       const mode = target.dataset.displayMode as DisplayMode | undefined
       if (mode && uiState.snapshot) {
         void handleDisplayModeChange(mode)
+        return
       }
+
+      const density = target.dataset.cardDensity as MemberCardDensity | undefined
+      if (density) {
+        void handleCardDensityChange(density)
+      }
+    },
+    { signal }
+  )
+
+  // 精简态单卡原地展开：整卡可点击，但卡片内嵌套的按钮/链接/输入等交互元素不得触发
+  document.addEventListener(
+    'click',
+    (event) => {
+      const target = event.target as HTMLElement | null
+      if (!target) return
+      if (target.closest('button, a, input, select, textarea, label')) return
+      const card = target.closest<HTMLElement>('[data-card-toggle]')
+      if (!card) return
+      toggleMemberCardExpand(card.dataset.cardToggle ?? '')
+    },
+    { signal }
+  )
+
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return
+      const target = event.target as HTMLElement | null
+      if (!target) return
+      const card = target.closest<HTMLElement>('[data-card-toggle]')
+      if (!card || !target.closest('[data-card-toggle]')) return
+      if (target.closest('button, a, input, select, textarea, label')) return
+      event.preventDefault()
+      toggleMemberCardExpand(card.dataset.cardToggle ?? '')
     },
     { signal }
   )
@@ -1542,6 +1920,14 @@ export async function handleUnbindTg(): Promise<void> {
     if (gen !== uiState.tgOpGen) return
     uiState.tgBusy = false
     render()
+  }
+}
+
+/** 暴露卡片密度与单卡展开态供面板与测试观测（纯内存态，不落盘）。 */
+export function getPanelCardDensityDebugState(): { cardDensity: string; expandedMemberIds: string[] } {
+  return {
+    cardDensity: normalizeCardDensity(uiState.snapshot?.cardDensity),
+    expandedMemberIds: Array.from(uiState.expandedMemberIds)
   }
 }
 
