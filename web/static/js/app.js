@@ -11,8 +11,6 @@
     activeTab: "dashboard",
     windowKey: "7d",
     displayMode: "remaining",
-    cardDensity: "compact",
-    expandedMemberIds: new Set(),
     lastDashboardCache: null,
     dashboardFetchSeq: 0,
     poolFilter: "all",
@@ -110,32 +108,27 @@
     applyTheme(next);
   }
 
-  const CARD_DENSITY_STORAGE_KEY = "agy_scout_web_card_density";
-
-  function normalizeCardDensity(raw) {
-    return raw === "detail" ? "detail" : "compact";
+  function resolveCapTag(capSource) {
+    if (capSource === "calibrated") return "实测";
+    if (capSource === "estimated") return "推算";
+    return "参考";
   }
 
-  function loadCardDensity() {
-    try {
-      return normalizeCardDensity(window.localStorage.getItem(CARD_DENSITY_STORAGE_KEY));
-    } catch (_) {
-      return "compact";
+  function describeCapSource(capSource, capConfidence, samplePct) {
+    const pct = Number.isFinite(Number(samplePct)) && Number(samplePct) > 0
+      ? ("样本 " + Number(samplePct).toFixed(1) + "%")
+      : "";
+    if (capSource === "calibrated") {
+      if (capConfidence === "blended") return pct ? ("实测（" + pct + " · 融合历史基线）") : "实测（融合历史基线）";
+      return pct ? ("实测（" + pct + "）") : "实测";
     }
-  }
-
-  function saveCardDensity(density) {
-    const norm = normalizeCardDensity(density);
-    try { window.localStorage.setItem(CARD_DENSITY_STORAGE_KEY, norm); } catch (_) {}
-    return norm;
-  }
-
-  function syncCardDensityButtons() {
-    document.querySelectorAll("#card-density-tabs .seg-btn").forEach((btn) => {
-      const active = normalizeCardDensity(btn.dataset.cardDensity) === state.cardDensity;
-      btn.classList.toggle("active", active);
-      btn.setAttribute("aria-selected", active ? "true" : "false");
-    });
+    if (capSource === "estimated") {
+      if (capConfidence === "historical") return "沿用上周期历史基线";
+      if (capConfidence === "blended") return pct ? ("推算（" + pct + " · 融合历史基线）") : "推算（融合历史基线）";
+      if (capConfidence === "early") return pct ? ("推算（" + pct + "）") : "早期推算";
+      return pct ? ("推算（" + pct + "）") : "推算";
+    }
+    return "参考容量";
   }
 
   /** 仅预警冒泡：保留 warn / critical 规则，隐藏所有 ok 规则。 */
@@ -180,19 +173,6 @@
     }
   }
 
-  function toggleMemberCardExpand(rawId) {
-    if (isTenantBlocked()) return;
-    const cache = getUsableDashboardCache();
-    if (!cache) return;
-    const id = String(rawId ?? "");
-    if (!id) return;
-    if (state.cardDensity !== "compact") return;
-    if (state.expandedMemberIds.has(id)) state.expandedMemberIds.delete(id);
-    else state.expandedMemberIds.add(id);
-    const view = dashboardViewFromCache(cache);
-    if (!renderMemberCards(cache.data, id, view)) renderMemberCards(cache.data, null, view);
-  }
-
   function renderServerVersion(ver) {
     const raw = typeof ver === "string" ? ver.trim() : "";
     if (raw) {
@@ -216,9 +196,7 @@
   async function init() {
     state.themeMode = loadThemePreference();
     applyTheme(state.themeMode);
-    state.cardDensity = loadCardDensity();
     bindEvents();
-    syncCardDensityButtons();
     try {
       const me = await U.api("/api/auth/me");
       renderServerVersion(me && me.version);
@@ -398,7 +376,7 @@
     if (manualBtn) manualBtn.disabled = Boolean(blocked || !state.currentCarpool);
     const poolFilter = $("pool-filter");
     if (poolFilter) poolFilter.disabled = blocked;
-    document.querySelectorAll("#window-tabs .seg-btn, #display-mode-tabs .seg-btn, #card-density-tabs .seg-btn, #owner-tabs .tab-btn").forEach((b) => {
+    document.querySelectorAll("#window-tabs .seg-btn, #display-mode-tabs .seg-btn, #owner-tabs .tab-btn").forEach((b) => {
       b.disabled = blocked;
     });
     for (const id of ["pool-cards", "member-cards"]) {
@@ -419,7 +397,6 @@
   function enterTenantUnconfirmed(message, { clearIdentity = true } = {}) {
     state.carpoolGeneration += 1;
     state.tenantUnconfirmed = true;
-    state.expandedMemberIds.clear();
     invalidateDashboardCache();
     invalidateCodeOperations();
     state.tgFormHydratedCarpoolId = 0;
@@ -478,7 +455,6 @@
   function resetToDashboardState() {
     beginAuthTransition();
     state.activeTab = "dashboard";
-    state.expandedMemberIds.clear();
     state.members = [];
     state.pricing = [];
     state.rules = [];
@@ -654,44 +630,6 @@
       });
     });
 
-    const densityTabs = $("card-density-tabs");
-    if (densityTabs) {
-      densityTabs.addEventListener("click", (e) => {
-        if (isTenantBlocked()) return;
-        const cache = getUsableDashboardCache();
-        if (!cache) return;
-        const btn = e.target.closest("button[data-card-density]");
-        if (!btn) return;
-        const nextDensity = normalizeCardDensity(btn.dataset.cardDensity);
-        if (nextDensity === state.cardDensity) return;
-        state.cardDensity = saveCardDensity(nextDensity);
-        state.expandedMemberIds.clear();
-        syncCardDensityButtons();
-        renderMemberCards(cache.data, null, dashboardViewFromCache(cache));
-      });
-    }
-
-    const memberCardsBox = $("member-cards");
-    if (memberCardsBox) {
-      memberCardsBox.addEventListener("click", (e) => {
-        if (isTenantBlocked()) return;
-        if (isInteractiveTarget(e.target)) return;
-        const card = e.target.closest("[data-card-toggle]");
-        if (!card) return;
-        toggleMemberCardExpand(card.dataset.cardToggle);
-      });
-      memberCardsBox.addEventListener("keydown", (e) => {
-        if (isTenantBlocked()) return;
-        if (!getUsableDashboardCache()) return;
-        if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
-        if (isInteractiveTarget(e.target)) return;
-        const card = e.target.closest("[data-card-toggle]");
-        if (!card) return;
-        e.preventDefault();
-        toggleMemberCardExpand(card.dataset.cardToggle);
-      });
-    }
-
     $("pool-filter").addEventListener("change", (e) => {
       if (isTenantBlocked()) return;
       state.poolFilter = e.target.value;
@@ -722,7 +660,6 @@
       const opSeq = ++state.switchOpSeq;
       const authGen = state.authGeneration;
       state.carpoolGeneration += 1;
-      state.expandedMemberIds.clear();
       invalidateDashboardCache();
       invalidateCodeOperations();
       state.rotatingCode = false;
@@ -772,7 +709,6 @@
         if (state.switchOpSeq === opSeq && state.authGeneration === authGen) {
           state.switchingCarpool = false;
           state.reconcilingTenant = false;
-          state.expandedMemberIds.clear();
           const selNow = $("carpool-switcher");
           if (selNow) selNow.value = state.currentCarpool ? String(state.currentCarpool.id) : "";
           renderCarpoolCodeBar(state.currentCarpool);
@@ -958,7 +894,6 @@
       if (state.switchOpSeq === opSeq && state.authGeneration === authGen) {
         state.switchingCarpool = false;
         state.reconcilingTenant = false;
-        state.expandedMemberIds.clear();
         const sel = $("carpool-switcher");
         if (sel) sel.value = state.currentCarpool ? String(state.currentCarpool.id) : "";
         renderCarpoolCodeBar(state.currentCarpool);
@@ -1031,17 +966,34 @@
       const poolTone = p.pool === "claude_gpt" ? "claude_gpt" : "gemini";
       const fillTone = usedPct >= 90 ? "critical" : (usedPct >= 75 ? "warn" : poolTone);
       const dotCls = usedPct >= 90 ? "critical" : poolTone;
-      const isTodayCalibrated = p.window_key === "today" && !p.has_official_snapshot && p.cap_source === "calibrated";
-      const badgeCls = (p.cap_source === "calibrated" || isTodayCalibrated) ? "pill ok" : "pill";
-      const badgeText = isTodayCalibrated ? "实测日均" : (p.cap_source === "calibrated" ? "官方校准" : "参考容量");
+      const isCalibrated = p.cap_source === "calibrated";
+      const isEstimated = p.cap_source === "estimated";
+      const hasDynamicCap = isCalibrated || isEstimated;
+      const isTodayDynamic = p.window_key === "today" && !p.has_official_snapshot && hasDynamicCap;
+      const is30dDynamic = p.window_key === "30d" && !p.has_official_snapshot && hasDynamicCap;
+      const capNote = describeCapSource(p.cap_source, p.cap_confidence, p.calibrated_sample_pct);
+      const badgeCls = (hasDynamicCap || isTodayDynamic || is30dDynamic) ? "pill ok" : "pill";
+      const badgeText = isTodayDynamic
+        ? (isCalibrated ? "实测日均" : (p.cap_confidence === "historical" ? "历史日均" : "推算日均"))
+        : is30dDynamic
+          ? (isCalibrated ? "实测折算" : (p.cap_confidence === "historical" ? "历史折算" : "推算折算"))
+          : isCalibrated
+            ? "官方校准"
+            : isEstimated
+              ? (p.cap_confidence === "historical" ? "沿用基线" : "用量推算")
+              : "参考容量";
       const filledCells = Math.round(displayPct / 5);
       const cells = [];
       for (let i = 0; i < 20; i++) {
         cells.push(U.el("div", { class: "seg-cell" + (i < filledCells ? " is-filled " + fillTone : "") }));
       }
       const subTextBase = p.has_official_snapshot
-        ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照"))
-        : (isTodayCalibrated ? "周池实测 ÷ 7 推算" : "尚无官方快照");
+        ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照") + (isEstimated ? (" · " + capNote) : ""))
+        : (isTodayDynamic
+            ? ("周池" + resolveCapTag(p.cap_source) + " ÷ 7 推算")
+            : is30dDynamic
+              ? ("周池" + resolveCapTag(p.cap_source) + " × 30/7 折算")
+              : "尚无官方快照");
       const cycleResetAbs = p.cycle_reset_at ? U.fmtResetShort(p.cycle_reset_at) : "";
       const cycleResetVerb = p.cycle_reset_reason === "official_refill" ? "跟随官方重置" : "手动归零";
       const subText = (p.cycle_reset_at && cycleResetAbs)
@@ -1266,12 +1218,15 @@
 
     const enabledCountForFallback = members.filter((me) => me.member && me.member.enabled).length;
     const defaultEvenBench = enabledCountForFallback > 0 ? (100 / enabledCountForFallback) : 0;
-    const isCompactMode = state.cardDensity === "compact";
     const activePoolKeys = (q) => (q.pool === "claude_gpt" ? "claude_gpt" : "gemini");
     const poolMetaFor = (key) => (pools || []).find((p) => p.pool === key) || null;
     const quotaSource = (key) => {
       const pm = poolMetaFor(key);
-      return pm && pm.cap_source === "calibrated" ? "实测" : "参考";
+      return resolveCapTag(pm && pm.cap_source);
+    };
+    const quotaNote = (key) => {
+      const pm = poolMetaFor(key);
+      return describeCapSource(pm && pm.cap_source, pm && pm.cap_confidence, pm && pm.calibrated_sample_pct);
     };
     const quotaTone = (q, key) => {
       const used = Number(q.used_pct || 0);
@@ -1291,37 +1246,7 @@
         : "用 " + U.fmtPct(usedPct);
       return { isRem, usedPct, remPct, barW, valueText };
     };
-    const buildTile = (q, key, useLetter) => {
-      const poolName = key === "claude_gpt" ? "Claude" : "Gemini";
-      const letter = key === "claude_gpt" ? "C" : "G";
-      const src = quotaSource(key);
-      const d = quotaDisplay(q);
-      const idleMuted = !d.isRem && d.usedPct <= 0.001;
-      const tone = idleMuted ? "muted" : quotaTone(q, key);
-      const title = poolName + " " + src + " · 已用 " + U.fmtUSD(q.spent_usd) + " / " + U.fmtUSD(q.cap_usd) + " (" + U.fmtPct(d.usedPct) + ")";
-      return U.el("div", { class: "mc-tile", title }, [
-        U.el("span", { class: "mc-tile-label", text: (useLetter ? letter : poolName) + " " + src }),
-        U.el("span", { class: "mc-tile-val mc-tone-" + tone, text: d.valueText }),
-        U.el("span", { class: "mc-tile-track" }, [
-          U.el("span", { class: "mc-tile-fill mc-fill-" + tone, style: "display:block;width:" + d.barW + "%" }),
-        ]),
-      ]);
-    };
-    const buildShareTile = (teamSharePct, benchPct) => {
-      const width = Math.max(0, Math.min(100, Number(teamSharePct || 0)));
-      return U.el("div", {
-        class: "mc-tile",
-        title: "占全队 " + U.fmtPct(teamSharePct) + " · 均摊基准 " + U.fmtPct(benchPct),
-      }, [
-        U.el("span", { class: "mc-tile-label", text: "占全队" }),
-        U.el("span", { class: "mc-tile-val mc-tone-accent", text: U.fmtPct(teamSharePct) }),
-        U.el("span", { class: "mc-tile-track" }, [
-          U.el("span", { class: "mc-tile-fill mc-fill-accent", style: "display:block;width:" + width + "%" }),
-          benchPct > 0 ? U.el("span", { class: "mc-tile-tick", style: "left:" + Math.min(100, benchPct) + "%" }) : null,
-        ]),
-      ]);
-    };
-    const buildDetailRow = (q, key, useLetter) => {
+    const buildDetailRow = (q, key) => {
       const poolName = key === "claude_gpt" ? "Claude" : "Gemini";
       const letter = key === "claude_gpt" ? "C" : "G";
       const src = quotaSource(key);
@@ -1337,9 +1262,9 @@
           ? "超 " + U.fmtUSD(Math.max(0, spent - cap))
           : "剩 " + U.fmtUSD(Math.max(0, cap - spent))
         : U.fmtUSD(spent) + " / " + U.fmtUSD(cap);
-      const title = poolName + " " + src + " · 已用 " + U.fmtUSD(spent) + " / " + U.fmtUSD(cap) + " (" + U.fmtPct(d.usedPct) + ")";
+      const title = poolName + " " + quotaNote(key) + " · 已用 " + U.fmtUSD(spent) + " / " + U.fmtUSD(cap) + " (" + U.fmtPct(d.usedPct) + ")";
       return U.el("div", { class: "mbar-row", title }, [
-        U.el("span", { class: "mbar-label", text: (useLetter ? letter : poolName) + " " + src }),
+        U.el("span", { class: "mbar-label", text: letter + " " + src }),
         U.el("div", { class: "mbar-track" }, [
           U.el("div", { class: "mbar-fill " + fillCls, style: "width:" + d.barW.toFixed(1) + "%" }),
         ]),
@@ -1366,21 +1291,19 @@
         ]),
       ]);
     };
-    const buildAlerts = (alertRules, detailed) => {
+    const buildAlerts = (alertRules) => {
       if (!alertRules.length) return null;
       const pills = alertRules.map((rs) => {
         const st = rs.status === "critical" ? "critical" : "warn";
-        const name = detailed ? String(rs.name || "") : shortRuleName(rs.name);
-        const val = detailed
-          ? U.fmtPct(rs.used_pct) + " / " + U.fmtPct(rs.limit_pct)
-          : Math.round(Number(rs.used_pct || 0)) + "%/" + Math.round(Number(rs.limit_pct || 0)) + "%";
+        const name = String(rs.name || "");
+        const val = U.fmtPct(rs.used_pct) + " / " + U.fmtPct(rs.limit_pct);
         return U.el("span", {
           class: "mc-alert-pill is-" + st,
-          title: String(rs.name || "") + "：" + U.fmtPct(rs.used_pct) + " / " + U.fmtPct(rs.limit_pct) + " · " + U.fmtUSD(rs.spent_usd) + " / " + U.fmtUSD(rs.base_usd),
+          title: name + "：" + U.fmtPct(rs.used_pct) + " / " + U.fmtPct(rs.limit_pct) + " · " + U.fmtUSD(rs.spent_usd) + " / " + U.fmtUSD(rs.base_usd),
           text: "⚠ " + name + " " + val,
         });
       });
-      return U.el("div", { class: detailed ? "mc-pills-foot" : "mc-alerts" }, pills);
+      return U.el("div", { class: "mc-pills-foot" }, pills);
     };
 
     function buildCard(me) {
@@ -1405,24 +1328,10 @@
       }
 
       const memberId = String(m.id ?? "");
-      const expanded = state.expandedMemberIds.has(memberId);
-      const isDetail = !isCompactMode || expanded;
       const isDual = viewPoolFilter === "all" && quotas.some((q) => q.pool === "gemini") && quotas.some((q) => q.pool === "claude_gpt");
-      const interactiveAttrs = isCompactMode
-        ? {
-            "data-card-toggle": memberId,
-            role: "button",
-            tabindex: "0",
-            "aria-expanded": isDetail ? "true" : "false",
-            title: isDetail ? "点击收起为精简视图" : "点击单独展开详细视图",
-          }
-        : {};
-      const chev = isCompactMode ? U.el("span", { class: "mc-chev", text: isDetail ? "▾" : "▸" }) : null;
 
       const hbStatus = me.heartbeat_status || (me.online ? "online" : (m.last_heartbeat_at ? "offline_warn" : "never"));
       const hbTitleMap = { online: "在线（10m 内有心跳）", recent: "近期在线（60m 内）", offline_warn: "离线超过 1 小时", never: "从未上报心跳" };
-      const roleChip = (m.role === "admin" || m.role === "captain") ? U.el("span", { class: "pill", text: "管理员" }) : null;
-      const selfChip = me.is_self ? U.el("span", { class: "pill indigo", text: "我" }) : null;
       const calibChip = Math.abs(Number(me.manual_adjustment_usd || 0)) >= 0.005
         ? U.el("span", {
             class: "pill indigo",
@@ -1440,54 +1349,7 @@
           })
         : null;
 
-      if (!isDetail) {
-        const left = [
-          U.el("span", { class: "status-dot " + hbStatus, title: hbTitleMap[hbStatus] || hbStatus }),
-          U.el("span", { class: "mcard-name", text: m.name }),
-          selfChip,
-          roleChip,
-          calibChip,
-          adjustBtn,
-          isDual ? U.el("span", { class: "mc-share", text: "占 " + U.fmtPct(teamSharePct) }) : null,
-        ];
-        const tiles = [];
-        if (isDual) {
-          tiles.push(buildTile(quotas.find((q) => q.pool === "gemini"), "gemini", true));
-          tiles.push(buildTile(quotas.find((q) => q.pool === "claude_gpt"), "claude_gpt", true));
-        } else {
-          const active = quotas[0];
-          if (active) {
-            const key = activePoolKeys(active);
-            tiles.push(buildTile(active, key, false));
-          } else {
-            tiles.push(U.el("div", { class: "mc-tile" }, [
-              U.el("span", { class: "mc-tile-label", text: "额度" }),
-              U.el("span", { class: "mc-tile-val mc-tone-muted", text: "—" }),
-              U.el("span", { class: "mc-tile-track" }, []),
-            ]));
-          }
-          tiles.push(buildShareTile(teamSharePct, benchPct));
-        }
-        const compactChildren = [
-          U.el("div", { class: "mc-top" }, [
-            U.el("div", { class: "mc-left" }, left),
-            U.el("div", { class: "mc-right" }, [
-              U.el("span", { class: "mcard-spend", text: U.fmtUSD(spent) }),
-              chev,
-            ]),
-          ]),
-          U.el("div", { class: "mc-tiles" }, tiles),
-          buildAlerts(alertRules, false),
-        ];
-        return U.el("article", {
-          id: "member-card-" + m.id,
-          "data-member-card-id": memberId,
-          class: "card member-aurora-card mc-compact is-" + cardSeverity + (me.is_self ? " is-self" : "") + (isCompactMode ? " is-clickable" : ""),
-          ...interactiveAttrs,
-        }, compactChildren);
-      }
-
-      // Detail (A style): full identity chips + email/OS subtitle
+      // Unified detailed card view: full identity chips + email/OS subtitle + aligned rows + alert-only pills
       const titleChips = [
         U.el("span", { class: "status-dot " + hbStatus, title: hbTitleMap[hbStatus] || hbStatus }),
         U.el("span", { class: "mcard-name", text: m.name }),
@@ -1525,10 +1387,10 @@
 
       const barRows = [];
       if (isDual) {
-        barRows.push(buildDetailRow(quotas.find((q) => q.pool === "gemini"), "gemini", true));
-        barRows.push(buildDetailRow(quotas.find((q) => q.pool === "claude_gpt"), "claude_gpt", true));
+        barRows.push(buildDetailRow(quotas.find((q) => q.pool === "gemini"), "gemini"));
+        barRows.push(buildDetailRow(quotas.find((q) => q.pool === "claude_gpt"), "claude_gpt"));
       } else if (quotas[0]) {
-        barRows.push(buildDetailRow(quotas[0], activePoolKeys(quotas[0]), false));
+        barRows.push(buildDetailRow(quotas[0], activePoolKeys(quotas[0])));
       }
       barRows.push(buildShareRow(teamSharePct, benchPct));
 
@@ -1592,20 +1454,18 @@
           U.el("div", { class: "mcard-head-right" }, [
             U.el("span", { class: "mcard-spend", text: U.fmtUSD(spent) }),
             U.el("span", { class: verdictCls, text: verdictText }),
-            chev,
           ]),
         ]),
         U.el("div", { class: "mcard-bars" }, barRows),
         modelNode,
         tokenNode,
-        buildAlerts(alertRules, true),
+        buildAlerts(alertRules),
       ];
 
       return U.el("article", {
         id: "member-card-" + m.id,
         "data-member-card-id": memberId,
-        class: "card member-aurora-card mc-detail is-" + cardSeverity + (me.is_self ? " is-self" : "") + (isCompactMode ? " is-clickable" : ""),
-        ...interactiveAttrs,
+        class: "card member-aurora-card mc-detail is-" + cardSeverity + (me.is_self ? " is-self" : ""),
       }, cardChildren);
     }
     if (onlyCardId !== null) {
@@ -2423,6 +2283,36 @@
       const c7 = U.el("input", { type: "number", step: "1", value: ps.cap_7d_usd });
       const c30 = U.el("input", { type: "number", step: "1", value: ps.cap_30d_usd });
       const cs = U.el("input", { type: "text", value: ps.cycle_start_override || "", placeholder: "可选 ISO 周期起点" });
+      const learned7d = Number(ps.cap_7d_calibrated || 0) > 0 ? Number(ps.cap_7d_calibrated) : Number(ps.cap_7d_prev_calibrated || 0);
+      const learned5h = Number(ps.cap_5h_calibrated || 0) > 0 ? Number(ps.cap_5h_calibrated) : Number(ps.cap_5h_prev_calibrated || 0);
+      const hasLearned = learned7d > 0 || learned5h > 0;
+      const learnedText = hasLearned
+        ? ("历史实测满池：7d ≈ " + (learned7d > 0 ? U.fmtUSD(learned7d) : "—") + " · 5h ≈ " + (learned5h > 0 ? U.fmtUSD(learned5h) : "—"))
+        : "尚无历史实测记录";
+      const clearLearnedBtn = hasLearned
+        ? U.el("button", {
+            type: "button",
+            class: "btn sm ghost",
+            text: "清除学习值",
+            onclick: async (ev) => {
+              if (isTenantBlocked() || !state.currentCarpool) return;
+              const btn = ev && ev.currentTarget ? ev.currentTarget : null;
+              if (btn && btn.disabled) return;
+              if (btn) btn.disabled = true;
+              try {
+                await scopedFetch("/api/admin/pools/" + encodeURIComponent(ps.pool) + "/calibrated-cap", { method: "DELETE" }, tok);
+                if (isStaleToken(tok)) return;
+                U.toast("已清除 " + U.poolLabel(ps.pool) + " 的历史学习值");
+                await loadRulesTab(tok);
+              } catch (err) {
+                if (err && err.name === "AbortError") return;
+                handleScopedLoadError(err);
+              } finally {
+                if (btn && btn.isConnected && !isStaleToken(tok)) btn.disabled = false;
+              }
+            },
+          })
+        : null;
       pBox.appendChild(U.el("form", {
         class: "card stack",
         onsubmit: async (e) => {
@@ -2435,11 +2325,15 @@
         },
       }, [
         U.el("h3", { text: U.poolLabel(ps.pool) }),
+        U.el("div", { class: "hint", text: learnedText }),
         U.el("label", {}, ["5h 参考上限 USD", c5]),
         U.el("label", {}, ["7d 参考上限 USD", c7]),
         U.el("label", {}, ["30d 参考上限 USD", c30]),
         U.el("label", {}, ["7d 周期起算覆写", cs]),
-        U.el("button", { type: "submit", class: "btn sm primary", text: "保存池配置" }),
+        U.el("div", { class: "row" }, [
+          U.el("button", { type: "submit", class: "btn sm primary", text: "保存池配置" }),
+          clearLearnedBtn,
+        ]),
       ]));
     }
 

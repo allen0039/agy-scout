@@ -1336,3 +1336,228 @@ func TestOfficialQuotaResetCycleEndpointsAndIngest(t *testing.T) {
 		t.Fatalf("expected ingest refill to zero cycle spend, got spent=%.2f hasSnap=%v", spent, hasSnap)
 	}
 }
+
+func TestPoolCalibratedCapEndpointsPreservationAndSnapshotBeforeReset(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("owner-cal-secret")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp := boot.DefaultCarpool
+	alice, _, err := store.CreateMember(cp.ID, "cal@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	srv := New(store)
+
+	rEnter := doJSONReq(srv, http.MethodPost, "/api/carpool/enter", map[string]any{"code": boot.DefaultCarpoolCode}, nil, "")
+	viewerCookie := rEnter.Result().Cookies()[0]
+	rLogin := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "owner-cal-secret"}, nil, "")
+	ownerCookie := rLogin.Result().Cookies()[0]
+
+	// Seed a >=5% cycle so manual reset-cycle snapshots it beforehand.
+	if rPrice := doJSONReq(srv, http.MethodPost, "/api/admin/pricing", map[string]any{
+		"model_pattern": "gemini-cal-100", "match_type": "exact", "pool": "gemini",
+		"input_price": 0, "cache_read_price": 0, "output_price": 100, "enabled": true,
+	}, ownerCookie, ""); rPrice.Code != http.StatusOK {
+		t.Fatalf("upsert pricing failed: %d body=%s", rPrice.Code, rPrice.Body.String())
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := store.InsertUsageEvents(cp.ID, alice.ID, []scanner.UsageRecord{
+		{SessionHash: "calreset00000001", StepIndex: 1, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339), Model: "gemini-cal-100", OutputTokens: 2_000_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.90, ResetTime: now.Add(5 * 24 * time.Hour).Format(time.RFC3339), ObservedAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, alice.ID); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+
+	findPool := func(rows []storage.PoolSetting, pool string) storage.PoolSetting {
+		t.Helper()
+		for _, row := range rows {
+			if row.Pool == pool {
+				return row
+			}
+		}
+		t.Fatalf("pool %q not found in %+v", pool, rows)
+		return storage.PoolSetting{}
+	}
+	assertCalibratedZero := func(ps storage.PoolSetting) {
+		t.Helper()
+		if ps.Cap5hCalibrated != 0 || ps.Cap7dCalibrated != 0 ||
+			ps.Cap5hPrevCalibrated != 0 || ps.Cap7dPrevCalibrated != 0 ||
+			ps.Cap5hCalibratedCycle != "" || ps.Cap7dCalibratedCycle != "" {
+			t.Fatalf("expected pool %s calibrated fields zero/empty, got %+v", ps.Pool, ps)
+		}
+	}
+	assertRefCapsEqual := func(got, want storage.PoolSetting) {
+		t.Helper()
+		if math.Abs(got.Cap5hUSD-want.Cap5hUSD) > 1e-6 ||
+			math.Abs(got.Cap7dUSD-want.Cap7dUSD) > 1e-6 ||
+			math.Abs(got.Cap30dUSD-want.Cap30dUSD) > 1e-6 {
+			t.Fatalf("expected pool %s reference caps intact (want=%+v got=%+v)", got.Pool, want, got)
+		}
+	}
+
+	preList, err := store.ListPoolSettings(cp.ID)
+	if err != nil || len(preList) != 2 {
+		t.Fatalf("expected 2 seeded pool settings rows, got len=%d err=%v rows=%+v", len(preList), err, preList)
+	}
+	origClaPS := findPool(preList, "claude_gpt")
+	assertCalibratedZero(origClaPS)
+
+	// Manual reset snapshots $200 / 0.10 = $2000 before setting the anchor.
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/pools/gemini/reset-cycle", map[string]any{"window": "7d"}, ownerCookie, ""); r.Code != http.StatusOK {
+		t.Fatalf("reset-cycle failed: %d body=%s", r.Code, r.Body.String())
+	}
+	psList, err := store.ListPoolSettings(cp.ID)
+	if err != nil || len(psList) != 2 {
+		t.Fatalf("expected 2 pool settings rows, got len=%d err=%v rows=%+v", len(psList), err, psList)
+	}
+	gemPS := findPool(psList, "gemini")
+	if math.Abs(gemPS.Cap7dCalibrated-2000) > 0.05 {
+		t.Fatalf("expected reset-cycle to snapshot gemini calibrated cap $2000, got %+v", gemPS)
+	}
+	claPS := findPool(psList, "claude_gpt")
+	assertCalibratedZero(claPS)
+	assertRefCapsEqual(claPS, origClaPS)
+
+	// PUT /api/admin/pools/gemini preserves learned calibrated cap and leaves claude_gpt untouched.
+	if r := doJSONReq(srv, http.MethodPut, "/api/admin/pools/gemini", map[string]any{
+		"cap_5h_usd": 700, "cap_7d_usd": 2800, "cap_30d_usd": 11200, "cycle_start_override": "",
+	}, ownerCookie, ""); r.Code != http.StatusOK {
+		t.Fatalf("PUT pool failed: %d body=%s", r.Code, r.Body.String())
+	}
+	psList, err = store.ListPoolSettings(cp.ID)
+	if err != nil {
+		t.Fatalf("ListPoolSettings: %v", err)
+	}
+	gemPS = findPool(psList, "gemini")
+	if math.Abs(gemPS.Cap7dCalibrated-2000) > 0.05 || math.Abs(gemPS.Cap7dUSD-2800) > 0.01 {
+		t.Fatalf("expected PUT pool to preserve gemini calibrated cap $2000, got %+v", gemPS)
+	}
+	claPS = findPool(psList, "claude_gpt")
+	assertCalibratedZero(claPS)
+	assertRefCapsEqual(claPS, origClaPS)
+
+	// Missing CSRF header returns 403, viewer forbidden, invalid pool 400, owner clears calibrated cap.
+	reqNoCSRF := httptest.NewRequest(http.MethodDelete, "http://scout.local/api/admin/pools/gemini/calibrated-cap", nil)
+	reqNoCSRF.Header.Set("Origin", "http://scout.local")
+	reqNoCSRF.AddCookie(ownerCookie)
+	recNoCSRF := httptest.NewRecorder()
+	srv.ServeHTTP(recNoCSRF, reqNoCSRF)
+	if recNoCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing CSRF header on delete calibrated-cap, got %d body=%s", recNoCSRF.Code, recNoCSRF.Body.String())
+	}
+	if r := doJSONReq(srv, http.MethodDelete, "/api/admin/pools/gemini/calibrated-cap", nil, viewerCookie, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 viewer delete calibrated-cap, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodDelete, "/api/admin/pools/invalid/calibrated-cap", nil, ownerCookie, ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid pool delete calibrated-cap, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodDelete, "/api/admin/pools/gemini/calibrated-cap", nil, ownerCookie, ""); r.Code != http.StatusOK {
+		t.Fatalf("owner delete calibrated-cap failed: %d body=%s", r.Code, r.Body.String())
+	}
+	psList, err = store.ListPoolSettings(cp.ID)
+	if err != nil {
+		t.Fatalf("ListPoolSettings: %v", err)
+	}
+	gemPS = findPool(psList, "gemini")
+	assertCalibratedZero(gemPS)
+	claPS = findPool(psList, "claude_gpt")
+	assertCalibratedZero(claPS)
+	assertRefCapsEqual(claPS, origClaPS)
+}
+
+func TestManualOfficialQuotaResetCycleSnapshotsGeminiCap(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("owner-manual-cal-secret")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp := boot.DefaultCarpool
+	alice, _, err := store.CreateMember(cp.ID, "manual-cal@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	srv := New(store)
+
+	rLogin := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "owner-manual-cal-secret"}, nil, "")
+	if rLogin.Code != http.StatusOK {
+		t.Fatalf("owner login failed: %d body=%s", rLogin.Code, rLogin.Body.String())
+	}
+	ownerCookie := rLogin.Result().Cookies()[0]
+
+	findPool := func(rows []storage.PoolSetting, pool string) storage.PoolSetting {
+		t.Helper()
+		for _, row := range rows {
+			if row.Pool == pool {
+				return row
+			}
+		}
+		t.Fatalf("pool %q not found in %+v", pool, rows)
+		return storage.PoolSetting{}
+	}
+	assertCalibratedZero := func(ps storage.PoolSetting) {
+		t.Helper()
+		if ps.Cap5hCalibrated != 0 || ps.Cap7dCalibrated != 0 ||
+			ps.Cap5hPrevCalibrated != 0 || ps.Cap7dPrevCalibrated != 0 ||
+			ps.Cap5hCalibratedCycle != "" || ps.Cap7dCalibratedCycle != "" {
+			t.Fatalf("expected pool %s calibrated fields zero/empty, got %+v", ps.Pool, ps)
+		}
+	}
+
+	if rPrice := doJSONReq(srv, http.MethodPost, "/api/admin/pricing", map[string]any{
+		"model_pattern": "gemini-manual-100", "match_type": "exact", "pool": "gemini",
+		"input_price": 0, "cache_read_price": 0, "output_price": 100, "enabled": true,
+	}, ownerCookie, ""); rPrice.Code != http.StatusOK {
+		t.Fatalf("upsert gemini pricing failed: %d body=%s", rPrice.Code, rPrice.Body.String())
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := store.InsertUsageEvents(cp.ID, alice.ID, []scanner.UsageRecord{
+		{SessionHash: "manualgem0000001", StepIndex: 1, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339), Model: "gemini-manual-100", OutputTokens: 2_000_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents gemini: %v", err)
+	}
+	resetTime := now.Add(5 * 24 * time.Hour).Format(time.RFC3339)
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.90, ResetTime: resetTime, ObservedAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, alice.ID); err != nil {
+		t.Fatalf("seed gemini-weekly snapshot: %v", err)
+	}
+
+	preList, err := store.ListPoolSettings(cp.ID)
+	if err != nil || len(preList) != 2 {
+		t.Fatalf("expected 2 pool settings rows before manual reset_cycle, got len=%d err=%v rows=%+v", len(preList), err, preList)
+	}
+	assertCalibratedZero(findPool(preList, "gemini"))
+	assertCalibratedZero(findPool(preList, "claude_gpt"))
+
+	// Manual official quota with remaining_pct=100 and reset_cycle=true must synchronously snapshot $200 / 0.10 = $2000 first.
+	if rManual := doJSONReq(srv, http.MethodPost, "/api/official-quotas/manual", map[string]any{
+		"bucket_id": "gemini-weekly", "remaining_pct": 100, "reset_time": resetTime, "reset_cycle": true,
+	}, ownerCookie, ""); rManual.Code != http.StatusOK {
+		t.Fatalf("manual reset_cycle failed: %d body=%s", rManual.Code, rManual.Body.String())
+	}
+	postList, err := store.ListPoolSettings(cp.ID)
+	if err != nil || len(postList) != 2 {
+		t.Fatalf("expected 2 pool settings rows after manual reset_cycle, got len=%d err=%v rows=%+v", len(postList), err, postList)
+	}
+	gemPS := findPool(postList, "gemini")
+	if math.Abs(gemPS.Cap7dCalibrated-2000.0) > 0.05 {
+		t.Fatalf("expected manual reset_cycle to snapshot gemini calibrated cap $2000, got %+v", gemPS)
+	}
+	assertCalibratedZero(findPool(postList, "claude_gpt"))
+}

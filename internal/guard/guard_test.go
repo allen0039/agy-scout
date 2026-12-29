@@ -1352,15 +1352,26 @@ func TestManualResetBaselineCalibrationThresholdsAndLegacyFallback(t *testing.T)
 		return ps
 	}
 
-	// 1. remaining=0.93 -> total offUsed=7%, but post-reset calOffUsed=3.72% < 5% => stays reference.
+	// 1. remaining=0.93 -> total offUsed=7%, but post-reset calOffUsed=3.72% in [1%,5%) => early estimated with no history.
 	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
 		BucketID: "3p-weekly", RemainingFraction: 0.93, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-4 * time.Minute).Format(time.RFC3339),
 	}, storage.QuotaSourceCLI, m.ID); err != nil {
 		t.Fatalf("upsert 0.93: %v", err)
 	}
 	psLowBurn := evalClaude7d(eng, cp.ID)
-	if psLowBurn.CapSource != "reference" || math.Abs(psLowBurn.OfficialRemainingPct-93) > 0.01 {
-		t.Fatalf("expected reference cap with 93%% displayed remaining, got %+v", psLowBurn)
+	if psLowBurn.CapSource != "estimated" || psLowBurn.CapConfidence != "early" || math.Abs(psLowBurn.OfficialRemainingPct-93) > 0.01 {
+		t.Fatalf("expected early estimated cap with 93%% displayed remaining, got %+v", psLowBurn)
+	}
+
+	// 1b. < 1% post-reset burn (remaining=0.962 -> calOffUsed=0.52% < 1%) => stays reference with no history.
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.962, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-3*time.Minute - 30*time.Second).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("upsert 0.962: %v", err)
+	}
+	psTinyBurn := evalClaude7d(eng, cp.ID)
+	if psTinyBurn.CapSource != "reference" || psTinyBurn.CapConfidence != "reference" {
+		t.Fatalf("expected reference cap when post-reset burn < 1%%, got %+v", psTinyBurn)
 	}
 
 	// 2. Slight upward bounce remaining=0.97 > 0.9672 => stays reference, no negative/NaN cap.
@@ -1678,5 +1689,184 @@ func TestNotifyPoolOfficialResetJoinsRetirementDrain(t *testing.T) {
 	disp.mu.Unlock()
 	if got != 1 {
 		t.Fatalf("expected exactly 1 dispatch after retirement, got %d", got)
+	}
+}
+
+func TestDynamicCapacityEstimatorBlendingCouplingAndSnapshotBeforeReset(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("动态容量估计车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m, _, err := store.CreateMember(cp.ID, "dyn@example.com", "Dyn", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	reset := now.Add(5 * 24 * time.Hour)
+	// Custom price: 1M output tokens = $100.
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "claude-dyn-100", MatchType: "exact", Pool: pricing.PoolClaudeGPT, OutputPrice: 100, Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertPricing: %v", err)
+	}
+	// Spent = $32 (0.32M output tokens).
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "dyncap0000000001", StepIndex: 1, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339), Model: "claude-dyn-100", OutputTokens: 320_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+	// 3.2% used => liveCap = $32 / 0.032 = $1000.
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.968, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("upsert 3.2%%: %v", err)
+	}
+
+	eng := New(store, DefaultLocation(), nil)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	// 1. Cold start at 3.2% => estimated / early, today (/7) and 30d (*30/7) coupled, EvaluateCarpool strictly read-only.
+	preRows, err := store.ListPoolSettings(cp.ID)
+	if err != nil || len(preRows) != 2 {
+		t.Fatalf("expected 2 seeded pool_settings rows before EvaluateCarpool, got len=%d err=%v rows=%+v", len(preRows), err, preRows)
+	}
+	rep1, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool: %v", err)
+	}
+	p7 := rep1.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	pToday := rep1.AllPoolSummaries[pricing.PoolClaudeGPT]["today"]
+	p30 := rep1.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"]
+	if p7.CapSource != "estimated" || p7.CapConfidence != "early" || math.Abs(p7.EffectiveCapUSD-1000) > 0.1 || math.Abs(p7.CalibratedSamplePct-3.2) > 0.01 {
+		t.Fatalf("expected cold start early estimate $1000 (3.2%%), got %+v", p7)
+	}
+	if pToday.CapSource != "estimated" || math.Abs(pToday.EffectiveCapUSD-(1000.0/7.0)) > 0.1 {
+		t.Fatalf("expected today coupled /7, got %+v", pToday)
+	}
+	if p30.CapSource != "estimated" || math.Abs(p30.EffectiveCapUSD-(1000.0*30.0/7.0)) > 0.2 {
+		t.Fatalf("expected 30d coupled *30/7, got %+v", p30)
+	}
+	// Verify EvaluateCarpool wrote nothing to pool_settings.
+	postRows, err := store.ListPoolSettings(cp.ID)
+	if err != nil || len(postRows) != 2 {
+		t.Fatalf("expected 2 pool_settings rows after EvaluateCarpool, got len=%d err=%v rows=%+v", len(postRows), err, postRows)
+	}
+	preByPool := make(map[string]storage.PoolSetting, len(preRows))
+	for _, r := range preRows {
+		preByPool[r.Pool] = r
+	}
+	for _, post := range postRows {
+		pre, ok := preByPool[post.Pool]
+		if !ok {
+			t.Fatalf("unexpected pool %s after EvaluateCarpool", post.Pool)
+		}
+		if post.Cap5hCalibrated != 0 || post.Cap7dCalibrated != 0 ||
+			post.Cap5hPrevCalibrated != 0 || post.Cap7dPrevCalibrated != 0 ||
+			post.Cap5hCalibratedCycle != "" || post.Cap7dCalibratedCycle != "" ||
+			post.UpdatedAt != pre.UpdatedAt {
+			t.Fatalf("EvaluateCarpool must be strictly read-only: pre=%+v post=%+v", pre, post)
+		}
+	}
+
+	// 2. With historical baseline $2000 from prior cycle, 3.2% blends with w = 0.032/(0.032+0.05) = 0.39024...
+	if err := store.RecordCalibratedPoolCap(cp.ID, pricing.PoolClaudeGPT, "7d", "prior-cycle", 2000, 0.20); err != nil {
+		t.Fatalf("seed prior baseline: %v", err)
+	}
+	rep2, _ := eng.EvaluateCarpool(cp.ID, "7d")
+	p7Blend := rep2.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	w32 := 0.032 / (0.032 + 0.05)
+	wantBlend := (1-w32)*2000 + w32*1000
+	if p7Blend.CapSource != "estimated" || p7Blend.CapConfidence != "blended" || math.Abs(p7Blend.EffectiveCapUSD-wantBlend) > 0.5 || math.Abs(p7Blend.LearnedCapUSD-2000) > 0.01 {
+		t.Fatalf("expected blended %.2f with learned 2000, got %+v", wantBlend, p7Blend)
+	}
+
+	// 3. Extreme spike at 3.2% is clamped to [0.2x, 5.0x] of historical baseline ($2000 -> max $10000).
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "dyncap0000000002", StepIndex: 1, CreatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339), Model: "claude-dyn-100", OutputTokens: 10_000_000},
+	}, now); err != nil {
+		t.Fatalf("insert spike event: %v", err)
+	}
+	repSpike, _ := eng.EvaluateCarpool(cp.ID, "7d")
+	p7Spike := repSpike.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	wantSpike := (1-w32)*2000 + w32*10000
+	if math.Abs(p7Spike.EffectiveCapUSD-wantSpike) > 1.0 {
+		t.Fatalf("expected extreme spike clamped to 5x ($%.2f), got %+v", wantSpike, p7Spike)
+	}
+
+	// 4. < 1% post-reset retains historical baseline (estimated/historical).
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.995, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-30 * time.Second).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("upsert 0.5%%: %v", err)
+	}
+	repHist, _ := eng.EvaluateCarpool(cp.ID, "7d")
+	p7Hist := repHist.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	if p7Hist.CapSource != "estimated" || p7Hist.CapConfidence != "historical" || math.Abs(p7Hist.EffectiveCapUSD-2000) > 0.01 {
+		t.Fatalf("expected historical fallback $2000, got %+v", p7Hist)
+	}
+
+	// 5. 5%-15% blend vs >= 15% pure live & >= 2.5x plan jump at >= 15%.
+	cp2, _, _ := store.CreateCarpool("融合与跳变车队", 4)
+	m2, _, _ := store.CreateMember(cp2.ID, "jump@example.com", "Jump", "", "", storage.RoleMember, 1, -1, -1)
+	_, _ = store.UpsertPricing(cp2.ID, pricing.ModelPrice{
+		ModelPattern: "gem-dyn-100", MatchType: "exact", Pool: pricing.PoolGemini, OutputPrice: 100, Enabled: true,
+	})
+	_ = store.RecordCalibratedPoolCap(cp2.ID, pricing.PoolGemini, "7d", "old-cycle", 2000, 0.20)
+	// $240 spent at 10% used => liveCap = $2400. w(0.10) = 0.75 => 0.25*2000 + 0.75*2400 = $2300.
+	_, _ = store.InsertUsageEvents(cp2.ID, m2.ID, []scanner.UsageRecord{
+		{SessionHash: "dynjump000000001", StepIndex: 1, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339), Model: "gem-dyn-100", OutputTokens: 2_400_000},
+	}, now)
+	_ = store.UpsertQuotaSnapshotContext(context.Background(), cp2.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.90, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m2.ID)
+	repMid, _ := eng.EvaluateCarpool(cp2.ID, "7d")
+	g7Mid := repMid.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if g7Mid.CapSource != "calibrated" || g7Mid.CapConfidence != "blended" || math.Abs(g7Mid.EffectiveCapUSD-2300) > 0.5 {
+		t.Fatalf("expected 10%% blended $2300, got %+v", g7Mid)
+	}
+	// Snapshot before manual reset persists $2400 liveCap blended into EMA (0.35*2000 + 0.65*2400 = 2260).
+	eng.SnapshotCalibratedCapsBeforeReset(cp2.ID)
+	psAfterSnap, err := store.ListPoolSettings(cp2.ID)
+	if err != nil || len(psAfterSnap) != 2 {
+		t.Fatalf("expected 2 pool_settings rows after snapshot, got len=%d err=%v rows=%+v", len(psAfterSnap), err, psAfterSnap)
+	}
+	var gemSnap, claSnap storage.PoolSetting
+	var hasGem, hasCla bool
+	for _, r := range psAfterSnap {
+		if r.Pool == pricing.PoolGemini {
+			gemSnap = r
+			hasGem = true
+		} else if r.Pool == pricing.PoolClaudeGPT {
+			claSnap = r
+			hasCla = true
+		}
+	}
+	if !hasGem || !hasCla {
+		t.Fatalf("expected both gemini and claude_gpt rows, got %+v", psAfterSnap)
+	}
+	if math.Abs(gemSnap.Cap7dCalibrated-2260) > 0.5 || math.Abs(gemSnap.Cap7dPrevCalibrated-2000) > 0.5 {
+		t.Fatalf("expected SnapshotCalibratedCapsBeforeReset to persist gemini EMA 2260, got %+v", gemSnap)
+	}
+	if claSnap.Cap5hCalibrated != 0 || claSnap.Cap7dCalibrated != 0 || claSnap.Cap5hPrevCalibrated != 0 || claSnap.Cap7dPrevCalibrated != 0 || claSnap.Cap5hCalibratedCycle != "" || claSnap.Cap7dCalibratedCycle != "" {
+		t.Fatalf("expected claude_gpt row untouched after gemini snapshot, got %+v", claSnap)
+	}
+	// Now jump liveCap to $6000 (>= 2.5x * 2000) at 20% used => pure live $6000.
+	_, _ = store.InsertUsageEvents(cp2.ID, m2.ID, []scanner.UsageRecord{
+		{SessionHash: "dynjump000000002", StepIndex: 1, CreatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339), Model: "gem-dyn-100", OutputTokens: 9_600_000},
+	}, now)
+	_ = store.UpsertQuotaSnapshotContext(context.Background(), cp2.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.80, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-30 * time.Second).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m2.ID)
+	repJump, _ := eng.EvaluateCarpool(cp2.ID, "7d")
+	g7Jump := repJump.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if g7Jump.CapSource != "calibrated" || g7Jump.CapConfidence != "live" || math.Abs(g7Jump.EffectiveCapUSD-6000) > 0.5 {
+		t.Fatalf("expected >=15%% plan jump to pure live $6000, got %+v", g7Jump)
 	}
 }

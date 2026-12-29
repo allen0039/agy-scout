@@ -227,16 +227,16 @@ test('PANEL_CSS 包含 Orca 双主题变量、极简顶栏、共享池主卡、�
   assert.ok(PANEL_CSS.includes('@container (max-width: 319px)'))
 })
 
-test('Orca 成员卡使用已定义的 tone-*、aq-bar-thin 与 C+A 密度样式类', () => {
+test('Orca 成员卡使用已定义的 tone-*、aq-bar-thin 与统一详细样式类', () => {
   const panelSrc = fs.readFileSync(new URL('./panel.ts', import.meta.url), 'utf8')
   assert.ok(!panelSrc.includes("'is-danger'"))
   assert.ok(!panelSrc.includes("'is-ok'"))
   assert.ok(panelSrc.includes('aq-bar-track aq-bar-thin'))
-  assert.ok(panelSrc.includes('aq-mc-tile-fill'))
-  assert.ok(panelSrc.includes('aq-mc-tile-tick'))
+  assert.ok(panelSrc.includes('aq-mc-detail'))
   assert.ok(panelSrc.includes('aq-mc-hrow-pct'))
   assert.ok(panelSrc.includes('aq-mc-alert-pill'))
-  assert.ok(panelSrc.includes('data-card-density'))
+  assert.ok(!panelSrc.includes('data-card-density'), '统一详细视图不应再渲染密度切换')
+  assert.ok(!panelSrc.includes('aq-mc-chev'), '统一详细视图不应再渲染展开箭头')
   assert.ok(!panelSrc.includes('aq-member-rule-row'), '仅预警冒泡后不应再渲染全量规则进度条行')
 })
 
@@ -282,7 +282,7 @@ test('formatPoolFootLine 兼容手动周期起算时间与 <5% 低样本防抖�
     2400
   )
   assert.ok(lowSampleLine.includes('起算'))
-  assert.ok(lowSampleLine.includes('已用不足 5%，暂按参考池均摊'))
+  assert.ok(!lowSampleLine.includes('已用不足 5%'), 'dead-end low sample copy must be removed')
   assert.ok(lowSampleLine.includes('$18.50'))
 
   const normalLine = formatPoolFootLine(
@@ -1168,29 +1168,25 @@ test('双池独立展示与校准状态透传（7d + all + remaining 实测场�
     dashboardError: ''
   }
   const html = renderDashboardArea(snap)
-  assert.ok(html.includes('aq-mc-compact'), '默认应为精简卡片')
-  assert.ok(html.includes('data-card-density="compact"') && html.includes('data-card-density="detail"'), '应渲染精简/详细分段切换')
-  assert.ok(html.includes('G 实测') && html.includes('C 参考'), 'expected symmetric G 实测 / C 参考 tile labels')
-  assert.ok(html.includes('剩 70.0%'), 'expected 70.0% in compact tile')
-  assert.ok(html.includes('剩 100.0%'), 'expected 100.0% in compact tile')
-  assert.ok(html.includes('aq-mc-tile-fill tone-gemini') && html.includes('aq-mc-tile-fill tone-claude'), '双池应分别使用对称 Gemini/Claude 指标块')
-  assert.ok(html.includes('占 100.0%'), 'expected dual 占 全队 muted share in compact header')
+  assert.ok(html.includes('aq-mc-detail') && html.includes('aq-mc-hrow'), '应统一渲染详细对齐三列行')
+  assert.ok(!html.includes('aq-mc-compact'), '不应渲染精简卡片')
+  assert.ok(!html.includes('data-card-density='), '不应渲染精简/详细分段切换')
+  assert.ok(!html.includes('aq-mc-chev'), '不应渲染展开箭头')
+  assert.ok(!html.includes('data-card-toggle='), '不应带单卡展开交互')
+  assert.ok(html.includes('G 实测') && html.includes('C 参考'), 'expected symmetric G 实测 / C 参考 row labels')
+  assert.ok(html.includes('70.0%') && html.includes('100.0%'), 'expected remaining pcts in detailed rows')
+  assert.ok(html.includes('aq-bar-fill tone-gemini') && html.includes('aq-bar-fill tone-claude'), '双池应分别使用对称 Gemini/Claude 进度条')
+  assert.ok(html.includes('占 100.0%'), 'expected dual 占 全队 muted share in header')
   assert.ok(!html.includes('3P'), 'must NOT contain 3P in rendered HTML')
   assert.ok(!html.includes('74.0%'), 'must NOT contain mixed 74.0%')
   assert.ok(!html.includes('$377'), 'must NOT contain mixed $377')
 
   const usedHtml = renderDashboardArea({ ...snap, displayMode: 'used' })
-  assert.ok(usedHtml.includes('用 30.0%'), 'expected used-mode G pct in compact tile')
-  assert.ok(usedHtml.includes('aq-mc-tile-val aq-num tone-muted'), '0% 空闲 Claude 池应柔和静默为灰色')
+  assert.ok(usedHtml.includes('30.0%') && usedHtml.includes('$98/$327') && usedHtml.includes('$0/$50'), '已用模式应展示对称 G/C 已用/额度')
+  assert.ok(usedHtml.includes('tone-muted'), '0% 空闲 Claude 池应柔和静默为灰色')
+  assert.ok(usedHtml.includes('占全队') && usedHtml.includes('均 100%'), '详细态应展示占全队与均摊基准')
+  assert.ok(!usedHtml.includes('aq-mc-tiles'), '不应渲染精简指标块')
   assert.ok(!usedHtml.includes('3P'), 'must NOT contain 3P in rendered used-mode HTML')
-
-  // 详细态：对齐三列行 + $spent/$cap 右侧附注，仍无横溢/混算
-  const detailHtml = renderDashboardArea({ ...snap, cardDensity: 'detail', displayMode: 'used' })
-  assert.ok(detailHtml.includes('aq-mc-detail') && detailHtml.includes('aq-mc-hrow'), '详细态应渲染对齐三列行')
-  assert.ok(detailHtml.includes('$98/$327') && detailHtml.includes('$0/$50'), '详细态应展示对称 G/C 已用/额度')
-  assert.ok(detailHtml.includes('占全队') && detailHtml.includes('均 100%'), '详细态应展示占全队与均摊基准')
-  assert.ok(!detailHtml.includes('aq-mc-tiles'), '详细态不应渲染精简指标块')
-  assert.ok(!detailHtml.includes('74.0%') && !detailHtml.includes('$377'), '详细态亦不得混算')
 
   // 5. cap_usd: 0 边界兜底：无 NaN/Infinity，且回退 q.used_pct
   const zeroCapFixture = {
@@ -1608,50 +1604,148 @@ function makeDualMember(): MemberCard {
   }
 }
 
-test('C 精简双池指标块：已用/剩余双模式、0% 空闲池静默与 2.5px 进度边线', async () => {
+test('统一详细双池卡片：已用/剩余双模式、0% 空闲池静默、无展开箭头', async () => {
   const { renderMemberCard } = await import('./panel.ts')
   const member = makeDualMember()
 
-  const usedHtml = renderMemberCard(member, 'used', 'all', '7d', 'compact')
-  assert.ok(usedHtml.includes('aq-mc-compact'), '默认精简外壳')
+  const usedHtml = renderMemberCard(member, 'used', 'all', '7d')
+  assert.ok(usedHtml.includes('aq-mc-detail') && usedHtml.includes('aq-mc-hrow'), '应统一渲染详细外壳与对齐行')
+  assert.ok(!usedHtml.includes('aq-mc-compact') && !usedHtml.includes('aq-mc-tiles'), '不应渲染精简外壳')
   assert.ok(usedHtml.includes('G 实测') && usedHtml.includes('C 参考'), '应分别标注 G 实测 / C 参考')
-  assert.ok(usedHtml.includes('用 74.0%'), '已用模式应显示用 74.0%')
-  assert.ok(usedHtml.includes('用 0.0%'), '已用模式仍显示 Claude 0.0%')
-  assert.ok(usedHtml.includes('tone-muted'), '已用模式下 0% 空闲池必须柔和静默为灰色')
-  assert.ok(usedHtml.includes('aq-mc-tile-track'), '指标块应带 2.5px 进度底边')
+  assert.ok(usedHtml.includes('74.0%') && usedHtml.includes('$664/$897'), '已用模式应显示 G 74.0% 与 spent/cap')
+  assert.ok(usedHtml.includes('0.0%') && usedHtml.includes('tone-muted'), '已用模式下 0% 空闲池必须柔和静默为灰色')
   assert.ok(usedHtml.includes('占 43.1%'), '双池头部应显示占全队比例')
-  assert.ok(usedHtml.includes('▸') && usedHtml.includes('data-card-toggle="7"'), '精简态应显示展开箭头与整卡交互')
+  assert.ok(!usedHtml.includes('▸') && !usedHtml.includes('▾') && !usedHtml.includes('data-card-toggle'), '不应显示展开箭头或整卡点击切换')
 
-  const remHtml = renderMemberCard(member, 'remaining', 'all', '7d', 'compact')
-  assert.ok(remHtml.includes('剩 26.0%'), '剩余模式应显示剩 26.0%')
-  assert.ok(remHtml.includes('剩 100.0%'), '剩余模式应显示 Claude 剩 100.0%')
+  const remHtml = renderMemberCard(member, 'remaining', 'all', '7d')
+  assert.ok(remHtml.includes('26.0%') && remHtml.includes('剩 $233'), '剩余模式应显示剩 26.0% 与剩 $233')
+  assert.ok(remHtml.includes('100.0%'), '剩余模式应显示 Claude 剩 100.0%')
   assert.ok(!remHtml.includes('tone-muted'), '剩余模式不应对空闲池做灰色静默')
 })
 
-test('C 精简单池指标块：活动池 + 占全队基准竖线', async () => {
+test('统一详细单池卡片：保持简洁 G/C 前缀避免 Gemini... 截断', async () => {
   const { renderMemberCard } = await import('./panel.ts')
   const member = makeDualMember()
-  const html = renderMemberCard(member, 'remaining', 'gemini', '7d', 'compact')
-  assert.ok(html.includes('Gemini 实测'), '单池左侧应为活动池全名')
-  assert.ok(html.includes('占全队'), '单池右侧应为占全队指标块')
-  assert.ok(html.includes('aq-mc-tile-tick'), '占全队指标块应带均摊基准竖线')
-  assert.ok(html.includes('占 43.1%') === false, '单池模式头部不再重复 muted 占比')
-  assert.ok(html.includes('剩 26.0%'), '应显示活动池剩余')
+  const gemHtml = renderMemberCard(member, 'remaining', 'gemini', '7d')
+  assert.ok(gemHtml.includes('>G 实测<'), '单池左侧应保持简洁 G 实测 标签避免截断')
+  assert.ok(gemHtml.includes('title="Gemini 实测'), 'hover title 仍保留完整 Gemini 名称')
+  assert.ok(gemHtml.includes('占全队') && gemHtml.includes('aq-benchmark'), '单池右侧应含占全队与均摊基准竖线')
+  assert.ok(!gemHtml.includes('占 43.1%'), '单池模式头部不再重复 muted 占比')
+
+  const claHtml = renderMemberCard(member, 'remaining', 'claude_gpt', '7d')
+  assert.ok(claHtml.includes('>C 参考<'), 'Claude 单池左侧应保持简洁 C 参考 标签')
+  assert.ok(claHtml.includes('title="Claude 参考容量'), 'hover title 保留完整 Claude 名称')
 })
 
-test('A 详细态：水平对齐三列行、右侧 pct + capText 与占全队均摊附注', async () => {
-  const { renderMemberCard } = await import('./panel.ts')
-  const member = makeDualMember()
-  const html = renderMemberCard(member, 'used', 'all', '7d', 'detail')
-  assert.ok(html.includes('aq-mc-detail') && html.includes('aq-mc-hrow'), '应渲染对齐行')
-  assert.ok(!html.includes('aq-mc-tiles'), '详细态不渲染精简指标块')
-  assert.ok(html.includes('G 实测') && html.includes('C 参考'), '行标签应保留来源')
-  assert.ok(html.includes('74.0%') && html.includes('$664/$897'), 'G 行应有 pct + spent/cap')
-  assert.ok(html.includes('均 25%'), '占全队行应显示均摊基准')
-  assert.ok(!html.includes('data-card-toggle'), '全局详细态不应显示单卡展开交互')
+test('动态容量三态文案：calibrated / estimated(historical, blended, early) / reference 与 hero footer 换行', async () => {
+  const { renderSharedPoolHero, renderMemberCard } = await import('./panel.ts')
+  const { normalizeDashboardDTO } = await import('./api-client.ts')
+  const { PANEL_CSS } = await import('./panel-styles.ts')
+
+  assert.ok(/\.aq-hero-foot-text\s*\{[^}]*white-space:\s*normal/.test(PANEL_CSS), 'hero footer 必须允许换行避免省略号截断')
+  assert.ok(!PANEL_CSS.includes('.aq-density-seg'), '未使用的密度切换 CSS 应已移除')
+  assert.ok(!PANEL_CSS.includes('.aq-mc-compact'), '未使用的精简卡 CSS 应已移除')
+
+  const basePool = {
+    pool: 'gemini',
+    label: 'Gemini 共享池',
+    cost_usd: 32,
+    cap_usd: 2400,
+    reference_cap_usd: 2400,
+    effective_cap_usd: 1000,
+    usage_pct_of_cap: 3.2,
+    event_count: 10,
+    cap_5h_usd: 600,
+    cap_7d_usd: 2400,
+    official_available: true,
+    official_remaining_pct: 96.8,
+    official_used_pct: 3.2,
+    implied_pool_usd: 1000,
+    quota_source: 'official_agy_usage',
+    cycle_reset_at: '2026-12-28T10:00:00Z',
+    cycle_reset_reason: 'manual_reset'
+  }
+
+  const earlyHero = renderSharedPoolHero(
+    'gemini',
+    { ...basePool, cap_source: 'estimated', cap_confidence: 'early', calibrated_sample_pct: 3.2 },
+    undefined,
+    4,
+    'remaining'
+  )
+  assert.ok(earlyHero.includes('推算满池') && earlyHero.includes('人均推算'), 'early 应显示推算满池与人均推算')
+  assert.ok(earlyHero.includes('推算样本 3.2%'), 'early footer 应说明样本百分比')
+  assert.ok(!earlyHero.includes('待≥5%') && !earlyHero.includes('已用不足 5%'), '不得再出现旧版死胡同文案')
+
+  const histHero = renderSharedPoolHero(
+    'gemini',
+    { ...basePool, cap_source: 'estimated', cap_confidence: 'historical', effective_cap_usd: 2000, implied_pool_usd: 2000 },
+    undefined,
+    4,
+    'remaining'
+  )
+  assert.ok(histHero.includes('沿用上周期') && histHero.includes('沿用基线'), 'historical 应标注沿用上周期基线')
+
+  const refHero = renderSharedPoolHero(
+    'gemini',
+    { ...basePool, cap_source: 'reference', cap_confidence: 'reference', effective_cap_usd: 2400, implied_pool_usd: 0 },
+    undefined,
+    4,
+    'remaining'
+  )
+  assert.ok(refHero.includes('待用量推算') && refHero.includes('人均参考'), 'reference 应标注待用量推算')
+
+  const estMember = makeDualMember()
+  estMember.pool_quotas!.gemini = {
+    ...estMember.pool_quotas!.gemini,
+    cap_source: 'estimated',
+    cap_confidence: 'blended',
+    calibrated_sample_pct: 3.2,
+    learned_cap_usd: 2000
+  }
+  const estCard = renderMemberCard(estMember, 'remaining', 'all', '7d')
+  assert.ok(estCard.includes('>G 推算<'), 'estimated 成员行应显示 G 推算')
+  assert.ok(estCard.includes('样本 3.2%') && estCard.includes('融合历史基线'), 'title 应包含样本与历史基线说明')
+
+  const norm = normalizeDashboardDTO(
+    {
+      window: '7d',
+      pool_filter: 'gemini',
+      pools: [
+        {
+          pool: 'gemini',
+          window_key: '7d',
+          reference_cap_usd: 2400,
+          effective_cap_usd: 1500,
+          cap_source: 'estimated',
+          cap_confidence: 'early',
+          calibrated_sample_pct: 3.2,
+          learned_cap_usd: 0,
+          spent_usd: 48,
+          used_pct: 3.2,
+          remaining_pct: 96.8,
+          has_official_snapshot: true,
+          official_remaining_pct: 96.8
+        }
+      ],
+      members: [
+        {
+          member: { id: 1, name: 'A', email: 'a@x.com', enabled: true, share_weight: 1 },
+          quotas: [{ pool: 'gemini', window_key: '7d', quota_pct: 100, cap_usd: 1500, spent_usd: 48, used_pct: 3.2, status: 'ok' }]
+        }
+      ]
+    },
+    '7d',
+    'gemini'
+  ) as Record<string, any>
+  assert.equal(norm.team.pools.gemini.implied_pool_usd, 1500, 'estimated 也应暴露 implied_pool_usd')
+  assert.equal(norm.team.effective_cap_source, 'estimated')
+  assert.equal(norm.team.effective_cap_confidence, 'early')
+  assert.equal(norm.team.calibrated_sample_pct, 3.2)
+  assert.equal(norm.members[0].pool_quotas.gemini.cap_source, 'estimated')
 })
 
-test('仅预警冒泡：精简短名胶囊、详细全名胶囊且无规则进度条', async () => {
+test('仅预警冒泡：统一详细态全名胶囊且无规则进度条', async () => {
   const { renderMemberCard } = await import('./panel.ts')
   const member: MemberCard = {
     ...makeDualMember(),
@@ -1660,79 +1754,14 @@ test('仅预警冒泡：精简短名胶囊、详细全名胶囊且无规则进�
       { name: 'Claude/GPT 15分钟突增保护', used_pct: 0, limit_pct: 25, status: 'ok', spent_usd: 0, base_usd: 10 }
     ]
   }
-  const compact = renderMemberCard(member, 'used', 'all', '7d', 'compact')
-  assert.ok(compact.includes('⚠ 日限 31%/35%'), '精简态应渲染短名胶囊')
-  assert.ok(!compact.includes('15分钟突增保护'), 'ok 规则必须完全隐藏')
-  assert.ok(!compact.includes('aq-member-rule-row'), '不得渲染规则进度条行')
-
-  const detail = renderMemberCard(member, 'used', 'all', '7d', 'detail')
+  const detail = renderMemberCard(member, 'used', 'all', '7d')
   assert.ok(detail.includes('⚠ Claude/GPT 自然日限'), '详细态应渲染全名胶囊')
   assert.ok(detail.includes('aq-mc-pills-foot'), '详细态胶囊应位于底部细条')
-  assert.ok(!detail.includes('15分钟突增保护'), 'ok 规则在详细态同样隐藏')
-  assert.ok(!detail.includes('aq-member-rule-row'), '详细态同样不得渲染规则进度条')
+  assert.ok(!detail.includes('15分钟突增保护'), 'ok 规则必须完全隐藏')
+  assert.ok(!detail.includes('aq-member-rule-row'), '不得渲染规则进度条')
 })
 
-test('精简态单卡原地展开/收起，并在全局密度切换、断连重置时清空', async () => {
-  const { applySnapshot, toggleMemberCardExpand, getPanelCardDensityDebugState } = await import('./panel.ts')
-
-  const makeSnap = (serverUrl: string, cardDensity: 'compact' | 'detail' = 'compact', status: 'connected' | 'unconfigured' = 'connected'): WorkerStatusSnapshot => ({
-    settings: { ...DEFAULT_SETTINGS, serverUrl },
-    connection: {
-      status,
-      error: '',
-      serverUrl,
-      carpoolName: status === 'connected' ? '车队A' : '',
-      memberName: 'Alice',
-      memberEmail: 'alice@gmail.com',
-      memberRole: 'member',
-      tokenPrefix: status === 'connected' ? 'agys_dev_1234...' : '',
-      strictAccountMatch: true,
-      paused: false,
-      lastScanAt: '',
-      lastSyncAt: '',
-      lastDashboardAt: ''
-    },
-    detectedAccount: { masked: '', source: 'orca_log', matchStatus: 'matched' },
-    stats: { filesDiscovered: 0, pendingUsage: 0, syncedUsageTotal: 0, filteredCount: 0 },
-    dashboard: null,
-    dashboardWindow: '7d',
-    dashboardPool: 'all',
-    displayMode: 'remaining',
-    cardDensity,
-    dashboardError: ''
-  })
-
-  applySnapshot(makeSnap('https://a.example.com'))
-  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, [])
-  toggleMemberCardExpand('7')
-  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, ['7'], '首次点击应展开单卡')
-  toggleMemberCardExpand('7')
-  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, [], '再次点击应收起单卡')
-
-  // 常规刷新（同身份/同密度）不得清空已展开状态
-  toggleMemberCardExpand('7')
-  applySnapshot(makeSnap('https://a.example.com'))
-  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, ['7'], '常规刷新应保留展开态')
-
-  // 全局密度切换 -> 清空
-  applySnapshot(makeSnap('https://a.example.com', 'detail'))
-  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, [], '全局切换详细态应清空单卡展开')
-  // 详细态下点击单卡不展开
-  toggleMemberCardExpand('7')
-  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, [], '全局详细态下不应单卡展开')
-
-  // 断连/身份重置 -> 清空
-  applySnapshot(makeSnap('https://a.example.com', 'compact'))
-  toggleMemberCardExpand('7')
-  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, ['7'])
-  applySnapshot(makeSnap('https://a.example.com', 'compact', 'unconfigured'))
-  assert.deepEqual(getPanelCardDensityDebugState().expandedMemberIds, [], '断连/未配置应清空展开态')
-
-  // 恢复一个干净的已配置快照，避免影响后续用例
-  applySnapshot(makeSnap('https://a.example.com'))
-})
-
-test('Orca Worker cardDensity 切换按需持久化、重复点击零多余 storage.set 且重启自动恢复', async () => {
+test('Orca Worker 偏好持久化省略 cardDensity 且保留兼容 no-op RPC', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-card-density-'))
   try {
     const storageSetCalls: Array<{ key: string; value: unknown }> = []
@@ -1815,35 +1844,38 @@ test('Orca Worker cardDensity 切换按需持久化、重复点击零多余 stor
     const w1 = await mountWithSpy()
     try {
       const initSnap = (await w1.request('quota.getState')) as WorkerStatusSnapshot
-      assert.equal(initSnap.cardDensity, 'compact', '默认应为精简态')
+      assert.equal(initSnap.cardDensity, 'detail', '统一详细态默认值')
       assert.equal(prefsWrites(), 0, '初始化默认值不得产生多余 storage.set')
 
-      // 点击已激活的 compact -> 零写入
-      await w1.request('quota.setCardDensity', { cardDensity: 'compact' })
+      // 兼容 no-op RPC quota.setCardDensity 零写盘且返回当前快照
+      const compatSnap = (await w1.request('quota.setCardDensity', { cardDensity: 'compact' })) as WorkerStatusSnapshot
+      assert.equal(compatSnap.cardDensity, 'detail')
       assert.equal(prefsWrites(), 0)
 
-      // 切换为 detail -> 恰好 1 次写入，且载荷包含 cardDensity 与既有偏好
-      const detailSnap = (await w1.request('quota.setCardDensity', { cardDensity: 'detail' })) as WorkerStatusSnapshot
-      assert.equal(detailSnap.cardDensity, 'detail')
+      // 切换 displayMode -> 恰好 1 次写入，且载荷不含 cardDensity
+      const usedSnap = (await w1.request('quota.setDisplayMode', { displayMode: 'used' })) as WorkerStatusSnapshot
+      assert.equal(usedSnap.displayMode, 'used')
       assert.equal(prefsWrites(), 1)
       const payload = storageSetCalls.find((c) => c.key === STORAGE_PANEL_PREFS_KEY)?.value as Record<string, unknown>
-      assert.equal(payload.cardDensity, 'detail')
+      assert.equal('cardDensity' in payload, false, '持久化偏好不应再包含 cardDensity')
       assert.equal(payload.window, '7d')
       assert.equal(payload.pool, 'all')
-      assert.equal(payload.displayMode, 'remaining')
+      assert.equal(payload.displayMode, 'used')
 
-      // 重复点击 detail -> 零写入
-      await w1.request('quota.setCardDensity', { cardDensity: 'detail' })
+      // 重复点击 used -> 零写入
+      await w1.request('quota.setDisplayMode', { displayMode: 'used' })
       assert.equal(prefsWrites(), 1)
     } finally {
       await w1.deactivate()
     }
 
-    // 重启恢复 detail
+    // 重启恢复 displayMode，且忽略旧 cardDensity 字段
+    persistedStorage.set(STORAGE_PANEL_PREFS_KEY, { window: '7d', pool: 'all', displayMode: 'used', cardDensity: 'compact' })
     const w2 = await mountWithSpy()
     try {
       const restored = (await w2.request('quota.getState')) as WorkerStatusSnapshot
-      assert.equal(restored.cardDensity, 'detail', '重启后应恢复已持久化的详细态')
+      assert.equal(restored.displayMode, 'used', '重启后应恢复已持久化的展示模式')
+      assert.equal(restored.cardDensity, 'detail', '旧 cardDensity 字段应被忽略')
       assert.equal(prefsWrites(), 1, '恢复偏好本身不应再次写盘')
     } finally {
       await w2.deactivate()
@@ -1853,7 +1885,7 @@ test('Orca Worker cardDensity 切换按需持久化、重复点击零多余 stor
   }
 })
 
-test('C/A 成员卡暴露 data-member-card-id 且预警胶囊容器无进度条后代', async () => {
+test('统一详细成员卡暴露 data-member-card-id 且预警胶囊容器无进度条后代', async () => {
   const { renderMemberCard } = await import('./panel.ts')
   const member: MemberCard = {
     ...makeDualMember(),
@@ -1868,32 +1900,22 @@ test('C/A 成员卡暴露 data-member-card-id 且预警胶囊容器无进度条�
       }
     ]
   }
-  const compact = renderMemberCard(member, 'used', 'all', '7d', 'compact')
-  assert.ok(compact.includes('data-member-card-id="7"'), '精简卡必须暴露稳定成员 ID')
+  const detail = renderMemberCard(member, 'used', 'all', '7d')
+  assert.ok(detail.includes('data-member-card-id="7"'), '详细卡必须暴露稳定成员 ID')
+  assert.ok(!detail.includes('data-card-toggle'), '详细卡不得带展开交互')
+  const alerts = detail.match(/<div class="aq-mc-pills-foot">([\s\S]*?)<\/div>/)
+  assert.ok(alerts, '应渲染预警胶囊容器')
   assert.ok(
-    /data-member-card-id="7"[^>]*role="button"[^>]*tabindex="0"/.test(compact),
-    '精简卡应为可聚焦展开按钮'
+    !/aq-bar-track|aq-bar-fill|aq-mc-tile-track|aq-mc-tile-fill/.test(alerts[1]),
+    '胶囊容器内不得混入任何进度条/填充后代'
   )
-  const detail = renderMemberCard(member, 'used', 'all', '7d', 'detail')
-  assert.ok(detail.includes('data-member-card-id="7"'), '详细卡也必须暴露稳定成员 ID')
-  assert.ok(!detail.includes('data-card-toggle'), '详细态不得带展开交互')
-
-  for (const density of ['compact', 'detail'] as const) {
-    const html = renderMemberCard(member, 'used', 'all', '7d', density)
-    const alerts = html.match(/<div class="aq-(?:mc-alerts|mc-pills-foot)">([\s\S]*?)<\/div>/)
-    assert.ok(alerts, `${density} 应渲染预警胶囊容器`)
-    assert.ok(
-      !/aq-bar-track|aq-bar-fill|aq-mc-tile-track|aq-mc-tile-fill/.test(alerts[1]),
-      `${density} 胶囊容器内不得混入任何进度条/填充后代`
-    )
-  }
 
   const panelSrc = fs.readFileSync(new URL('./panel.ts', import.meta.url), 'utf8')
   assert.ok(panelSrc.includes('export function captureFocusSnapshot'), '必须导出焦点快照捕获助手')
   assert.ok(panelSrc.includes('export function restoreFocusSnapshot'), '必须导出焦点快照恢复助手')
 })
 
-test('Orca Worker 并发相同 cardDensity RPC 仅落盘一次', async () => {
+test('Orca Worker 并发相同 displayMode RPC 仅落盘一次', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-card-density-concurrent-'))
   try {
     const storageSetCalls: Array<{ key: string; value: unknown }> = []
@@ -1971,8 +1993,8 @@ test('Orca Worker 并发相同 cardDensity RPC 仅落盘一次', async () => {
       await w.request('quota.getState')
       assert.equal(prefsWrites(), 0)
       await Promise.all([
-        w.request('quota.setCardDensity', { cardDensity: 'detail' }),
-        w.request('quota.setCardDensity', { cardDensity: 'detail' })
+        w.request('quota.setDisplayMode', { displayMode: 'used' }),
+        w.request('quota.setDisplayMode', { displayMode: 'used' })
       ])
       assert.equal(prefsWrites(), 1, '并发相同载荷必须合并为一次 storage.set')
     } finally {
@@ -2266,8 +2288,8 @@ test('Orca 焦点快照：非成员卡控件 tabindex=-1 时同样拒绝恢复',
   assert.equal(negative.focused, false, 'tabindex=-1 的非成员卡控件不得被恢复焦点')
 })
 
-test('Orca Worker 旧写盘被拒不得吞掉更新的同值意图（A 拒绝 → C 落 detail → D compact 必须写盘）', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-card-density-gen-'))
+test('Orca Worker 旧写盘被拒不得吞掉更新的同值意图（A 拒绝 → C 落 used → D remaining 必须写盘）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-display-mode-gen-'))
   try {
     const persisted = new Map<string, unknown>()
     const attempts: string[] = []
@@ -2275,7 +2297,7 @@ test('Orca Worker 旧写盘被拒不得吞掉更新的同值意图（A 拒绝 �
     let firstHeld = true
     const onSet = async (key: string, value: unknown) => {
       if (key === STORAGE_PANEL_PREFS_KEY) {
-        attempts.push(String((value as Record<string, unknown>).cardDensity))
+        attempts.push(String((value as Record<string, unknown>).displayMode))
         if (firstHeld) {
           firstHeld = false
           await new Promise<void>((resolve) => {
@@ -2289,28 +2311,28 @@ test('Orca Worker 旧写盘被拒不得吞掉更新的同值意图（A 拒绝 �
     const w = await mountDensityWorkerForPrefs(dir, onSet, (key) => persisted.get(key))
     try {
       await w.request('quota.getState')
-      const pA = w.request('quota.setCardDensity', { cardDensity: 'detail' })
+      const pA = w.request('quota.setDisplayMode', { displayMode: 'used' })
       await new Promise((resolve) => setTimeout(resolve, 20))
-      const pB = w.request('quota.setCardDensity', { cardDensity: 'compact' })
+      const pB = w.request('quota.setDisplayMode', { displayMode: 'remaining' })
       await new Promise((resolve) => setTimeout(resolve, 20))
-      const pC = w.request('quota.setCardDensity', { cardDensity: 'detail' })
+      const pC = w.request('quota.setDisplayMode', { displayMode: 'used' })
       await new Promise((resolve) => setTimeout(resolve, 20))
-      assert.ok(releaseFirst, '首个 detail 写入应已被挂起')
+      assert.ok(releaseFirst, '首个 used 写入应已被挂起')
       ;(releaseFirst as () => void)()
       await Promise.all([pA, pB, pC])
       const afterC = persisted.get(STORAGE_PANEL_PREFS_KEY) as Record<string, unknown>
-      assert.equal(afterC.cardDensity, 'detail', 'C 应成功落盘 detail')
-      await w.request('quota.setCardDensity', { cardDensity: 'compact' })
+      assert.equal(afterC.displayMode, 'used', 'C 应成功落盘 used')
+      await w.request('quota.setDisplayMode', { displayMode: 'remaining' })
       const afterD = persisted.get(STORAGE_PANEL_PREFS_KEY) as Record<string, unknown>
-      assert.equal(afterD.cardDensity, 'compact', 'D 必须写盘 compact，不能被 A 的拒绝回退吞掉')
-      assert.deepEqual(attempts, ['detail', 'detail', 'compact'], '写入序列应为 A 拒绝、C 落盘、D 落盘')
+      assert.equal(afterD.displayMode, 'remaining', 'D 必须写盘 remaining，不能被 A 的拒绝回退吞掉')
+      assert.deepEqual(attempts, ['used', 'used', 'remaining'], '写入序列应为 A 拒绝、C 落盘、D 落盘')
     } finally {
       await w.deactivate()
     }
     const w2 = await mountDensityWorkerForPrefs(dir, async (key, value) => { persisted.set(key, value) }, (key) => persisted.get(key))
     try {
       const restored = (await w2.request('quota.getState')) as WorkerStatusSnapshot
-      assert.equal(restored.cardDensity, 'compact', '重启后必须恢复 compact')
+      assert.equal(restored.displayMode, 'remaining', '重启后必须恢复 remaining')
     } finally {
       await w2.deactivate()
     }
@@ -2319,17 +2341,17 @@ test('Orca Worker 旧写盘被拒不得吞掉更新的同值意图（A 拒绝 �
   }
 })
 
-test('Orca Worker compact→detail(挂起)→compact 最终落盘 compact 且重启恢复', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-card-density-queue-'))
+test('Orca Worker remaining→used(挂起)→remaining 最终落盘 remaining 且重启恢复', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-display-mode-queue-'))
   try {
     const persisted = new Map<string, unknown>()
-    let releaseDetail: (() => void) | null = null
+    let releaseUsed: (() => void) | null = null
     let gateArmed = true
     const onSet = async (key: string, value: unknown) => {
       if (key === STORAGE_PANEL_PREFS_KEY && gateArmed) {
         gateArmed = false
         await new Promise<void>((resolve) => {
-          releaseDetail = resolve
+          releaseUsed = resolve
         })
       }
       persisted.set(key, value)
@@ -2337,22 +2359,22 @@ test('Orca Worker compact→detail(挂起)→compact 最终落盘 compact 且重
     const w = await mountDensityWorkerForPrefs(dir, onSet, (key) => persisted.get(key))
     try {
       await w.request('quota.getState')
-      const pDetail = w.request('quota.setCardDensity', { cardDensity: 'detail' })
+      const pUsed = w.request('quota.setDisplayMode', { displayMode: 'used' })
       await new Promise((resolve) => setTimeout(resolve, 20))
-      const pCompact = w.request('quota.setCardDensity', { cardDensity: 'compact' })
+      const pRem = w.request('quota.setDisplayMode', { displayMode: 'remaining' })
       await new Promise((resolve) => setTimeout(resolve, 20))
-      assert.ok(releaseDetail, 'Detail 写入应已被挂起')
-      ;(releaseDetail as () => void)()
-      await Promise.all([pDetail, pCompact])
+      assert.ok(releaseUsed, 'used 写入应已被挂起')
+      ;(releaseUsed as () => void)()
+      await Promise.all([pUsed, pRem])
       const stored = persisted.get(STORAGE_PANEL_PREFS_KEY) as Record<string, unknown>
-      assert.equal(stored.cardDensity, 'compact', '最终磁盘值必须是后到的 compact')
+      assert.equal(stored.displayMode, 'remaining', '最终磁盘值必须是后到的 remaining')
     } finally {
       await w.deactivate()
     }
     const w2 = await mountDensityWorkerForPrefs(dir, async (key, value) => { persisted.set(key, value) }, (key) => persisted.get(key))
     try {
       const restored = (await w2.request('quota.getState')) as WorkerStatusSnapshot
-      assert.equal(restored.cardDensity, 'compact', '重启后必须恢复 compact')
+      assert.equal(restored.displayMode, 'remaining', '重启后必须恢复 remaining')
     } finally {
       await w2.deactivate()
     }
@@ -2362,14 +2384,14 @@ test('Orca Worker compact→detail(挂起)→compact 最终落盘 compact 且重
 })
 
 test('Orca Worker 偏好写入失败后相同值可重试并落盘', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-card-density-retry-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-display-mode-retry-'))
   try {
     const persisted = new Map<string, unknown>()
     const attempts: string[] = []
     let failOnce = true
     const onSet = async (key: string, value: unknown) => {
       if (key === STORAGE_PANEL_PREFS_KEY) {
-        attempts.push(String((value as Record<string, unknown>).cardDensity))
+        attempts.push(String((value as Record<string, unknown>).displayMode))
         if (failOnce) {
           failOnce = false
           throw new Error('disk unavailable')
@@ -2380,13 +2402,13 @@ test('Orca Worker 偏好写入失败后相同值可重试并落盘', async () =>
     const w = await mountDensityWorkerForPrefs(dir, onSet, (key) => persisted.get(key))
     try {
       await w.request('quota.getState')
-      await w.request('quota.setCardDensity', { cardDensity: 'detail' })
-      assert.deepEqual(attempts, ['detail'])
+      await w.request('quota.setDisplayMode', { displayMode: 'used' })
+      assert.deepEqual(attempts, ['used'])
       assert.equal(persisted.has(STORAGE_PANEL_PREFS_KEY), false, '失败写入不得留下偏好')
-      await w.request('quota.setCardDensity', { cardDensity: 'detail' })
-      assert.deepEqual(attempts, ['detail', 'detail'], '相同值必须允许重试')
+      await w.request('quota.setDisplayMode', { displayMode: 'used' })
+      assert.deepEqual(attempts, ['used', 'used'], '相同值必须允许重试')
       const stored = persisted.get(STORAGE_PANEL_PREFS_KEY) as Record<string, unknown>
-      assert.equal(stored.cardDensity, 'detail')
+      assert.equal(stored.displayMode, 'used')
     } finally {
       await w.deactivate()
     }

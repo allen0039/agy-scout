@@ -206,15 +206,19 @@ type UsageAdjustment struct {
 
 // PoolSetting 表示车队单个配额池的参考容量与周期覆写。
 type PoolSetting struct {
-	CarpoolID          int64   `json:"carpool_id"`
-	Pool               string  `json:"pool"`
-	Cap5hUSD           float64 `json:"cap_5h_usd"`
-	Cap7dUSD           float64 `json:"cap_7d_usd"`
-	Cap30dUSD          float64 `json:"cap_30d_usd"`
-	Cap5hCalibrated    float64 `json:"cap_5h_calibrated"`
-	Cap7dCalibrated    float64 `json:"cap_7d_calibrated"`
-	CycleStartOverride string  `json:"cycle_start_override"`
-	UpdatedAt          string  `json:"updated_at"`
+	CarpoolID            int64   `json:"carpool_id"`
+	Pool                 string  `json:"pool"`
+	Cap5hUSD             float64 `json:"cap_5h_usd"`
+	Cap7dUSD             float64 `json:"cap_7d_usd"`
+	Cap30dUSD            float64 `json:"cap_30d_usd"`
+	Cap5hCalibrated      float64 `json:"cap_5h_calibrated"`
+	Cap7dCalibrated      float64 `json:"cap_7d_calibrated"`
+	Cap5hPrevCalibrated  float64 `json:"cap_5h_prev_calibrated,omitempty"`
+	Cap7dPrevCalibrated  float64 `json:"cap_7d_prev_calibrated,omitempty"`
+	Cap5hCalibratedCycle string  `json:"cap_5h_calibrated_cycle,omitempty"`
+	Cap7dCalibratedCycle string  `json:"cap_7d_calibrated_cycle,omitempty"`
+	CycleStartOverride   string  `json:"cycle_start_override"`
+	UpdatedAt            string  `json:"updated_at"`
 }
 
 // MemberQuotaOverride 表示某成员在某池子、某窗口（5h/7d/30d）的显式配额百分比覆写。
@@ -689,6 +693,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_lookup ON alert_events(carpool_id, r
 	}
 	if userVer < 9 {
 		if err := s.migrateV8ToV9(); err != nil {
+			return err
+		}
+	}
+	if userVer < 10 {
+		if err := s.migrateV9ToV10(); err != nil {
 			return err
 		}
 	}
@@ -1466,6 +1475,81 @@ func (s *ServerStore) migrateV8ToV9() error {
 	}
 
 	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 9`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV9ToV10 为 pool_settings 幂等添加历史校准基线与周期键列，
+// 仅在事务内 ALTER 并校验外键完整性通过后推进 PRAGMA user_version = 10。
+func (s *ServerStore) migrateV9ToV10() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cols := map[string]bool{}
+	colRows, err := tx.QueryContext(ctx, `PRAGMA table_info(pool_settings)`)
+	if err != nil {
+		return err
+	}
+	for colRows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := colRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = colRows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	colErr := colRows.Err()
+	_ = colRows.Close()
+	if colErr != nil {
+		return colErr
+	}
+
+	alters := []struct {
+		col  string
+		stmt string
+	}{
+		{"cap_5h_prev_calibrated", `ALTER TABLE pool_settings ADD COLUMN cap_5h_prev_calibrated REAL NOT NULL DEFAULT 0`},
+		{"cap_7d_prev_calibrated", `ALTER TABLE pool_settings ADD COLUMN cap_7d_prev_calibrated REAL NOT NULL DEFAULT 0`},
+		{"cap_5h_calibrated_cycle", `ALTER TABLE pool_settings ADD COLUMN cap_5h_calibrated_cycle TEXT NOT NULL DEFAULT ''`},
+		{"cap_7d_calibrated_cycle", `ALTER TABLE pool_settings ADD COLUMN cap_7d_calibrated_cycle TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, a := range alters {
+		if !cols[a.col] {
+			if _, err := tx.ExecContext(ctx, a.stmt); err != nil {
+				return err
+			}
+		}
+	}
+
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		return fkErr
+	}
+	if hasViolation {
+		return errors.New("v9->v10 迁移后外键完整性校验失败 (foreign_key_check)，已回滚")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 10`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -3158,6 +3242,35 @@ func (s *ServerStore) DeletePricing(carpoolID, pricingID int64) error {
 
 // --- Pool Settings ---
 
+func defaultCapsForPool(pool string) (cap5h, cap7d, cap30d float64) {
+	if pool == pricing.PoolGemini {
+		return DefaultGeminiCap5hUSD, DefaultGeminiCap7dUSD, DefaultGeminiCap30dUSD
+	}
+	return DefaultClaudeGPTCap5hUSD, DefaultClaudeGPTCap7dUSD, DefaultClaudeGPTCap30dUSD
+}
+
+func scanPoolSetting(row interface{ Scan(dest ...any) error }) (*PoolSetting, error) {
+	var ps PoolSetting
+	if err := row.Scan(
+		&ps.CarpoolID,
+		&ps.Pool,
+		&ps.Cap5hUSD,
+		&ps.Cap7dUSD,
+		&ps.Cap30dUSD,
+		&ps.Cap5hCalibrated,
+		&ps.Cap7dCalibrated,
+		&ps.Cap5hPrevCalibrated,
+		&ps.Cap7dPrevCalibrated,
+		&ps.Cap5hCalibratedCycle,
+		&ps.Cap7dCalibratedCycle,
+		&ps.CycleStartOverride,
+		&ps.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	return &ps, nil
+}
+
 func (s *ServerStore) ListPoolSettings(carpoolID int64) ([]PoolSetting, error) {
 	return s.ListPoolSettingsContext(context.Background(), carpoolID)
 }
@@ -3167,7 +3280,11 @@ func (s *ServerStore) ListPoolSettingsContext(ctx context.Context, carpoolID int
 		ctx = context.Background()
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd, cap_5h_calibrated, cap_7d_calibrated, cycle_start_override, updated_at
+		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd,
+		       cap_5h_calibrated, cap_7d_calibrated,
+		       cap_5h_prev_calibrated, cap_7d_prev_calibrated,
+		       cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
+		       cycle_start_override, updated_at
 		FROM pool_settings WHERE carpool_id=? ORDER BY pool ASC
 	`, carpoolID)
 	if err != nil {
@@ -3176,11 +3293,11 @@ func (s *ServerStore) ListPoolSettingsContext(ctx context.Context, carpoolID int
 	defer rows.Close()
 	out := make([]PoolSetting, 0)
 	for rows.Next() {
-		var ps PoolSetting
-		if err := rows.Scan(&ps.CarpoolID, &ps.Pool, &ps.Cap5hUSD, &ps.Cap7dUSD, &ps.Cap30dUSD, &ps.Cap5hCalibrated, &ps.Cap7dCalibrated, &ps.CycleStartOverride, &ps.UpdatedAt); err != nil {
+		ps, err := scanPoolSetting(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, ps)
+		out = append(out, *ps)
 	}
 	return out, rows.Err()
 }
@@ -3192,27 +3309,203 @@ func (s *ServerStore) UpsertPoolSetting(carpoolID int64, ps PoolSetting) (*PoolS
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := s.db.Exec(`
-		INSERT INTO pool_settings(carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd, cap_5h_calibrated, cap_7d_calibrated, cycle_start_override, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO pool_settings(
+			carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd,
+			cap_5h_calibrated, cap_7d_calibrated,
+			cap_5h_prev_calibrated, cap_7d_prev_calibrated,
+			cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
+			cycle_start_override, updated_at
+		)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(carpool_id, pool) DO UPDATE SET
 			cap_5h_usd=excluded.cap_5h_usd,
 			cap_7d_usd=excluded.cap_7d_usd,
 			cap_30d_usd=excluded.cap_30d_usd,
-			cap_5h_calibrated=excluded.cap_5h_calibrated,
-			cap_7d_calibrated=excluded.cap_7d_calibrated,
+			cap_5h_calibrated=CASE WHEN excluded.cap_5h_calibrated > 0 THEN excluded.cap_5h_calibrated ELSE pool_settings.cap_5h_calibrated END,
+			cap_7d_calibrated=CASE WHEN excluded.cap_7d_calibrated > 0 THEN excluded.cap_7d_calibrated ELSE pool_settings.cap_7d_calibrated END,
+			cap_5h_prev_calibrated=CASE WHEN excluded.cap_5h_calibrated > 0 THEN excluded.cap_5h_prev_calibrated ELSE pool_settings.cap_5h_prev_calibrated END,
+			cap_7d_prev_calibrated=CASE WHEN excluded.cap_7d_calibrated > 0 THEN excluded.cap_7d_prev_calibrated ELSE pool_settings.cap_7d_prev_calibrated END,
+			cap_5h_calibrated_cycle=CASE WHEN excluded.cap_5h_calibrated > 0 THEN excluded.cap_5h_calibrated_cycle ELSE pool_settings.cap_5h_calibrated_cycle END,
+			cap_7d_calibrated_cycle=CASE WHEN excluded.cap_7d_calibrated > 0 THEN excluded.cap_7d_calibrated_cycle ELSE pool_settings.cap_7d_calibrated_cycle END,
 			cycle_start_override=excluded.cycle_start_override,
 			updated_at=excluded.updated_at
 	`, carpoolID, pool, maxZeroFloat(ps.Cap5hUSD), maxZeroFloat(ps.Cap7dUSD), maxZeroFloat(ps.Cap30dUSD),
-		maxZeroFloat(ps.Cap5hCalibrated), maxZeroFloat(ps.Cap7dCalibrated), strings.TrimSpace(ps.CycleStartOverride), now)
+		maxZeroFloat(ps.Cap5hCalibrated), maxZeroFloat(ps.Cap7dCalibrated),
+		maxZeroFloat(ps.Cap5hPrevCalibrated), maxZeroFloat(ps.Cap7dPrevCalibrated),
+		strings.TrimSpace(ps.Cap5hCalibratedCycle), strings.TrimSpace(ps.Cap7dCalibratedCycle),
+		strings.TrimSpace(ps.CycleStartOverride), now)
 	if err != nil {
 		return nil, err
 	}
-	var out PoolSetting
-	err = s.db.QueryRow(`
-		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd, cap_5h_calibrated, cap_7d_calibrated, cycle_start_override, updated_at
+	return scanPoolSetting(s.db.QueryRow(`
+		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd,
+		       cap_5h_calibrated, cap_7d_calibrated,
+		       cap_5h_prev_calibrated, cap_7d_prev_calibrated,
+		       cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
+		       cycle_start_override, updated_at
 		FROM pool_settings WHERE carpool_id=? AND pool=?
-	`, carpoolID, pool).Scan(&out.CarpoolID, &out.Pool, &out.Cap5hUSD, &out.Cap7dUSD, &out.Cap30dUSD, &out.Cap5hCalibrated, &out.Cap7dCalibrated, &out.CycleStartOverride, &out.UpdatedAt)
-	return &out, err
+	`, carpoolID, pool))
+}
+
+// RecordCalibratedPoolCap 记录某配额池指定周期的实测容量估计（按周期键幂等更新并支持跨周期 EMA 记忆）。
+func (s *ServerStore) RecordCalibratedPoolCap(carpoolID int64, pool, windowKey, cycleKey string, liveCap, calOffUsed float64) error {
+	return s.RecordCalibratedPoolCapContext(context.Background(), carpoolID, pool, windowKey, cycleKey, liveCap, calOffUsed)
+}
+
+// RecordCalibratedPoolCapContext 在单事务内按周期键幂等持久化实测容量学习值。
+func (s *ServerStore) RecordCalibratedPoolCapContext(ctx context.Context, carpoolID int64, pool, windowKey, cycleKey string, liveCap, calOffUsed float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p := strings.ToLower(strings.TrimSpace(pool))
+	if p != pricing.PoolGemini && p != pricing.PoolClaudeGPT {
+		return ErrInvalidPool
+	}
+	wk := strings.ToLower(strings.TrimSpace(windowKey))
+	if wk != "5h" && wk != "7d" {
+		return ErrInvalidWindowKey
+	}
+	ck := strings.TrimSpace(cycleKey)
+	if ck == "" {
+		return errors.New("周期标识不能为空")
+	}
+	if math.IsNaN(liveCap) || math.IsInf(liveCap, 0) || liveCap < 1.0 || liveCap > 1_000_000.0 {
+		return errors.New("实测容量必须为 [1, 1000000] 范围内的有限数值")
+	}
+	if math.IsNaN(calOffUsed) || math.IsInf(calOffUsed, 0) || calOffUsed+1e-9 < 0.05 || calOffUsed > 1.0+1e-9 {
+		return errors.New("样本消耗占比必须在 [5%, 100%] 范围内")
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	def5h, def7d, def30d := defaultCapsForPool(p)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO pool_settings(
+			carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd,
+			cap_5h_calibrated, cap_7d_calibrated,
+			cap_5h_prev_calibrated, cap_7d_prev_calibrated,
+			cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
+			cycle_start_override, updated_at
+		) VALUES(?, ?, ?, ?, ?, 0, 0, 0, 0, '', '', '', ?)
+	`, carpoolID, p, def5h, def7d, def30d, now); err != nil {
+		return err
+	}
+
+	var curCal, curPrev float64
+	var curCycle string
+	if wk == "5h" {
+		err = tx.QueryRowContext(ctx, `
+			SELECT cap_5h_calibrated, cap_5h_prev_calibrated, cap_5h_calibrated_cycle
+			FROM pool_settings WHERE carpool_id=? AND pool=?
+		`, carpoolID, p).Scan(&curCal, &curPrev, &curCycle)
+	} else {
+		err = tx.QueryRowContext(ctx, `
+			SELECT cap_7d_calibrated, cap_7d_prev_calibrated, cap_7d_calibrated_cycle
+			FROM pool_settings WHERE carpool_id=? AND pool=?
+		`, carpoolID, p).Scan(&curCal, &curPrev, &curCycle)
+	}
+	if err != nil {
+		return err
+	}
+
+	newPrev := curPrev
+	newCycle := curCycle
+	if curCycle != ck {
+		newPrev = curCal
+		newCycle = ck
+	}
+	var newCal float64
+	if newPrev > 0 {
+		if (liveCap/newPrev >= 2.5 || newPrev/liveCap >= 2.5) && calOffUsed+1e-9 >= 0.15 {
+			newCal = liveCap
+			newPrev = 0
+		} else {
+			newCal = 0.35*newPrev + 0.65*liveCap
+		}
+	} else {
+		newCal = liveCap
+	}
+
+	if curCycle == newCycle && math.Abs(curCal-newCal) <= 1e-9 && math.Abs(curPrev-newPrev) <= 1e-9 {
+		return tx.Commit()
+	}
+
+	if wk == "5h" {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE pool_settings
+			SET cap_5h_calibrated=?, cap_5h_prev_calibrated=?, cap_5h_calibrated_cycle=?, updated_at=?
+			WHERE carpool_id=? AND pool=?
+		`, newCal, newPrev, newCycle, now, carpoolID, p)
+	} else {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE pool_settings
+			SET cap_7d_calibrated=?, cap_7d_prev_calibrated=?, cap_7d_calibrated_cycle=?, updated_at=?
+			WHERE carpool_id=? AND pool=?
+		`, newCal, newPrev, newCycle, now, carpoolID, p)
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ClearPoolCalibratedCap 清除指定配额池的全部历史校准学习值与周期键。
+func (s *ServerStore) ClearPoolCalibratedCap(carpoolID int64, pool string) (*PoolSetting, error) {
+	p := strings.ToLower(strings.TrimSpace(pool))
+	if p != pricing.PoolGemini && p != pricing.PoolClaudeGPT {
+		return nil, ErrInvalidPool
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	def5h, def7d, def30d := defaultCapsForPool(p)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO pool_settings(
+			carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd,
+			cap_5h_calibrated, cap_7d_calibrated,
+			cap_5h_prev_calibrated, cap_7d_prev_calibrated,
+			cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
+			cycle_start_override, updated_at
+		) VALUES(?, ?, ?, ?, ?, 0, 0, 0, 0, '', '', '', ?)
+	`, carpoolID, p, def5h, def7d, def30d, now); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`
+		UPDATE pool_settings
+		SET cap_5h_calibrated=0, cap_7d_calibrated=0,
+		    cap_5h_prev_calibrated=0, cap_7d_prev_calibrated=0,
+		    cap_5h_calibrated_cycle='', cap_7d_calibrated_cycle='',
+		    updated_at=?
+		WHERE carpool_id=? AND pool=?
+	`, now, carpoolID, p); err != nil {
+		return nil, err
+	}
+	out, err := scanPoolSetting(tx.QueryRow(`
+		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd,
+		       cap_5h_calibrated, cap_7d_calibrated,
+		       cap_5h_prev_calibrated, cap_7d_prev_calibrated,
+		       cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
+		       cycle_start_override, updated_at
+		FROM pool_settings WHERE carpool_id=? AND pool=?
+	`, carpoolID, p))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // --- Member Quota Overrides ---

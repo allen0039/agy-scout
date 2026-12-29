@@ -1328,26 +1328,7 @@ code {
   color: var(--text-muted);
 }
 
-.mc-density-toggle .seg-btn {
-  padding: 2px 8px;
-  font-size: 11px;
-}
-
-/* 成员卡片密度：精简（C 风格指标块） */
-.member-card.mc-compact {
-  padding: 10px 12px;
-  gap: 7px;
-}
-
-.member-card.is-clickable {
-  cursor: pointer;
-  transition: background 0.14s ease;
-}
-
-.member-card.is-clickable:hover {
-  background: var(--surface-subtle);
-}
-
+/* 统一详细成员卡片（A 风格水平对齐三列行） */
 .hb-dot {
   width: 6px;
   height: 6px;
@@ -1359,110 +1340,6 @@ code {
 .hb-dot.is-online { background: var(--ok); }
 .hb-dot.is-offline { background: var(--warn); }
 
-.mc-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-
-.mc-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1;
-}
-
-.mc-share {
-  font-size: 11px;
-  color: var(--text-muted);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.mc-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.mc-chev {
-  font-size: 10px;
-  line-height: 1;
-  width: 10px;
-  text-align: center;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.mc-tiles {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
-}
-
-.mc-tile {
-  position: relative;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 5px 8px 7px;
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 4px;
-  overflow: hidden;
-  min-width: 0;
-}
-
-.mc-tile-label {
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
-.mc-tile-val {
-  font-size: 12px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-
-.mc-tile-track {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2.5px;
-  background: var(--track);
-}
-
-.mc-tile-fill {
-  height: 100%;
-  transition: width 0.2s ease;
-}
-
-.mc-tile-fill.mc-fill-ok,
-.mc-tile-fill.mc-fill-gemini { background: linear-gradient(90deg, var(--gemini), var(--gemini-2)); }
-.mc-tile-fill.mc-fill-claude { background: linear-gradient(90deg, var(--claude), var(--claude-2)); }
-.mc-tile-fill.mc-fill-accent { background: var(--indigo); }
-.mc-tile-fill.mc-fill-warn { background: var(--warn); }
-.mc-tile-fill.mc-fill-over { background: var(--danger); }
-.mc-tile-fill.mc-fill-muted { background: var(--border-strong); }
-
-.mc-tile-tick {
-  position: absolute;
-  top: -1px;
-  bottom: 0;
-  width: 1.5px;
-  background: var(--tick);
-  transform: translateX(-50%);
-  pointer-events: none;
-}
-
 .mc-tone-gemini { color: var(--gemini-text); }
 .mc-tone-claude { color: var(--claude-text); }
 .mc-tone-accent { color: var(--indigo-text); }
@@ -1473,13 +1350,6 @@ code {
 .mc-hrow-pct.mc-tone-muted { font-weight: 500; }
 
 /* 仅预警冒泡胶囊 */
-.mc-alerts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  align-items: center;
-}
-
 .mc-alert-pill {
   display: inline-flex;
   align-items: center;

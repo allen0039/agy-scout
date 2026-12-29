@@ -194,6 +194,40 @@ export function resolvePoolDisplayState(
   }
 }
 
+export function resolveCapTag(capSource?: string): '实测' | '推算' | '参考' {
+  if (capSource === 'calibrated') return '实测'
+  if (capSource === 'estimated') return '推算'
+  return '参考'
+}
+
+export function describeCapSource(
+  capSource?: string,
+  capConfidence?: string,
+  samplePct?: number
+): string {
+  const sample =
+    typeof samplePct === 'number' && Number.isFinite(samplePct) && samplePct > 0
+      ? `样本 ${samplePct.toFixed(1)}%`
+      : ''
+  if (capSource === 'calibrated') {
+    if (capConfidence === 'blended') {
+      return sample ? `实测（${sample} · 融合历史基线）` : '实测（融合历史基线）'
+    }
+    return sample ? `实测（${sample}）` : '实测'
+  }
+  if (capSource === 'estimated') {
+    if (capConfidence === 'historical') return '沿用上周期历史基线'
+    if (capConfidence === 'blended') {
+      return sample ? `推算（${sample} · 融合历史基线）` : '推算（融合历史基线）'
+    }
+    if (capConfidence === 'early') {
+      return sample ? `推算（${sample}）` : '早期推算'
+    }
+    return sample ? `推算（${sample}）` : '推算'
+  }
+  return '参考容量'
+}
+
 export interface ResolvedMemberQuota {
   effectiveCapUsd: number
   referenceCapUsd: number
@@ -203,6 +237,9 @@ export interface ResolvedMemberQuota {
   isOver: boolean
   overPct: number
   isCalibrated: boolean
+  isEstimated: boolean
+  hasDynamicCap: boolean
+  capTag: '实测' | '推算' | '参考'
   tone: 'ok' | 'warn' | 'over'
   personalLabel: string
   teamSharePct: number
@@ -234,6 +271,9 @@ export function resolveMemberEffectiveQuota(member: MemberCard): ResolvedMemberQ
       ? member.reference_cap_usd
       : fallbackCap
   const isCalibrated = member.effective_cap_source === 'calibrated' && hasEffectiveCap
+  const isEstimated = member.effective_cap_source === 'estimated' && hasEffectiveCap
+  const hasDynamicCap = isCalibrated || isEstimated
+  const capTag: '实测' | '推算' | '参考' = isCalibrated ? '实测' : isEstimated ? '推算' : '参考'
   const effectiveUsedPct =
     typeof member.effective_used_pct === 'number' && Number.isFinite(member.effective_used_pct)
       ? member.effective_used_pct
@@ -260,8 +300,11 @@ export function resolveMemberEffectiveQuota(member: MemberCard): ResolvedMemberQ
     isOver,
     overPct,
     isCalibrated,
+    isEstimated,
+    hasDynamicCap,
+    capTag,
     tone,
-    personalLabel: isCalibrated ? '个人实测额度' : '个人参考额度',
+    personalLabel: `个人${capTag}额度`,
     teamSharePct,
     benchmarkPct
   }
@@ -281,12 +324,8 @@ export function resolveMemberDisplayState(
       : clampProgressPct(base.remainingPct)
     : clampProgressPct(base.effectiveUsedPct)
   const displayLabel = isRemaining
-    ? base.isCalibrated
-      ? '个人实测剩余'
-      : '个人参考剩余'
-    : base.isCalibrated
-      ? '个人实测已用'
-      : '个人参考已用'
+    ? `个人${base.capTag}剩余`
+    : `个人${base.capTag}已用`
   const displayValueText = isRemaining
     ? base.isOver
       ? `已超额 +${formatPercent(base.overPct)}`
@@ -318,6 +357,10 @@ export function resolveMemberDisplayState(
 export interface ResolvedPoolQuotaDisplay {
   isRemaining: boolean
   isCalibrated: boolean
+  isEstimated: boolean
+  hasDynamicCap: boolean
+  capTag: '实测' | '推算' | '参考'
+  capNote: string
   isOver: boolean
   overPct: number
   remainingPct: number
@@ -339,6 +382,10 @@ export function resolvePoolQuotaDisplay(
 ): ResolvedPoolQuotaDisplay {
   const isRemaining = normalizeDisplayMode(displayMode) === 'remaining'
   const isCalibrated = pq.cap_source === 'calibrated'
+  const isEstimated = pq.cap_source === 'estimated'
+  const hasDynamicCap = isCalibrated || isEstimated
+  const capTag = resolveCapTag(pq.cap_source)
+  const capNote = describeCapSource(pq.cap_source, pq.cap_confidence, pq.calibrated_sample_pct)
   const capUsd = Number.isFinite(pq.cap_usd) && pq.cap_usd > 0 ? pq.cap_usd : 0
   const spentUsd = Number.isFinite(pq.spent_usd) && pq.spent_usd > 0 ? pq.spent_usd : 0
   const usedPct = Number.isFinite(pq.used_pct)
@@ -360,23 +407,9 @@ export function resolvePoolQuotaDisplay(
           ? 'claude'
           : 'gemini'
   const poolName = poolKey === 'claude_gpt' ? 'Claude' : 'Gemini'
-  const label = `${poolName} ${isCalibrated ? '实测' : '参考'}${isRemaining ? '剩余' : '已用'}`
-  const shortMetricLabel =
-    poolKey === 'claude_gpt'
-      ? isRemaining
-        ? isCalibrated
-          ? 'C 实测剩'
-          : 'C 参考剩'
-        : isCalibrated
-          ? 'C 实测用'
-          : 'C 参考用'
-      : isRemaining
-        ? isCalibrated
-          ? 'G 实测剩'
-          : 'G 参考剩'
-        : isCalibrated
-          ? 'G 实测用'
-          : 'G 参考用'
+  const letter = poolKey === 'claude_gpt' ? 'C' : 'G'
+  const label = `${poolName} ${capTag}${isRemaining ? '剩余' : '已用'}`
+  const shortMetricLabel = `${letter} ${capTag}${isRemaining ? '剩' : '用'}`
   const valueText = isRemaining
     ? isOver
       ? `超 +${formatPercent(overPct)}`
@@ -391,6 +424,10 @@ export function resolvePoolQuotaDisplay(
   return {
     isRemaining,
     isCalibrated,
+    isEstimated,
+    hasDynamicCap,
+    capTag,
+    capNote,
     isOver,
     overPct,
     remainingPct,
@@ -546,7 +583,7 @@ export function formatPoolCycleResetTag(pool: PoolSummary | undefined): string {
   return ''
 }
 
-/** 格式化池子卡片单行底部说明（兼容手动起算时间与 <5% 低样本保护，保持单行不撑高面板）。 */
+/** 格式化池子卡片底部说明（兼容手动起算时间与动态容量推算说明）。 */
 export function formatPoolFootLine(
   pool: PoolSummary | undefined,
   hasOfficial: boolean,
@@ -557,7 +594,12 @@ export function formatPoolFootLine(
 ): string {
   const mode = normalizeDisplayMode(displayMode)
   const cycleResetTag = formatPoolCycleResetTag(pool)
-  const isLowSample = Boolean(pool?.implied_pool_low_sample)
+  const capSource = pool?.cap_source
+  const capConfidence = pool?.cap_confidence
+  const samplePct =
+    typeof pool?.calibrated_sample_pct === 'number' && Number.isFinite(pool.calibrated_sample_pct)
+      ? pool.calibrated_sample_pct
+      : 0
   const remPct =
     hasOfficial && pool?.official_remaining_pct !== undefined
       ? Number(pool.official_remaining_pct)
@@ -565,13 +607,15 @@ export function formatPoolFootLine(
   const auxPctTxt = mode === 'used' ? `剩余 ${formatPercent(remPct)}` : `已用 ${formatPercent(usedPct)}`
 
   if (hasOfficial) {
-    if (isLowSample) {
-      return [cycleResetTag, '已用不足 5%，暂按参考池均摊', `已报 ${formatUsd(costUsd)}`]
-        .filter(Boolean)
-        .join(' · ')
-    }
+    const capMeta =
+      capSource === 'estimated' && capConfidence === 'historical'
+        ? '沿用上周期基线'
+        : capSource === 'estimated' && samplePct > 0
+          ? `推算样本 ${samplePct.toFixed(1)}%`
+          : ''
     return [
       cycleResetTag,
+      capMeta,
       `全车已报 ${formatUsd(costUsd)}（${auxPctTxt}）`,
       `参考 ${formatUsdCompact(refCapUsd)}`
     ]
@@ -579,8 +623,15 @@ export function formatPoolFootLine(
       .join(' · ')
   }
 
-  if (pool?.window === 'today' && pool?.cap_source === 'calibrated') {
-    return [cycleResetTag, '按周池实测 ÷ 7', `参考 ${formatUsdCompact(refCapUsd)}`]
+  const winKey = pool?.window || (pool as unknown as Record<string, unknown> | undefined)?.window_key
+  if (winKey === 'today' && (capSource === 'calibrated' || capSource === 'estimated')) {
+    const basis =
+      capSource === 'calibrated'
+        ? '按周池实测 ÷ 7'
+        : capConfidence === 'historical'
+          ? '按上周期基线 ÷ 7'
+          : '按周池推算 ÷ 7'
+    return [cycleResetTag, basis, `参考 ${formatUsdCompact(refCapUsd)}`]
       .filter(Boolean)
       .join(' · ')
   }

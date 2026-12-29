@@ -1402,6 +1402,9 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
       effective_cap_usd: effCap,
       reference_cap_usd: refCap,
       cap_source: String(p.cap_source ?? 'reference'),
+      ...(p.cap_confidence !== undefined ? { cap_confidence: String(p.cap_confidence) } : {}),
+      ...(p.calibrated_sample_pct !== undefined ? { calibrated_sample_pct: finiteNum(p.calibrated_sample_pct, 0) } : {}),
+      ...(p.learned_cap_usd !== undefined ? { learned_cap_usd: finiteNum(p.learned_cap_usd, 0) } : {}),
       used_pct: finiteNum(p.used_pct, 0),
       remaining_pct: finiteNum(p.remaining_pct, 100),
       official_remaining_pct: finiteNum(p.official_remaining_pct, 100),
@@ -1463,6 +1466,9 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
       if (pk !== 'gemini' && pk !== 'claude_gpt') continue;
       const poolInfo = poolQuotas[pk];
       const capSource = String(poolInfo?.cap_source ?? 'reference');
+      const capConfidence = poolInfo?.cap_confidence !== undefined ? String(poolInfo.cap_confidence) : undefined;
+      const calibratedSamplePct = poolInfo?.calibrated_sample_pct !== undefined ? finiteNum(poolInfo.calibrated_sample_pct, 0) : undefined;
+      const learnedCapUsd = poolInfo?.learned_cap_usd !== undefined ? finiteNum(poolInfo.learned_cap_usd, 0) : undefined;
       const baseCapUsd = finiteNum(q.cap_usd, 0);
       const capUsd = useSynthesizedToday ? baseCapUsd / 7 : baseCapUsd;
       const quotaPctVal = finiteNum(q.quota_pct, 0);
@@ -1487,6 +1493,9 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
         cap_usd: capUsd,
         reference_cap_usd: referenceCapUsd,
         cap_source: capSource,
+        ...(capConfidence !== undefined ? { cap_confidence: capConfidence } : {}),
+        ...(calibratedSamplePct !== undefined ? { calibrated_sample_pct: calibratedSamplePct } : {}),
+        ...(learnedCapUsd !== undefined ? { learned_cap_usd: learnedCapUsd } : {}),
         spent_usd: spentUsd,
         used_pct: usedPct,
         remaining_pct: remainingPct,
@@ -1520,12 +1529,16 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
     let effectiveCapUsd = qCap;
     let referenceCapUsd = qCap;
     let effectiveCapSource = 'reference';
+    let effectiveCapConfidence;
+    let effectiveSamplePct;
     let effectiveUsedPct = quotaPct;
     if (activePool !== 'all' && memberPoolQuotas[activePool] && !hasActiveDayRule) {
       const activePq = memberPoolQuotas[activePool];
       effectiveCapUsd = activePq.cap_usd;
       referenceCapUsd = activePq.reference_cap_usd;
       effectiveCapSource = activePq.cap_source;
+      effectiveCapConfidence = activePq.cap_confidence;
+      effectiveSamplePct = activePq.calibrated_sample_pct;
       effectiveUsedPct = activePq.used_pct;
     } else if (activePool === 'all') {
       effectiveCapUsd = qCap;
@@ -1533,7 +1546,11 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
         mpqValues.length > 0
           ? mpqValues.reduce((acc, pq) => acc + finiteNum(pq.reference_cap_usd, 0), 0)
           : qCap;
-      effectiveCapSource = mpqValues.some((pq) => pq.cap_source === 'calibrated') ? 'calibrated' : 'reference';
+      effectiveCapSource = mpqValues.some((pq) => pq.cap_source === 'calibrated')
+        ? 'calibrated'
+        : mpqValues.some((pq) => pq.cap_source === 'estimated')
+          ? 'estimated'
+          : 'reference';
       effectiveUsedPct = quotaPct;
     }
     const serverTeamShare = finiteNum(entry.team_share_pct, NaN);
@@ -1627,6 +1644,8 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
       effective_cap_usd: effectiveCapUsd,
       reference_cap_usd: referenceCapUsd,
       effective_cap_source: effectiveCapSource,
+      ...(effectiveCapConfidence !== undefined ? { effective_cap_confidence: effectiveCapConfidence } : {}),
+      ...(effectiveSamplePct !== undefined ? { calibrated_sample_pct: effectiveSamplePct } : {}),
       effective_used_pct: effectiveUsedPct,
       ...(Object.keys(memberPoolQuotas).length > 0 ? { pool_quotas: memberPoolQuotas } : {}),
       quota_status: quotaStatus,
@@ -1685,6 +1704,9 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
       effective_cap_usd: effCap,
       reference_cap_usd: refCap,
       cap_source: String(p.cap_source ?? 'reference'),
+      ...(p.cap_confidence !== undefined ? { cap_confidence: String(p.cap_confidence) } : {}),
+      ...(p.calibrated_sample_pct !== undefined ? { calibrated_sample_pct: finiteNum(p.calibrated_sample_pct, 0) } : {}),
+      ...(p.learned_cap_usd !== undefined ? { learned_cap_usd: finiteNum(p.learned_cap_usd, 0) } : {}),
       usage_pct_of_cap: usedPct,
       used_pct: usedPct,
       remaining_pct: remPct,
@@ -1700,7 +1722,10 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
       cycle_start_is_override: Boolean(p.cycle_start_is_override),
       cycle_reset_at: String(p.cycle_reset_at ?? ''),
       cycle_reset_reason: String(p.cycle_reset_reason ?? ''),
-      implied_pool_usd: String(p.cap_source ?? '') === 'calibrated' ? effCap : 0,
+      implied_pool_usd:
+        String(p.cap_source ?? '') === 'calibrated' || String(p.cap_source ?? '') === 'estimated'
+          ? effCap
+          : 0,
     };
   }
   const planName = typeof raw.plan_name === 'string' ? raw.plan_name.trim() : '';
@@ -1721,7 +1746,15 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
           ? String(poolQuotas[activePool]?.cap_source ?? 'reference')
           : pools.some((p) => String(p.cap_source ?? 'reference') === 'calibrated')
             ? 'calibrated'
-            : 'reference',
+            : pools.some((p) => String(p.cap_source ?? 'reference') === 'estimated')
+              ? 'estimated'
+              : 'reference',
+      ...(activePool !== 'all' && poolQuotas[activePool]?.cap_confidence !== undefined
+        ? { effective_cap_confidence: String(poolQuotas[activePool].cap_confidence) }
+        : {}),
+      ...(activePool !== 'all' && poolQuotas[activePool]?.calibrated_sample_pct !== undefined
+        ? { calibrated_sample_pct: finiteNum(poolQuotas[activePool].calibrated_sample_pct, 0) }
+        : {}),
       reference_cap_usd: totalRefCap,
       usage_pct_of_cap: totalCap > 0 ? finiteNum((totalSpent / totalCap) * 100, 0) : 0,
       input_tokens: teamInputTokens,

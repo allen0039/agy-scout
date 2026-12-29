@@ -407,6 +407,25 @@ func (s *Server) handleAdminUpdatePool(w http.ResponseWriter, r *http.Request, a
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pool": ps})
 }
 
+// handleAdminClearPoolCalibratedCap 清除某配额池的历史实测容量学习值。
+func (s *Server) handleAdminClearPoolCalibratedCap(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	pool := strings.ToLower(strings.TrimSpace(r.PathValue("pool")))
+	if pool != pricing.PoolGemini && pool != pricing.PoolClaudeGPT {
+		writeError(w, http.StatusBadRequest, "无效的配额池")
+		return
+	}
+	ps, err := s.store.ClearPoolCalibratedCap(auth.CarpoolID, pool)
+	if err != nil {
+		if errors.Is(err, storage.ErrInvalidPool) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "清除学习值失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pool": ps})
+}
+
 // handleAdminResetPoolCycle 由站长手动将某池某窗口的本周期统计起点归零（对齐到当前时刻）。
 func (s *Server) handleAdminResetPoolCycle(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
 	pool := strings.ToLower(strings.TrimSpace(r.PathValue("pool")))
@@ -432,6 +451,9 @@ func (s *Server) handleAdminResetPoolCycle(w http.ResponseWriter, r *http.Reques
 	if bucket == "" {
 		writeError(w, http.StatusBadRequest, "无效的窗口标识")
 		return
+	}
+	if s.engine != nil {
+		s.engine.SnapshotCalibratedCapsBeforeReset(auth.CarpoolID)
 	}
 	snap, err := s.store.SetQuotaSnapshotCycleResetContext(r.Context(), auth.CarpoolID, bucket, s.nowFunc().UTC(), storage.QuotaResetReasonManual)
 	if err != nil {

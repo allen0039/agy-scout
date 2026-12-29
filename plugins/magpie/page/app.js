@@ -13,9 +13,6 @@
   const DISPLAY_MODE_STORAGE_KEY = 'agy_scout_magpie_display_mode';
   const DISPLAY_MODE_REMAINING = 'remaining';
   const DISPLAY_MODE_USED = 'used';
-  const CARD_DENSITY_STORAGE_KEY = 'agy_scout_magpie_card_density';
-  const CARD_DENSITY_COMPACT = 'compact';
-  const CARD_DENSITY_DETAIL = 'detail';
 
   const TOKEN_CSS_VAR_MAP = {
     bg: '--bg',
@@ -50,8 +47,6 @@
     window: '7d',
     pool: 'all',
     displayMode: DISPLAY_MODE_REMAINING,
-    cardDensity: CARD_DENSITY_COMPACT,
-    expandedMemberIds: new Set(),
     lastDashboardResp: null,
     paused: false,
     formHydrated: false,
@@ -113,36 +108,27 @@
     return norm;
   }
 
-  function normalizeCardDensity(raw) {
-    return raw === CARD_DENSITY_DETAIL ? CARD_DENSITY_DETAIL : CARD_DENSITY_COMPACT;
+  function resolveCapTag(capSource) {
+    if (capSource === 'calibrated') return '实测';
+    if (capSource === 'estimated') return '推算';
+    return '参考';
   }
 
-  function loadCardDensity(storage = getSafeLocalStorage()) {
-    try {
-      return normalizeCardDensity(storage?.getItem?.(CARD_DENSITY_STORAGE_KEY));
-    } catch {
-      return CARD_DENSITY_COMPACT;
+  function describeCapSource(capSource, capConfidence, samplePct) {
+    const pct = Number.isFinite(Number(samplePct)) && Number(samplePct) > 0
+      ? `样本 ${Number(samplePct).toFixed(1)}%`
+      : '';
+    if (capSource === 'calibrated') {
+      if (capConfidence === 'blended') return pct ? `实测（${pct} · 融合历史基线）` : '实测（融合历史基线）';
+      return pct ? `实测（${pct}）` : '实测';
     }
-  }
-
-  function saveCardDensity(density, storage = getSafeLocalStorage()) {
-    const norm = normalizeCardDensity(density);
-    try {
-      storage?.setItem?.(CARD_DENSITY_STORAGE_KEY, norm);
-    } catch {
-      // 受限沙盒（SecurityError）自动降级内存态
+    if (capSource === 'estimated') {
+      if (capConfidence === 'historical') return '沿用上周期历史基线';
+      if (capConfidence === 'blended') return pct ? `推算（${pct} · 融合历史基线）` : '推算（融合历史基线）';
+      if (capConfidence === 'early') return pct ? `推算（${pct}）` : '早期推算';
+      return pct ? `推算（${pct}）` : '推算';
     }
-    return norm;
-  }
-
-  function syncCardDensityButtons(density = state.cardDensity) {
-    const norm = normalizeCardDensity(density);
-    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
-    document.querySelectorAll('#card-density-toggle button[data-card-density]').forEach((btn) => {
-      const active = btn.dataset.cardDensity === norm;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    return '参考容量';
   }
 
   /** 仅预警冒泡：保留 warn / critical 规则，隐藏全部 ok 规则。 */
@@ -745,12 +731,7 @@
     const acct = status.accountStatus || {};
     const stats = status.syncStats || {};
 
-    const wasConfigured = state.configured;
     state.configured = Boolean(status.configured);
-    // 断连/变为未配置时清空单卡展开态，避免残留旧身份展开
-    if (!state.configured || (wasConfigured && !status.configured)) {
-      state.expandedMemberIds.clear();
-    }
     state.paused = Boolean(cfg.paused);
     state.hasCarpoolCode = Boolean(cfg.hasCarpoolCode);
 
@@ -979,6 +960,9 @@
         ? m.reference_cap_usd
         : fallbackCap;
     const isCalibrated = m?.effective_cap_source === 'calibrated' && hasEff;
+    const isEstimated = m?.effective_cap_source === 'estimated' && hasEff;
+    const hasDynamicCap = isCalibrated || isEstimated;
+    const capTag = isCalibrated ? '实测' : isEstimated ? '推算' : '参考';
     const costUsd = Number(m?.cost_usd || 0);
     const effectiveUsedPct =
       typeof m?.effective_used_pct === 'number' && Number.isFinite(m.effective_used_pct)
@@ -1004,6 +988,9 @@
       isOver,
       overPct,
       isCalibrated,
+      isEstimated,
+      hasDynamicCap,
+      capTag,
       status,
     };
   }
@@ -1057,12 +1044,8 @@
         : q.remainingPct
       : Math.min(100, Math.max(0, q.effectiveUsedPct));
     const label = isRemaining
-      ? q.isCalibrated
-        ? '个人实测剩余额度'
-        : '个人参考剩余额度'
-      : q.isCalibrated
-        ? '个人实测额度进度'
-        : '个人参考额度进度';
+      ? `个人${q.capTag}剩余额度`
+      : `个人${q.capTag}额度进度`;
     let badgeHTML = '';
     if (isRemaining) {
       if (q.isOver) {
@@ -1100,6 +1083,10 @@
     const mode = normalizeDisplayMode(displayMode);
     const isRemaining = mode === DISPLAY_MODE_REMAINING;
     const isCalibrated = pq?.cap_source === 'calibrated';
+    const isEstimated = pq?.cap_source === 'estimated';
+    const hasDynamicCap = isCalibrated || isEstimated;
+    const capTag = resolveCapTag(pq?.cap_source);
+    const capNote = describeCapSource(pq?.cap_source, pq?.cap_confidence, pq?.calibrated_sample_pct);
     const capUsd = Number(pq?.cap_usd || 0);
     const spentUsd = Number(pq?.spent_usd || 0);
     const usedPct = Number.isFinite(Number(pq?.used_pct))
@@ -1120,7 +1107,7 @@
     const fillCls = status === 'over' ? 'fill-danger' : status === 'warn' ? 'fill-warn' : defaultFillCls;
     const barWidthPct = isRemaining ? (isOver ? 0 : remainingPct) : Math.min(100, Math.max(0, usedPct));
     const poolName = poolKey === 'claude_gpt' ? 'Claude' : 'Gemini';
-    const label = `${poolName} ${isCalibrated ? '实测' : '参考'}${isRemaining ? '剩余额度' : '额度进度'}`;
+    const label = `${poolName} ${capTag}${isRemaining ? '剩余额度' : '额度进度'}`;
     let badgeHTML = '';
     if (isRemaining) {
       if (isOver) {
@@ -1138,6 +1125,10 @@
     return {
       isRemaining,
       isCalibrated,
+      isEstimated,
+      hasDynamicCap,
+      capTag,
+      capNote,
       isOver,
       overPct,
       usedPct,
@@ -1153,76 +1144,26 @@
     };
   }
 
-  function mcRulePills(rules, detailed) {
+  function mcRulePills(rules) {
     if (!rules.length) return '';
     const pills = rules
       .map((r) => {
         const st = r.status === 'critical' ? 'critical' : 'warn';
-        const name = detailed ? String(r.name || '') : shortRuleName(r.name);
+        const name = String(r.name || '');
         const used = Number(r.used_pct || 0);
         const limit = Number(r.limit_pct || 0);
-        const val = detailed ? `${fmtPct(used)} / ${fmtPct(limit)}` : `${Math.round(used)}%/${Math.round(limit)}%`;
-        const title = `${String(r.name || '')}：${fmtPct(used)} / ${fmtPct(limit)} · ${fmtUSD(r.spent_usd)} / ${fmtUSD(r.base_usd)}`;
+        const val = `${fmtPct(used)} / ${fmtPct(limit)}`;
+        const title = `${name}：${fmtPct(used)} / ${fmtPct(limit)} · ${fmtUSD(r.spent_usd)} / ${fmtUSD(r.base_usd)}`;
         return `<span class="mc-alert-pill is-${st} num" title="${escapeHTML(title)}">⚠ ${escapeHTML(name)} ${escapeHTML(val)}</span>`;
       })
       .join('');
-    return detailed ? `<div class="mc-pills-foot">${pills}</div>` : `<div class="mc-alerts">${pills}</div>`;
+    return `<div class="mc-pills-foot">${pills}</div>`;
   }
 
-  function mcPoolTile(pd, poolKey, useLetter) {
+  function mcDetailRow(pd, poolKey) {
     const idleMuted = !pd.isRemaining && pd.usedPct <= 0.001;
     const status = pd.status === 'over' ? 'over' : pd.status === 'warn' ? 'warn' : 'ok';
     const tone = idleMuted ? 'muted' : status !== 'ok' ? status : poolKey === 'claude_gpt' ? 'claude' : 'gemini';
-    const src = pd.isCalibrated ? '实测' : '参考';
-    const poolName = poolKey === 'claude_gpt' ? 'Claude' : 'Gemini';
-    const letter = poolKey === 'claude_gpt' ? 'C' : 'G';
-    const valueText = pd.isRemaining
-      ? pd.isOver
-        ? `超 +${fmtPct(pd.overPct)}`
-        : `剩 ${fmtPct(pd.remainingPct)}`
-      : `用 ${fmtPct(pd.usedPct)}`;
-    const title = `${poolName} ${src} · 已用 ${fmtUSD(pd.spentUsd)} / ${fmtUSD(pd.capUsd)} (${fmtPct(pd.usedPct)})`;
-    return `<div class="mc-tile" title="${escapeHTML(title)}">
-      <span class="mc-tile-label">${escapeHTML((useLetter ? letter : poolName) + ' ' + src)}</span>
-      <span class="mc-tile-val num mc-tone-${tone}">${escapeHTML(valueText)}</span>
-      <span class="mc-tile-track"><span class="mc-tile-fill mc-fill-${tone}" style="display:block;width:${pd.barWidthPct}%"></span></span>
-    </div>`;
-  }
-
-  function mcPersonalTile(dm) {
-    const valueText = dm.isRemaining
-      ? dm.isOver
-        ? `超 +${fmtPct(dm.overPct)}`
-        : `剩 ${fmtPct(dm.remainingPct)}`
-      : `用 ${fmtPct(dm.effectiveUsedPct)}`;
-    const tone = dm.status === 'over' || dm.status === 'critical' ? 'over' : dm.status === 'warn' ? 'warn' : dm.isCalibrated ? 'gemini' : 'claude';
-    const label = dm.isCalibrated ? '个人实测' : '个人参考';
-    const title = `${label} · 已用 ${fmtUSD(dm.effectiveUsedPct > 0 ? (dm.effectiveUsedPct / 100) * dm.effectiveCapUsd : 0)} / ${fmtUSD(dm.effectiveCapUsd)} (${fmtPct(dm.effectiveUsedPct)})`;
-    return `<div class="mc-tile" title="${escapeHTML(title)}">
-      <span class="mc-tile-label">${escapeHTML(label)}</span>
-      <span class="mc-tile-val num mc-tone-${tone}">${escapeHTML(valueText)}</span>
-      <span class="mc-tile-track"><span class="mc-tile-fill mc-fill-${tone}" style="display:block;width:${dm.barWidthPct}%"></span></span>
-    </div>`;
-  }
-
-  function mcShareTile(teamSharePct, hasBench, benchPct) {
-    const width = Math.min(100, Math.max(0, Number(teamSharePct || 0)));
-    const title = `占全队 ${fmtPct(teamSharePct)} · 均摊基准 ${fmtPct(benchPct)}`;
-    return `<div class="mc-tile" title="${escapeHTML(title)}">
-      <span class="mc-tile-label">占全队</span>
-      <span class="mc-tile-val num mc-tone-accent">${escapeHTML(fmtPct(teamSharePct))}</span>
-      <span class="mc-tile-track">
-        <span class="mc-tile-fill mc-fill-accent" style="display:block;width:${width}%"></span>
-        ${hasBench ? `<span class="mc-tile-tick" style="left:${benchPct}%"></span>` : ''}
-      </span>
-    </div>`;
-  }
-
-  function mcDetailRow(pd, poolKey, useLetter) {
-    const idleMuted = !pd.isRemaining && pd.usedPct <= 0.001;
-    const status = pd.status === 'over' ? 'over' : pd.status === 'warn' ? 'warn' : 'ok';
-    const tone = idleMuted ? 'muted' : status !== 'ok' ? status : poolKey === 'claude_gpt' ? 'claude' : 'gemini';
-    const src = pd.isCalibrated ? '实测' : '参考';
     const poolName = poolKey === 'claude_gpt' ? 'Claude' : 'Gemini';
     const letter = poolKey === 'claude_gpt' ? 'C' : 'G';
     const pctText = fmtPct(pd.isRemaining ? pd.remainingPct : pd.usedPct);
@@ -1231,9 +1172,9 @@
         ? `超 ${fmtUSD(Math.max(0, pd.spentUsd - pd.capUsd))}`
         : `剩 ${fmtUSD(pd.remainingUsd)}`
       : `${fmtUSD(pd.spentUsd)} / ${fmtUSD(pd.capUsd)}`;
-    const title = `${poolName} ${src} · 已用 ${fmtUSD(pd.spentUsd)} / ${fmtUSD(pd.capUsd)} (${fmtPct(pd.usedPct)})`;
+    const title = `${poolName} ${pd.capNote} · 已用 ${fmtUSD(pd.spentUsd)} / ${fmtUSD(pd.capUsd)} (${fmtPct(pd.usedPct)})`;
     return `<div class="mc-hrow" title="${escapeHTML(title)}">
-      <span class="mc-hrow-label">${escapeHTML((useLetter ? letter : poolName) + ' ' + src)}</span>
+      <span class="mc-hrow-label">${escapeHTML(`${letter} ${pd.capTag}`)}</span>
       <div class="progress-track"><div class="progress-fill ${pd.fillCls}" style="width:${pd.barWidthPct}%"></div></div>
       <span class="mc-hrow-val num"><span class="mc-hrow-pct mc-tone-${tone}">${escapeHTML(pctText)}</span><span class="mc-hrow-cap">${escapeHTML(capText)}</span></span>
     </div>`;
@@ -1252,17 +1193,13 @@
     </div>`;
   }
 
-  function renderMemberCard(m, displayMode = state.displayMode, poolOverride = state.pool, windowOverride = state.window, density = state.cardDensity, expanded = false) {
+  function renderMemberCard(m, displayMode = state.displayMode, poolOverride = state.pool, _windowOverride = state.window) {
     const dm = resolveMemberDisplayMetrics(m, displayMode);
     const activePool = poolOverride ?? state.pool;
-    const normDensity = normalizeCardDensity(density);
-    const isDetail = normDensity === 'detail' || expanded;
-    const isCompactGlobal = normDensity === 'compact';
     const dualPools =
       activePool === 'all' && m?.pool_quotas?.gemini && m?.pool_quotas?.claude_gpt
         ? m.pool_quotas
         : null;
-    const teamShareWidth = Math.min(100, Math.max(0, Number(m.team_share_pct || 0)));
     const rawBench = Number(m.share_pct);
     const hasBench = Number.isFinite(rawBench) && rawBench > 0;
     const benchVal = hasBench ? rawBench : 0;
@@ -1278,7 +1215,6 @@
     const gDm = dualPools ? resolveMemberPoolDisplay(dualPools.gemini, displayMode, 'gemini') : null;
     const cDm = dualPools ? resolveMemberPoolDisplay(dualPools.claude_gpt, displayMode, 'claude_gpt') : null;
 
-    // 单池场景：优先当前过滤池，其次回落到唯一存在的池
     const preferredKey = activePool === 'claude_gpt' ? 'claude_gpt' : 'gemini';
     const singlePools = m?.pool_quotas || {};
     const singleKey = singlePools[preferredKey] ? preferredKey : singlePools.gemini ? 'gemini' : singlePools.claude_gpt ? 'claude_gpt' : preferredKey;
@@ -1335,50 +1271,15 @@
             .join('')
         : '<span class="card-subtitle">当前窗口暂无调用记录</span>';
 
-    const chev = isCompactGlobal ? `<span class="mc-chev" aria-hidden="true">${isDetail ? '▾' : '▸'}</span>` : '';
-    const interactiveAttrs = isCompactGlobal
-      ? ` data-card-toggle="${escapeHTML(memberKey)}" role="button" tabindex="0" aria-expanded="${isDetail ? 'true' : 'false'}" title="${isDetail ? '点击收起为精简视图' : '点击单独展开详细视图'}"`
-      : '';
     const roleBadge = m.role === 'captain' || m.role === 'admin' ? '<span class="badge badge-gemini">管理员</span>' : '';
     const selfBadge = m.is_self ? '<span class="badge badge-ok">我</span>' : '';
-    const hbDotClass = m.heartbeat_status === 'online' || m.online ? 'is-online' : 'is-offline';
-
-    if (!isDetail) {
-      const tiles = [];
-      if (dualPools) {
-        tiles.push(mcPoolTile(gDm, 'gemini', true));
-        tiles.push(mcPoolTile(cDm, 'claude_gpt', true));
-      } else {
-        tiles.push(singlePd ? mcPoolTile(singlePd, singleKey, false) : mcPersonalTile(dm));
-        tiles.push(mcShareTile(m.team_share_pct, hasBench, benchPct));
-      }
-      return `
-    <article id="member-card-${escapeHTML(memberKey)}" data-member-card-id="${escapeHTML(memberKey)}" class="card member-card mc-compact ${cardTone}${m.is_self ? ' is-self' : ''}${interactiveAttrs ? ' is-clickable' : ''}"${interactiveAttrs}>
-      <div class="mc-top">
-        <div class="mc-left">
-          <span class="hb-dot ${hbDotClass}" title="${escapeHTML(m.heartbeat_status || '')}"></span>
-          <span class="member-name">${escapeHTML(m.name)}</span>
-          ${selfBadge}
-          ${roleBadge}
-          ${dualPools ? `<span class="mc-share num">占 ${escapeHTML(fmtPct(m.team_share_pct))}</span>` : ''}
-        </div>
-        <div class="mc-right">
-          <span class="member-cost num">${fmtUSD(m.cost_usd)}</span>
-          ${chev}
-        </div>
-      </div>
-      <div class="mc-tiles">${tiles.join('')}</div>
-      ${mcRulePills(alertRules, false)}
-    </article>
-  `;
-    }
 
     const rows = [];
     if (dualPools) {
-      rows.push(mcDetailRow(gDm, 'gemini', true));
-      rows.push(mcDetailRow(cDm, 'claude_gpt', true));
+      rows.push(mcDetailRow(gDm, 'gemini'));
+      rows.push(mcDetailRow(cDm, 'claude_gpt'));
     } else if (singlePd) {
-      rows.push(mcDetailRow(singlePd, singleKey, false));
+      rows.push(mcDetailRow(singlePd, singleKey));
     } else {
       const pctText = fmtPct(dm.isRemaining ? (dm.isOver ? 0 : dm.remainingPct) : dm.effectiveUsedPct);
       const capText = dm.isRemaining
@@ -1387,7 +1288,7 @@
           : `剩 ${fmtUSD(dm.remainingUsd)}`
         : `${fmtUSD(m.cost_usd)} / ${fmtUSD(dm.effectiveCapUsd)}`;
       rows.push(`<div class="mc-hrow" title="${escapeHTML(dm.label)}">
-        <span class="mc-hrow-label">${escapeHTML(dm.isCalibrated ? '个人实测' : '个人参考')}</span>
+        <span class="mc-hrow-label">${escapeHTML(`个人${dm.capTag}`)}</span>
         <div class="progress-track"><div class="progress-fill ${dm.fillCls}" style="width:${dm.barWidthPct}%"></div></div>
         <span class="mc-hrow-val num"><span class="mc-hrow-pct mc-tone-${dm.status === 'over' || dm.status === 'critical' ? 'over' : dm.status === 'warn' ? 'warn' : 'gemini'}">${escapeHTML(pctText)}</span><span class="mc-hrow-cap">${escapeHTML(capText)}</span></span>
       </div>`);
@@ -1395,13 +1296,13 @@
     rows.push(mcDetailShareRow(m.team_share_pct, hasBench, benchPct));
 
     const capSummary = dualPools
-      ? `<div class="member-cap num" title="${escapeHTML(`Gemini ${gDm.isCalibrated ? '实测' : '参考'}均摊 ${fmtUSD(dualPools.gemini.cap_usd)} · Claude ${cDm.isCalibrated ? '实测' : '参考'}均摊 ${fmtUSD(dualPools.claude_gpt.cap_usd)}`)}">G ${gDm.isCalibrated ? '实测≈' : '参'}${fmtUSD(dualPools.gemini.cap_usd)} · C ${cDm.isCalibrated ? '实测≈' : '参'}${fmtUSD(dualPools.claude_gpt.cap_usd)}</div>`
-      : dm.isCalibrated
-        ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(dm.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(dm.referenceCapUsd)}</div>`
+      ? `<div class="member-cap num" title="${escapeHTML(`Gemini ${gDm.capNote}均摊 ${fmtUSD(dualPools.gemini.cap_usd)} · Claude ${cDm.capNote}均摊 ${fmtUSD(dualPools.claude_gpt.cap_usd)}`)}">G ${gDm.hasDynamicCap ? `${gDm.capTag}≈` : '参'}${fmtUSD(dualPools.gemini.cap_usd)} · C ${cDm.hasDynamicCap ? `${cDm.capTag}≈` : '参'}${fmtUSD(dualPools.claude_gpt.cap_usd)}</div>`
+      : dm.hasDynamicCap
+        ? `<div class="member-cap num" title="${escapeHTML(dm.isCalibrated ? '按官方实时校准反推满池均摊' : '按用量与历史基线推算满池均摊')}">${escapeHTML(dm.capTag)}均摊 ≈ ${fmtUSD(dm.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(dm.referenceCapUsd)}</div>`
         : `<div class="member-cap num">参考均摊 ${fmtUSD(dm.effectiveCapUsd)}</div>`;
 
     return `
-    <article id="member-card-${escapeHTML(memberKey)}" data-member-card-id="${escapeHTML(memberKey)}" class="card member-card mc-detail ${cardTone}${m.is_self ? ' is-self' : ''}${interactiveAttrs ? ' is-clickable' : ''}"${interactiveAttrs}>
+    <article id="member-card-${escapeHTML(memberKey)}" data-member-card-id="${escapeHTML(memberKey)}" class="card member-card mc-detail ${cardTone}${m.is_self ? ' is-self' : ''}">
       <div class="member-top">
         <div class="member-ident">
           <div class="member-name-row">
@@ -1420,7 +1321,7 @@
           </div>
         </div>
         <div class="member-cost-box">
-          <div class="member-cost num">${fmtUSD(m.cost_usd)}${chev}</div>
+          <div class="member-cost num">${fmtUSD(m.cost_usd)}</div>
           ${capSummary}
         </div>
       </div>
@@ -1447,7 +1348,7 @@
       </div>
 
       <div>${modelStripHTML}<div class="model-chips">${modelsHTML}</div></div>
-      ${mcRulePills(alertRules, true)}
+      ${mcRulePills(alertRules)}
     </article>
   `;
   }
@@ -1456,23 +1357,28 @@
     const p = poolData || {};
     const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined);
     const isToday = p.window === 'today' || p.window_key === 'today';
-    const isTodayCalibrated = isToday && !hasOfficial && p.cap_source === 'calibrated';
-    const isTodayReference = isToday && !hasOfficial && p.cap_source !== 'calibrated';
-    const isLowSample = Boolean(p.implied_pool_low_sample);
+    const capSource = p.cap_source;
+    const capConfidence = p.cap_confidence;
+    const samplePct = Number.isFinite(Number(p.calibrated_sample_pct)) ? Number(p.calibrated_sample_pct) : 0;
+    const isCalibrated = capSource === 'calibrated';
+    const isEstimated = capSource === 'estimated';
+    const hasDynamicCap = isCalibrated || isEstimated;
     const refCap = p.reference_cap_usd ?? p.cap_usd;
     const effCap = p.implied_pool_usd && Number(p.implied_pool_usd) > 0 ? p.implied_pool_usd : p.effective_cap_usd;
-    const impliedTxt =
-      isTodayCalibrated
-        ? `周池实测 ÷ 7 (${fmtUSD(effCap)})`
-        : isTodayReference
-          ? '静态参考'
-          : !isLowSample && effCap && Number(effCap) > 0
-            ? `计算 ${fmtUSD(effCap)}`
-            : isLowSample
-              ? '已用不足 5%，暂按参考池'
-              : hasOfficial
-                ? '计算 待≥5%'
-                : '计算 待校准';
+    let impliedTxt = '待用量推算';
+    if (isToday && !hasOfficial) {
+      impliedTxt = hasDynamicCap
+        ? `周池${isCalibrated ? '实测' : capConfidence === 'historical' ? '历史基线' : '推算'} ÷ 7 (${fmtUSD(effCap)})`
+        : '静态参考';
+    } else if (isCalibrated && effCap && Number(effCap) > 0) {
+      impliedTxt = `实测 ≈ ${fmtUSD(effCap)}${samplePct > 0 ? `（样本 ${samplePct.toFixed(1)}%）` : ''}`;
+    } else if (isEstimated && effCap && Number(effCap) > 0) {
+      if (capConfidence === 'historical') {
+        impliedTxt = `沿用上周期 ≈ ${fmtUSD(effCap)}`;
+      } else {
+        impliedTxt = `推算 ≈ ${fmtUSD(effCap)}${samplePct > 0 ? `（样本 ${samplePct.toFixed(1)}%）` : ''}`;
+      }
+    }
     const cycleStartTxt =
       p.cycle_start_is_override && p.effective_cycle_start
         ? ` · 自 ${fmtResetShort(p.effective_cycle_start)} 起算`
@@ -1555,32 +1461,39 @@
       anyOfficial &&
       gPool.quota_source !== 'official_agy_usage' &&
       cPool.quota_source !== 'official_agy_usage';
-    const anyTodayCalibrated =
-      state.window === 'today' &&
-      !anyOfficial &&
-      (gPool.cap_source === 'calibrated' || cPool.cap_source === 'calibrated');
+    const anyDynamic =
+      gPool.cap_source === 'calibrated' ||
+      cPool.cap_source === 'calibrated' ||
+      gPool.cap_source === 'estimated' ||
+      cPool.cap_source === 'estimated';
+    const anyTodayDynamic = state.window === 'today' && !anyOfficial && anyDynamic;
+    const anyCalibrated = gPool.cap_source === 'calibrated' || cPool.cap_source === 'calibrated';
     const calBadge = byId('team-cal-badge');
     calBadge.textContent = anyOfficial
       ? anyManualOnly
         ? '手动填入官方 %'
         : '官方 agy 同步'
-      : anyTodayCalibrated
-        ? '实测日均'
+      : anyTodayDynamic
+        ? anyCalibrated
+          ? '实测日均'
+          : '推算日均'
         : '静态参考池';
-    calBadge.className = (anyOfficial || anyTodayCalibrated) ? 'badge badge-ok' : 'badge badge-neutral';
+    calBadge.className = (anyOfficial || anyTodayDynamic) ? 'badge badge-ok' : 'badge badge-neutral';
 
-    const teamEffCal =
-      team.effective_cap_source === 'calibrated' && Number(team.effective_pool_cap_usd || 0) > 0;
-    const teamEffCap = teamEffCal ? Number(team.effective_pool_cap_usd) : Number(team.pool_cap_usd || 0);
+    const teamEffDynamic =
+      (team.effective_cap_source === 'calibrated' || team.effective_cap_source === 'estimated') &&
+      Number(team.effective_pool_cap_usd || 0) > 0;
+    const teamCapTag = resolveCapTag(team.effective_cap_source);
+    const teamEffCap = teamEffDynamic ? Number(team.effective_pool_cap_usd) : Number(team.pool_cap_usd || 0);
     const teamEffPct =
       teamEffCap > 0 ? (Number(team.total_cost_usd || 0) / teamEffCap) * 100 : Number(team.usage_pct_of_cap || 0);
 
     byId('team-total-cost').textContent = fmtUSD(team.total_cost_usd);
     const capSubEl = byId('team-cap-sub');
-    capSubEl.textContent = teamEffCal
-      ? `/ 实测 ≈ ${fmtUSD(teamEffCap)}`
+    capSubEl.textContent = teamEffDynamic
+      ? `/ ${teamCapTag} ≈ ${fmtUSD(teamEffCap)}`
       : `/ 参考 ${fmtUSD(team.pool_cap_usd)}`;
-    capSubEl.title = teamEffCal ? `静态参考满池 ${fmtUSD(team.pool_cap_usd)}` : '';
+    capSubEl.title = teamEffDynamic ? `静态参考满池 ${fmtUSD(team.pool_cap_usd)}` : '';
     byId('team-cap-label').textContent =
       state.pool === 'all' ? '全队已上报消耗（两池独立计额）' : team.cap_label || '总池子容量';
 
@@ -1678,28 +1591,13 @@
 
     const memberCountMeta = byId('member-count-meta');
     if (memberCountMeta) memberCountMeta.textContent = `${members.length} 名成员`;
-    syncCardDensityButtons(state.cardDensity);
-    state.expandedMemberIds.forEach((id) => {
-      if (!members.some((m) => String(m.id ?? '') === id)) state.expandedMemberIds.delete(id);
-    });
     const membersGridEl = byId('members-grid');
-    const focusedCardId = focusedMemberCardId();
     membersGridEl.innerHTML =
       members.length > 0
         ? members
-            .map((m) =>
-              renderMemberCard(
-                m,
-                displayMode,
-                state.pool,
-                state.window,
-                state.cardDensity,
-                state.expandedMemberIds.has(String(m.id ?? '')),
-              ),
-            )
+            .map((m) => renderMemberCard(m, displayMode, state.pool, state.window))
             .join('')
         : '<div class="card empty-card" style="grid-column:1/-1">车队暂无成员用量记录</div>';
-    focusMemberCardIn(membersGridEl, focusedCardId);
   }
 
   let refreshSeq = 0;
@@ -2115,120 +2013,7 @@
       });
     }
 
-    const cardDensityToggle = byId('card-density-toggle');
-    if (cardDensityToggle) {
-      cardDensityToggle.addEventListener('click', (e) => {
-        const btn = e.target.closest('button[data-card-density]');
-        if (!btn) return;
-        const nextDensity = normalizeCardDensity(btn.dataset.cardDensity);
-        if (nextDensity === state.cardDensity) return;
-        state.cardDensity = saveCardDensity(nextDensity);
-        state.expandedMemberIds.clear();
-        syncCardDensityButtons(state.cardDensity);
-        if (state.lastDashboardResp) renderDashboard(state.lastDashboardResp);
-      });
-    }
-
-    const membersGrid = byId('members-grid');
-    if (membersGrid) {
-      membersGrid.addEventListener('click', (e) => {
-        const target = e.target;
-        if (isInteractiveTarget(target)) return;
-        const card = target && target.closest ? target.closest('[data-card-toggle]') : null;
-        if (!card) return;
-        toggleMemberCardExpand(card.dataset.cardToggle);
-      });
-      membersGrid.addEventListener('keydown', (e) => {
-        if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
-        const target = e.target;
-        if (isInteractiveTarget(target)) return;
-        const card = target && target.closest ? target.closest('[data-card-toggle]') : null;
-        if (!card) return;
-        e.preventDefault();
-        toggleMemberCardExpand(card.dataset.cardToggle);
-      });
-    }
-
     bindTelegramEvents();
-  }
-
-  /** 当前焦点所在的成员卡 ID（仅卡片本身，内部控件不参与）。 */
-  function focusedMemberCardId() {
-    if (typeof document === 'undefined') return '';
-    const el = document.activeElement;
-    if (!el || typeof el.getAttribute !== 'function') return '';
-    if (typeof el.matches === 'function' && el.matches('[data-member-card-id]')) {
-      return el.getAttribute('data-member-card-id') || '';
-    }
-    return '';
-  }
-
-  /** 若对应卡片依旧可聚焦，则恢复焦点且不滚动页面。 */
-  function focusMemberCardIn(container, id) {
-    if (!id || !container || typeof container.querySelectorAll !== 'function') return;
-    const cards = container.querySelectorAll('[data-member-card-id]');
-    for (const card of cards) {
-      if ((card.getAttribute('data-member-card-id') || '') === id && card.getAttribute('tabindex') === '0') {
-        try {
-          card.focus({ preventScroll: true });
-        } catch {
-          try { card.focus(); } catch { /* ignore */ }
-        }
-        return;
-      }
-    }
-  }
-
-  /** 仅替换目标成员卡节点，避免整块重绘导致焦点丢失。 */
-  function replaceMemberCardNode(rawId) {
-    const resp = state.lastDashboardResp;
-    if (!resp || !resp.dashboard || typeof document === 'undefined') return false;
-    const grid = byId('members-grid');
-    if (!grid || typeof grid.querySelectorAll !== 'function') return false;
-    const members = Array.isArray(resp.dashboard.members) ? resp.dashboard.members : [];
-    const member = members.find((m) => String(m.id ?? '') === rawId);
-    if (!member) return false;
-    const cards = grid.querySelectorAll('[data-member-card-id]');
-    let existing = null;
-    for (const card of cards) {
-      if ((card.getAttribute('data-member-card-id') || '') === rawId) {
-        existing = card;
-        break;
-      }
-    }
-    if (!existing || typeof existing.replaceWith !== 'function') return false;
-    const wasFocused = document.activeElement === existing;
-    const html = renderMemberCard(
-      member,
-      state.displayMode,
-      state.pool,
-      state.window,
-      state.cardDensity,
-      state.expandedMemberIds.has(rawId),
-    );
-    const holder = document.createElement('div');
-    holder.innerHTML = html.trim();
-    const next = holder.firstElementChild;
-    if (!next) return false;
-    existing.replaceWith(next);
-    if (wasFocused) {
-      try {
-        next.focus({ preventScroll: true });
-      } catch {
-        try { next.focus(); } catch { /* ignore */ }
-      }
-    }
-    return true;
-  }
-
-  /** 精简态单卡原地展开/收起；全局详细态或未配置时忽略。 */
-  function toggleMemberCardExpand(rawId) {
-    const id = String(rawId ?? '');
-    if (!id) return;
-    if (state.cardDensity !== CARD_DENSITY_COMPACT) return;
-    if (state.expandedMemberIds.has(id)) state.expandedMemberIds.delete(id);
-    else state.expandedMemberIds.add(id);
-    if (!replaceMemberCardNode(id) && state.lastDashboardResp) renderDashboard(state.lastDashboardResp);
   }
 
   const TG_DEEP_LINK_RE = /^https:\/\/t\.me\/[A-Za-z0-9_]{3,64}\?start=bind_[A-Za-z0-9_-]{8,64}$/;
@@ -2489,11 +2274,9 @@
 
   function init() {
     state.displayMode = loadDisplayMode();
-    state.cardDensity = loadCardDensity();
     applyHostTheme(window.location?.search || '', document);
     bindEvents();
     syncDisplayModeButtons(state.displayMode);
-    syncCardDensityButtons(state.cardDensity);
     refreshAll({ retryOnConnectError: true }).catch(() => {});
     startTimers();
     document.addEventListener('visibilitychange', () => {
@@ -2519,21 +2302,16 @@
     DISPLAY_MODE_STORAGE_KEY,
     DISPLAY_MODE_REMAINING,
     DISPLAY_MODE_USED,
-    CARD_DENSITY_STORAGE_KEY,
-    CARD_DENSITY_COMPACT,
-    CARD_DENSITY_DETAIL,
     resolveInitialTab,
     normalizeTab,
     normalizeDisplayMode,
-    normalizeCardDensity,
     loadDisplayMode,
     saveDisplayMode,
-    loadCardDensity,
-    saveCardDensity,
+    resolveCapTag,
+    describeCapSource,
     filterAlertRules,
     shortRuleName,
     isInteractiveTarget,
-    toggleMemberCardExpand,
     parseHostThemeParams,
     resolveHostButtonColors,
     applyHostTheme,

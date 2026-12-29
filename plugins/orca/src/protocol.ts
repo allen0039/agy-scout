@@ -76,14 +76,17 @@ export interface ModelBreakdown {
   unconfigured: boolean
 }
 
-/** 单个成员在某个独立配额池上的校准/参考配额明细。 */
+/** 单个成员在某个独立配额池上的校准/推算/参考配额明细。 */
 export interface MemberPoolQuota {
   pool: string
   window_key: string
   quota_pct: number
   cap_usd: number
   reference_cap_usd: number
-  cap_source: 'calibrated' | 'reference' | string
+  cap_source: 'calibrated' | 'estimated' | 'reference' | string
+  cap_confidence?: 'live' | 'blended' | 'early' | 'historical' | 'reference' | string
+  calibrated_sample_pct?: number
+  learned_cap_usd?: number
   spent_usd: number
   used_pct: number
   remaining_pct: number
@@ -105,7 +108,9 @@ export interface MemberCard {
   share_pct: number
   quota_cap_usd: number
   effective_cap_usd?: number
-  effective_cap_source?: 'calibrated' | 'reference' | string
+  effective_cap_source?: 'calibrated' | 'estimated' | 'reference' | string
+  effective_cap_confidence?: 'live' | 'blended' | 'early' | 'historical' | 'reference' | string
+  calibrated_sample_pct?: number
   effective_used_pct?: number
   reference_cap_usd?: number
   pool_quotas?: Record<string, MemberPoolQuota>
@@ -137,7 +142,10 @@ export interface PoolSummary {
   cap_usd: number
   reference_cap_usd?: number
   effective_cap_usd?: number
-  cap_source?: 'calibrated' | 'reference' | string
+  cap_source?: 'calibrated' | 'estimated' | 'reference' | string
+  cap_confidence?: 'live' | 'blended' | 'early' | 'historical' | 'reference' | string
+  calibrated_sample_pct?: number
+  learned_cap_usd?: number
   usage_pct_of_cap: number
   event_count: number
   cap_5h_usd: number
@@ -164,7 +172,9 @@ export interface TeamSummary {
   total_cost_usd: number
   pool_cap_usd: number
   effective_pool_cap_usd?: number
-  effective_cap_source?: 'calibrated' | 'reference' | string
+  effective_cap_source?: 'calibrated' | 'estimated' | 'reference' | string
+  effective_cap_confidence?: 'live' | 'blended' | 'early' | 'historical' | 'reference' | string
+  calibrated_sample_pct?: number
   cap_label: string
   usage_pct_of_cap: number
   official_available?: boolean

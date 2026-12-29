@@ -401,8 +401,8 @@ PRAGMA user_version = 2;
 	defer store.Close()
 
 	var userVer int
-	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 9 {
-		t.Fatalf("expected user_version=9, got %d (err=%v)", userVer, err)
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 10 {
+		t.Fatalf("expected user_version=10, got %d (err=%v)", userVer, err)
 	}
 
 	cps, err := store.ListCarpools()
@@ -492,8 +492,8 @@ func TestMigrateV3ToV4BackfillsOrchestratorPricing(t *testing.T) {
 		t.Fatalf("OpenServerStore migrate v3->v7: %v", err)
 	}
 	var userVer int
-	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 9 {
-		t.Fatalf("expected user_version=9, got %d (err=%v)", userVer, err)
+	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 10 {
+		t.Fatalf("expected user_version=10, got %d (err=%v)", userVer, err)
 	}
 
 	toMap := func(list []pricing.ModelPrice) map[string]pricing.ModelPrice {
@@ -584,8 +584,8 @@ func TestCarpoolPlanNameMigrationAndUpdate(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
 		t.Fatalf("PRAGMA user_version: %v", err)
 	}
-	if ver != 9 {
-		t.Fatalf("expected user_version=9, got %d", ver)
+	if ver != 10 {
+		t.Fatalf("expected user_version=10, got %d", ver)
 	}
 
 	cp, _, err := store.CreateCarpool("套餐测试车队", 4)
@@ -848,8 +848,8 @@ PRAGMA user_version = 5;
 		t.Fatalf("OpenServerStore clean v5->v6: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 9 {
-		t.Fatalf("expected user_version=9 after clean upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 10 {
+		t.Fatalf("expected user_version=10 after clean upgrade, got %d err=%v", verClean, err)
 	}
 	legM, err := stClean.GetMemberByEmail(1, "legacy@example.com")
 	if err != nil || legM == nil || !legM.TGNotifyAlerts || !legM.TGNotifyDigest || !legM.TGNotifyPoolLow || legM.TGMutedUntil != "" {
@@ -1122,8 +1122,8 @@ PRAGMA user_version = 6;
 		t.Fatalf("OpenServerStore clean v6->v7: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 9 {
-		t.Fatalf("expected user_version=9 after clean v6 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 10 {
+		t.Fatalf("expected user_version=10 after clean v6 upgrade, got %d err=%v", verClean, err)
 	}
 	adj, err := stClean.CreateUsageAdjustment(1, 1, pricing.PoolGemini, 123.45, time.Now().UTC(), "迁移后补录", time.Now().UTC())
 	if err != nil || adj.ID == 0 {
@@ -1218,8 +1218,8 @@ PRAGMA user_version = 7;
 		t.Fatalf("OpenServerStore clean v7->v8: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 9 {
-		t.Fatalf("expected user_version=9 after clean v7 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 10 {
+		t.Fatalf("expected user_version=10 after clean v7 upgrade, got %d err=%v", verClean, err)
 	}
 	cols := map[string]bool{}
 	rows, err := stClean.db.Query(`PRAGMA table_info(carpool_quota_snapshots)`)
@@ -1677,8 +1677,8 @@ PRAGMA user_version = 8;
 		t.Fatalf("OpenServerStore clean v8->v9: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 9 {
-		t.Fatalf("expected user_version=9 after clean v8 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 10 {
+		t.Fatalf("expected user_version=10 after clean v8 upgrade, got %d err=%v", verClean, err)
 	}
 	cols := map[string]bool{}
 	rows, err := stClean.db.Query(`PRAGMA table_info(carpool_quota_snapshots)`)
@@ -1899,4 +1899,323 @@ func TestQuotaSnapshotResetBaselineLifecycleAndMidCycleRollover(t *testing.T) {
 	if len(rollSnaps) != 1 || rollSnaps[0].DetectedResetRemainingFraction != -1 {
 		t.Fatalf("expected baseline=-1 after true natural rollover, got %+v", rollSnaps)
 	}
+}
+
+func TestMigrateV9ToV10AndCalibratedPoolCapPersistence(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339)
+	legacyV9SQL := `
+CREATE TABLE carpools (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	plan_name TEXT NOT NULL DEFAULT '',
+	code_hash TEXT NOT NULL UNIQUE,
+	code_hint TEXT NOT NULL,
+	code_enc TEXT NOT NULL DEFAULT '',
+	max_seats INTEGER NOT NULL DEFAULT 0,
+	locked INTEGER NOT NULL DEFAULT 0,
+	bound_accounts TEXT NOT NULL DEFAULT '',
+	strict_account_match INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE pool_settings (
+	carpool_id INTEGER NOT NULL,
+	pool TEXT NOT NULL,
+	cap_5h_usd REAL NOT NULL DEFAULT 0,
+	cap_7d_usd REAL NOT NULL DEFAULT 0,
+	cap_30d_usd REAL NOT NULL DEFAULT 0,
+	cap_5h_calibrated REAL NOT NULL DEFAULT 0,
+	cap_7d_calibrated REAL NOT NULL DEFAULT 0,
+	cycle_start_override TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY(carpool_id, pool),
+	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+);
+INSERT INTO carpools(name, code_hash, code_hint, created_at, updated_at) VALUES('旧V9车队', '` + HashSecret("AGYS-V9V9-V9V9-V9V9") + `', 'AGYS-****-V9V9', '` + now + `', '` + now + `');
+INSERT INTO pool_settings(carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd, cap_5h_calibrated, cap_7d_calibrated, cycle_start_override, updated_at)
+VALUES(1, 'gemini', 600, 2400, 9600, 550, 2100, '', '` + now + `');
+PRAGMA user_version = 9;
+`
+
+	// 1. Clean v9 -> v10 upgrade & idempotency.
+	cleanPath := filepath.Join(dir, "legacy_v9_clean.db")
+	rawClean, err := sql.Open("sqlite", cleanPath)
+	if err != nil {
+		t.Fatalf("open raw clean v9: %v", err)
+	}
+	if _, err := rawClean.Exec(legacyV9SQL); err != nil {
+		_ = rawClean.Close()
+		t.Fatalf("seed clean v9: %v", err)
+	}
+	_ = rawClean.Close()
+
+	stClean, err := OpenServerStore(cleanPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore clean v9->v10: %v", err)
+	}
+	var verClean int
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 10 {
+		t.Fatalf("expected user_version=10 after clean v9 upgrade, got %d err=%v", verClean, err)
+	}
+	cols := map[string]bool{}
+	rows, err := stClean.db.Query(`PRAGMA table_info(pool_settings)`)
+	if err != nil {
+		t.Fatalf("table_info pool_settings: %v", err)
+	}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			t.Fatalf("scan table_info: %v", err)
+		}
+		cols[name] = true
+	}
+	_ = rows.Close()
+	for _, wantCol := range []string{"cap_5h_prev_calibrated", "cap_7d_prev_calibrated", "cap_5h_calibrated_cycle", "cap_7d_calibrated_cycle"} {
+		if !cols[wantCol] {
+			t.Fatalf("expected column %s after v9->v10 upgrade, got %+v", wantCol, cols)
+		}
+	}
+	if err := stClean.migrateV9ToV10(); err != nil {
+		t.Fatalf("idempotent migrateV9ToV10 failed: %v", err)
+	}
+	_ = stClean.Close()
+
+	stReopen, err := OpenServerStore(cleanPath)
+	if err != nil {
+		t.Fatalf("reopen v10 db: %v", err)
+	}
+	list, err := stReopen.ListPoolSettings(1)
+	if err != nil || len(list) != 1 || math.Abs(list[0].Cap7dCalibrated-2100) > 1e-6 || math.Abs(list[0].Cap5hCalibrated-550) > 1e-6 {
+		t.Fatalf("expected legacy calibrated caps preserved after v9->v10 reopen, got %+v err=%v", list, err)
+	}
+	_ = stReopen.Close()
+
+	// 2. Dirty v9 FK rollback keeps user_version=9 and zero v10 columns.
+	dirtyPath := filepath.Join(dir, "legacy_v9_dirty.db")
+	rawDirty, err := sql.Open("sqlite", dirtyPath)
+	if err != nil {
+		t.Fatalf("open raw dirty v9: %v", err)
+	}
+	if _, err := rawDirty.Exec(`PRAGMA foreign_keys = OFF; ` + legacyV9SQL + ` INSERT INTO pool_settings(carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd, cap_5h_calibrated, cap_7d_calibrated, cycle_start_override, updated_at) VALUES(999, 'claude_gpt', 25, 50, 200, 0, 0, '', '` + now + `');`); err != nil {
+		_ = rawDirty.Close()
+		t.Fatalf("seed dirty v9: %v", err)
+	}
+	_ = rawDirty.Close()
+
+	if stDirty, err := OpenServerStore(dirtyPath); err == nil {
+		_ = stDirty.Close()
+		t.Fatalf("expected OpenServerStore to fail on dirty v9 FK violation")
+	}
+	checkDB, err := sql.Open("sqlite", dirtyPath)
+	if err != nil {
+		t.Fatalf("reopen dirty v9: %v", err)
+	}
+	defer checkDB.Close()
+	var verDirty int
+	if err := checkDB.QueryRow(`PRAGMA user_version`).Scan(&verDirty); err != nil || verDirty != 9 {
+		t.Fatalf("expected dirty v9 to stay at user_version=9, got %d err=%v", verDirty, err)
+	}
+	dCols := map[string]bool{}
+	drows, err := checkDB.Query(`PRAGMA table_info(pool_settings)`)
+	if err != nil {
+		t.Fatalf("table_info dirty pool_settings: %v", err)
+	}
+	for drows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		_ = drows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+		dCols[name] = true
+	}
+	_ = drows.Close()
+	for _, forbiddenCol := range []string{"cap_5h_prev_calibrated", "cap_7d_prev_calibrated", "cap_5h_calibrated_cycle", "cap_7d_calibrated_cycle"} {
+		if dCols[forbiddenCol] {
+			t.Fatalf("column %s must NOT exist after dirty v9 rollback, got %+v", forbiddenCol, dCols)
+		}
+	}
+
+	// 3. RecordCalibratedPoolCap lifecycle, UpsertPoolSetting preservation, ClearPoolCalibratedCap.
+	st, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore memory: %v", err)
+	}
+	defer st.Close()
+	cp, _, err := st.CreateCarpool("动态校准记忆车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+
+	// Validation errors (including non-finite values and calOffUsed > 1.0).
+	if err := st.RecordCalibratedPoolCap(cp.ID, "invalid", "7d", "c1", 1000, 0.10); !errors.Is(err, ErrInvalidPool) {
+		t.Fatalf("expected ErrInvalidPool, got %v", err)
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "30d", "c1", 1000, 0.10); !errors.Is(err, ErrInvalidWindowKey) {
+		t.Fatalf("expected ErrInvalidWindowKey, got %v", err)
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "   ", 1000, 0.10); err == nil {
+		t.Fatalf("expected error for empty cycleKey")
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "c1", 0.5, 0.10); err == nil {
+		t.Fatalf("expected error for liveCap < 1")
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "c1", 2_000_000, 0.10); err == nil {
+		t.Fatalf("expected error for liveCap > 1M")
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "c1", math.NaN(), 0.10); err == nil {
+		t.Fatalf("expected error for NaN liveCap")
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "c1", math.Inf(1), 0.10); err == nil {
+		t.Fatalf("expected error for Inf liveCap")
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "c1", 1000, 0.049); err == nil {
+		t.Fatalf("expected error for calOffUsed < 5%%")
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "c1", 1000, math.NaN()); err == nil {
+		t.Fatalf("expected error for NaN calOffUsed")
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "c1", 1000, math.Inf(1)); err == nil {
+		t.Fatalf("expected error for Inf calOffUsed")
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "c1", 1000, 1.01); err == nil {
+		t.Fatalf("expected error for calOffUsed > 1.0")
+	}
+
+	findPoolSetting := func(rows []PoolSetting, pool string) PoolSetting {
+		t.Helper()
+		for _, r := range rows {
+			if r.Pool == pool {
+				return r
+			}
+		}
+		t.Fatalf("pool %q not found in %+v", pool, rows)
+		return PoolSetting{}
+	}
+	assertCalibratedZero := func(ps PoolSetting) {
+		t.Helper()
+		if ps.Cap5hCalibrated != 0 || ps.Cap7dCalibrated != 0 ||
+			ps.Cap5hPrevCalibrated != 0 || ps.Cap7dPrevCalibrated != 0 ||
+			ps.Cap5hCalibratedCycle != "" || ps.Cap7dCalibratedCycle != "" {
+			t.Fatalf("expected pool %s calibrated fields untouched (all zero/empty), got %+v", ps.Pool, ps)
+		}
+	}
+
+	// Cold start.
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "cycle-1", 2000, 0.10); err != nil {
+		t.Fatalf("cold start RecordCalibratedPoolCap: %v", err)
+	}
+	psList, err := st.ListPoolSettings(cp.ID)
+	if err != nil || len(psList) != 2 {
+		t.Fatalf("expected 2 pool settings rows, got len=%d err=%v rows=%+v", len(psList), err, psList)
+	}
+	gemPS := findPoolSetting(psList, pricing.PoolGemini)
+	if math.Abs(gemPS.Cap7dCalibrated-2000) > 1e-6 || gemPS.Cap7dPrevCalibrated != 0 || gemPS.Cap7dCalibratedCycle != "cycle-1" {
+		t.Fatalf("unexpected cold start gemini pool setting: %+v", gemPS)
+	}
+	assertCalibratedZero(findPoolSetting(psList, pricing.PoolClaudeGPT))
+
+	// Same-cycle update (different liveCap keeps prev unchanged).
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "cycle-1", 2200, 0.12); err != nil {
+		t.Fatalf("same-cycle RecordCalibratedPoolCap: %v", err)
+	}
+	psList, err = st.ListPoolSettings(cp.ID)
+	if err != nil {
+		t.Fatalf("ListPoolSettings: %v", err)
+	}
+	gemPS = findPoolSetting(psList, pricing.PoolGemini)
+	if math.Abs(gemPS.Cap7dCalibrated-2200) > 1e-6 || gemPS.Cap7dPrevCalibrated != 0 || gemPS.Cap7dCalibratedCycle != "cycle-1" {
+		t.Fatalf("expected same-cycle update without double counting, got %+v", gemPS)
+	}
+	assertCalibratedZero(findPoolSetting(psList, pricing.PoolClaudeGPT))
+
+	// Exact identical same-cycle replay preserves updated_at (no redundant UPDATE).
+	const oldTS = "2020-01-02T03:04:05Z"
+	if _, err := st.db.Exec(`UPDATE pool_settings SET updated_at=? WHERE carpool_id=? AND pool=?`, oldTS, cp.ID, pricing.PoolGemini); err != nil {
+		t.Fatalf("seed old updated_at: %v", err)
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "cycle-1", 2200, 0.12); err != nil {
+		t.Fatalf("identical replay RecordCalibratedPoolCap: %v", err)
+	}
+	psList, err = st.ListPoolSettings(cp.ID)
+	if err != nil {
+		t.Fatalf("ListPoolSettings after replay: %v", err)
+	}
+	gemPS = findPoolSetting(psList, pricing.PoolGemini)
+	if gemPS.UpdatedAt != oldTS {
+		t.Fatalf("expected identical same-cycle replay to preserve updated_at=%q, got %q", oldTS, gemPS.UpdatedAt)
+	}
+
+	// Cross-cycle EMA: 0.35*2200 + 0.65*2600 = 2460.
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "cycle-2", 2600, 0.10); err != nil {
+		t.Fatalf("cross-cycle RecordCalibratedPoolCap: %v", err)
+	}
+	psList, err = st.ListPoolSettings(cp.ID)
+	if err != nil {
+		t.Fatalf("ListPoolSettings: %v", err)
+	}
+	gemPS = findPoolSetting(psList, pricing.PoolGemini)
+	if math.Abs(gemPS.Cap7dPrevCalibrated-2200) > 1e-6 || math.Abs(gemPS.Cap7dCalibrated-2460) > 1e-6 || gemPS.Cap7dCalibratedCycle != "cycle-2" {
+		t.Fatalf("expected EMA 2460 with prev 2200, got %+v", gemPS)
+	}
+
+	// Same cycle repeated update keeps prev=2200 and recalculates 0.35*2200 + 0.65*2500 = 2395.
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "cycle-2", 2500, 0.11); err != nil {
+		t.Fatalf("repeat cycle-2 RecordCalibratedPoolCap: %v", err)
+	}
+	psList, err = st.ListPoolSettings(cp.ID)
+	if err != nil {
+		t.Fatalf("ListPoolSettings: %v", err)
+	}
+	gemPS = findPoolSetting(psList, pricing.PoolGemini)
+	if math.Abs(gemPS.Cap7dPrevCalibrated-2200) > 1e-6 || math.Abs(gemPS.Cap7dCalibrated-2395) > 1e-6 {
+		t.Fatalf("expected idempotent cycle-2 EMA 2395 with prev 2200, got %+v", gemPS)
+	}
+
+	// UpsertPoolSetting from admin with zeros preserves BOTH 5h and 7d calibrated, prev_calibrated, and cycle keys.
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "5h", "cycle-5h-1", 400, 0.10); err != nil {
+		t.Fatalf("seed 5h cycle-1 cap: %v", err)
+	}
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "5h", "cycle-5h-2", 500, 0.10); err != nil {
+		t.Fatalf("seed 5h cycle-2 cap: %v", err)
+	}
+	want5hCal := 0.35*400 + 0.65*500
+	saved, err := st.UpsertPoolSetting(cp.ID, PoolSetting{
+		Pool:               pricing.PoolGemini,
+		Cap5hUSD:           700,
+		Cap7dUSD:           2800,
+		Cap30dUSD:          11200,
+		CycleStartOverride: "",
+	})
+	if err != nil {
+		t.Fatalf("UpsertPoolSetting: %v", err)
+	}
+	if math.Abs(saved.Cap7dCalibrated-2395) > 1e-6 || math.Abs(saved.Cap7dPrevCalibrated-2200) > 1e-6 || saved.Cap7dCalibratedCycle != "cycle-2" ||
+		math.Abs(saved.Cap5hCalibrated-want5hCal) > 1e-6 || math.Abs(saved.Cap5hPrevCalibrated-400) > 1e-6 || saved.Cap5hCalibratedCycle != "cycle-5h-2" ||
+		math.Abs(saved.Cap7dUSD-2800) > 1e-6 {
+		t.Fatalf("UpsertPoolSetting wiped calibrated fields: %+v", saved)
+	}
+
+	// Plan jump (>= 2.5x) at >= 15% resets prev=0 and sets cal=liveCap.
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "cycle-3", 7000, 0.15); err != nil {
+		t.Fatalf("plan jump RecordCalibratedPoolCap: %v", err)
+	}
+	psList, err = st.ListPoolSettings(cp.ID)
+	if err != nil {
+		t.Fatalf("ListPoolSettings: %v", err)
+	}
+	gemPS = findPoolSetting(psList, pricing.PoolGemini)
+	if math.Abs(gemPS.Cap7dCalibrated-7000) > 1e-6 || gemPS.Cap7dPrevCalibrated != 0 || gemPS.Cap7dCalibratedCycle != "cycle-3" {
+		t.Fatalf("expected plan jump reset to 7000 prev=0, got %+v", gemPS)
+	}
+	assertCalibratedZero(findPoolSetting(psList, pricing.PoolClaudeGPT))
+
+	// ClearPoolCalibratedCap zeroes all 6 calibrated columns.
+	cleared, err := st.ClearPoolCalibratedCap(cp.ID, pricing.PoolGemini)
+	if err != nil {
+		t.Fatalf("ClearPoolCalibratedCap: %v", err)
+	}
+	assertCalibratedZero(*cleared)
 }

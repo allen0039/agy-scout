@@ -63,6 +63,9 @@ func (s *Server) handleManualOfficialQuota(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if req.ResetCycle && auth.IsOwner && s.engine != nil {
+		s.engine.SnapshotCalibratedCapsBeforeReset(auth.CarpoolID)
+	}
 	updated := 0
 	for _, rec := range records {
 		if !scanner.IsAllowedOfficialBucket(strings.TrimSpace(rec.BucketID)) {

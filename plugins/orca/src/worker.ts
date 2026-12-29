@@ -342,7 +342,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     let dashboardWindow: DashboardWindow = '7d'
     let dashboardPool: DashboardPool = 'all'
     let dashboardDisplayMode: DisplayMode = 'remaining'
-    let dashboardCardDensity: MemberCardDensity = 'compact'
+    let dashboardCardDensity: MemberCardDensity = 'detail'
     let dashboardError = ''
 
     interface SyncCycleOptions {
@@ -388,17 +388,15 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
           dashboardWindow = normalizeDashboardWindow(prefs.window)
           dashboardPool = normalizeDashboardPool(prefs.pool)
           dashboardDisplayMode = normalizeDisplayMode(prefs.displayMode)
-          dashboardCardDensity = normalizeCardDensity(prefs.cardDensity)
+          // Legacy cardDensity field is gracefully ignored; cards are unified detailed view.
         }
       } catch {
-        // 使用默认 7d / all / remaining / compact
+        // 使用默认 7d / all / remaining
       }
-      // 无论本地是否曾落盘偏好，都将初始默认值记为已持久化基线，避免默认 7d/all/remaining/compact 自动轮询产生多余刷盘
       lastPersistedPanelPrefsJson = JSON.stringify({
         window: dashboardWindow,
         pool: dashboardPool,
-        displayMode: dashboardDisplayMode,
-        cardDensity: dashboardCardDensity
+        displayMode: dashboardDisplayMode
       })
       latestQueuedPanelPrefsJson = lastPersistedPanelPrefsJson
 
@@ -511,10 +509,9 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     async function persistPanelPrefs(
       win: DashboardWindow,
       pool: DashboardPool,
-      displayMode: DisplayMode = dashboardDisplayMode,
-      cardDensity: MemberCardDensity = dashboardCardDensity
+      displayMode: DisplayMode = dashboardDisplayMode
     ): Promise<void> {
-      const payload = { window: win, pool, displayMode, cardDensity }
+      const payload = { window: win, pool, displayMode }
       const serialized = JSON.stringify(payload)
       // 只与“最新排队意图”去重：否则 Detail 尚在写盘时回切 Compact 会被旧基线吞掉。
       if (serialized === latestQueuedPanelPrefsJson) {
@@ -1336,16 +1333,9 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     )
 
     disposables.push(
-      orca.panels.handle('quota.setCardDensity', async (input) => {
-        const req =
-          input && typeof input === 'object' && !Array.isArray(input)
-            ? (input as unknown as Partial<SetCardDensityInput>)
-            : {}
-        const nextDensity = normalizeCardDensity(req.cardDensity)
-        dashboardCardDensity = nextDensity
-        await persistPanelPrefs(dashboardWindow, dashboardPool, dashboardDisplayMode, nextDensity)
+      orca.panels.handle('quota.setCardDensity', async () => {
+        // Compatibility no-op: member cards are now unified detailed view.
         const snap = buildBroadcastSnapshot(buildSnapshot())
-        broadcastState()
         return sanitizeForJsonRpc(snap) as unknown as JsonValue
       })
     )

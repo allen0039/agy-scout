@@ -14,6 +14,42 @@ import (
 	"github.com/allen0039/agy-scout/internal/storage"
 )
 
+const (
+	// 动态池容量估计与历史校准融合参数。
+	MinCalibratedSampleFraction    = 0.05
+	MinEarlyEstimateSampleFraction = 0.01
+	FullLiveWeightSampleFraction   = 0.15
+	BlendHalfWeightK               = 0.05
+	PlanJumpRatio                  = 2.5
+	MinSensibleCapUSD              = 1.0
+	MaxSensibleCapUSD              = 1_000_000.0
+	capThresholdEps                = 1e-9
+)
+
+func blendWeight(delta float64) float64 {
+	if math.IsNaN(delta) || math.IsInf(delta, 0) || delta <= 0 {
+		return 0
+	}
+	if delta < MinCalibratedSampleFraction {
+		return delta / (delta + BlendHalfWeightK)
+	}
+	if delta < FullLiveWeightSampleFraction {
+		return 0.50 + 0.50*((delta-MinCalibratedSampleFraction)/(FullLiveWeightSampleFraction-MinCalibratedSampleFraction))
+	}
+	return 1.0
+}
+
+func poolCycleKey(bounds WindowBounds) string {
+	rt := strings.TrimSpace(bounds.ResetTime)
+	if rt == "" {
+		return ""
+	}
+	if cra := strings.TrimSpace(bounds.CycleResetAt); cra != "" {
+		return rt + "|r:" + cra
+	}
+	return rt
+}
+
 // DefaultLocation 返回服务端默认时区（Asia/Shanghai）。
 func DefaultLocation() *time.Location {
 	loc, err := time.LoadLocation("Asia/Shanghai")
@@ -41,7 +77,13 @@ type PoolSummary struct {
 	ReferenceCapUSD      float64 `json:"reference_cap_usd"`
 	EffectiveCapUSD      float64 `json:"effective_cap_usd"`
 	rawEffectiveCapUSD   float64
-	CapSource            string  `json:"cap_source"` // calibrated | reference
+	CapSource            string  `json:"cap_source"` // calibrated | estimated | reference
+	CapConfidence        string  `json:"cap_confidence,omitempty"` // live | blended | early | historical | reference
+	CalibratedSamplePct  float64 `json:"calibrated_sample_pct,omitempty"`
+	LearnedCapUSD        float64 `json:"learned_cap_usd,omitempty"`
+	persistCycleKey      string
+	persistLiveCapUSD    float64
+	persistSampleFrac    float64
 	SpentUSD             float64 `json:"spent_usd"`
 	ManualAdjustmentUSD  float64 `json:"manual_adjustment_usd,omitempty"`
 	UsedPct              float64 `json:"used_pct"`
@@ -892,6 +934,12 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 			refCap := ps.Cap7dUSD
 			effCap := refCap
 			capSource := "reference"
+			capConfidence := "reference"
+			calibratedSamplePct := 0.0
+			learnedCapUSD := 0.0
+			persistCycleKey := ""
+			persistLiveCapUSD := 0.0
+			persistSampleFrac := 0.0
 			switch wk {
 			case "5h":
 				refCap = ps.Cap5hUSD
@@ -902,20 +950,73 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 					refCap = ps.Cap7dUSD * 4
 				}
 				effCap = refCap
+				if weekSum, ok := allPoolSummaries[pool]["7d"]; ok &&
+					(weekSum.CapSource == "calibrated" || weekSum.CapSource == "estimated") &&
+					weekSum.rawEffectiveCapUSD > 0 {
+					effCap = weekSum.rawEffectiveCapUSD * (30.0 / 7.0)
+					capSource = weekSum.CapSource
+					capConfidence = weekSum.CapConfidence
+					calibratedSamplePct = weekSum.CalibratedSamplePct
+					if weekSum.LearnedCapUSD > 0 {
+						learnedCapUSD = round2(weekSum.LearnedCapUSD * (30.0 / 7.0))
+					}
+				}
 			case "today":
 				refCap = ps.Cap7dUSD / 7.0
 				effCap = refCap
-				if weekSum, ok := allPoolSummaries[pool]["7d"]; ok && weekSum.CapSource == "calibrated" && weekSum.rawEffectiveCapUSD > 0 {
+				if weekSum, ok := allPoolSummaries[pool]["7d"]; ok &&
+					(weekSum.CapSource == "calibrated" || weekSum.CapSource == "estimated") &&
+					weekSum.rawEffectiveCapUSD > 0 {
 					effCap = weekSum.rawEffectiveCapUSD / 7.0
-					capSource = "calibrated"
+					capSource = weekSum.CapSource
+					capConfidence = weekSum.CapConfidence
+					calibratedSamplePct = weekSum.CalibratedSamplePct
+					if weekSum.LearnedCapUSD > 0 {
+						learnedCapUSD = round2(weekSum.LearnedCapUSD / 7.0)
+					}
 				}
 			}
+
+			var curCal, curPrev float64
+			var curCycle string
+			if wk == "5h" {
+				curCal = ps.Cap5hCalibrated
+				curPrev = ps.Cap5hPrevCalibrated
+				curCycle = strings.TrimSpace(ps.Cap5hCalibratedCycle)
+			} else if wk == "7d" {
+				curCal = ps.Cap7dCalibrated
+				curPrev = ps.Cap7dPrevCalibrated
+				curCycle = strings.TrimSpace(ps.Cap7dCalibratedCycle)
+			}
+			cycleKey := poolCycleKey(bounds)
+			historicalCap := 0.0
+			if wk == "5h" || wk == "7d" {
+				if cycleKey == "" || curCycle != cycleKey {
+					if curCal > 0 {
+						historicalCap = curCal
+					} else if curPrev > 0 {
+						historicalCap = curPrev
+					}
+				} else if curPrev > 0 {
+					// Same cycle: use previous cycle baseline only so current cycle's live estimate never double-counts itself.
+					historicalCap = curPrev
+				}
+				if curCal > 0 {
+					learnedCapUSD = curCal
+				} else if curPrev > 0 {
+					learnedCapUSD = curPrev
+				}
+			}
+
 			hasSnap := false
 			offRemPct := 100.0
 			offSrc := ""
 			offObs := ""
 			gapPct := 0.0
 			resetStr := bounds.ResetTime
+			hasLiveSample := false
+			calOffUsed := 0.0
+			liveCap := 0.0
 
 			if snap != nil && isSnapshotValidForCycle(snap, nowUTC, 24*time.Hour, bounds, wk, ps.CycleStartOverride) {
 				hasSnap = true
@@ -926,7 +1027,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 					resetStr = snap.ResetTime
 				}
 				offUsed := 1.0 - snap.RemainingFraction
-				calOffUsed := offUsed
+				calOffUsed = offUsed
 				if bounds.CycleResetAt != "" &&
 					!math.IsNaN(snap.DetectedResetRemainingFraction) &&
 					!math.IsInf(snap.DetectedResetRemainingFraction, 0) &&
@@ -936,7 +1037,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				}
 
 				// Round-2 P1-8: 校准严格要求当前时刻与观测时刻均落在所选周期 [Start, End] 内，cutoff = min(now, obs, End)
-				if (wk == "5h" || wk == "7d") && calOffUsed >= 0.05 && strings.TrimSpace(snap.ResetTime) != "" &&
+				if (wk == "5h" || wk == "7d") && calOffUsed > 0 && strings.TrimSpace(snap.ResetTime) != "" &&
 					!nowUTC.Before(bounds.Start) && nowUTC.Before(bounds.End) {
 					if snapRT, rErr := parseRFC3339(snap.ResetTime); rErr == nil && snapRT.After(nowUTC) {
 						if obsT, oErr := parseRFC3339(snap.ObservedAt); oErr == nil &&
@@ -951,28 +1052,81 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 							calSpent, _ := sumWindowSpend(priced, adjs, pool, bounds.Start, cutoff)
 							if calSpent > 0 {
 								calibrated := calSpent / calOffUsed
-								if !math.IsNaN(calibrated) && !math.IsInf(calibrated, 0) && calibrated > 0 {
-									effCap = calibrated
-									capSource = "calibrated"
+								if !math.IsNaN(calibrated) && !math.IsInf(calibrated, 0) &&
+									calibrated >= MinSensibleCapUSD && calibrated <= MaxSensibleCapUSD {
+									hasLiveSample = true
+									liveCap = calibrated
 								}
 							}
 						}
 					}
 				}
+			}
 
-				if snap.PrevRemainingFraction >= 0 && snap.PrevRemainingFraction > snap.RemainingFraction && snap.PrevObservedAt != "" && effCap > 0 {
-					if prevT, err := parseRFC3339(snap.PrevObservedAt); err == nil {
-						if curT, err2 := parseRFC3339(snap.ObservedAt); err2 == nil && curT.After(prevT) {
-							segSpent := 0.0
-							for _, pe := range priced {
-								if pe.pool == pool && !pe.at.Before(prevT) && !pe.at.After(curT) {
-									segSpent = safeAdd(segSpent, pe.costUSD)
-								}
-							}
-							offDeltaPct := (snap.PrevRemainingFraction - snap.RemainingFraction) * 100.0
-							repDeltaPct := safePct(segSpent, effCap)
-							gapPct = offDeltaPct - repDeltaPct
+			if wk == "5h" || wk == "7d" {
+				if hasLiveSample && calOffUsed+capThresholdEps >= MinCalibratedSampleFraction {
+					capSource = "calibrated"
+					calibratedSamplePct = round2(calOffUsed * 100.0)
+					if cycleKey != "" {
+						persistCycleKey = cycleKey
+						persistLiveCapUSD = liveCap
+						persistSampleFrac = calOffUsed
+					}
+					if historicalCap > 0 && calOffUsed+capThresholdEps < FullLiveWeightSampleFraction {
+						if liveCap/historicalCap >= PlanJumpRatio || historicalCap/liveCap >= PlanJumpRatio {
+							effCap = liveCap
+							capConfidence = "live"
+						} else {
+							w := blendWeight(calOffUsed)
+							effCap = (1-w)*historicalCap + w*liveCap
+							capConfidence = "blended"
 						}
+					} else {
+						effCap = liveCap
+						capConfidence = "live"
+					}
+				} else if hasLiveSample && calOffUsed+capThresholdEps >= MinEarlyEstimateSampleFraction {
+					capSource = "estimated"
+					calibratedSamplePct = round2(calOffUsed * 100.0)
+					if historicalCap > 0 {
+						w := blendWeight(calOffUsed)
+						clampedLive := liveCap
+						lowClamp := historicalCap * 0.2
+						highClamp := historicalCap * 5.0
+						if clampedLive < lowClamp {
+							clampedLive = lowClamp
+						} else if clampedLive > highClamp {
+							clampedLive = highClamp
+						}
+						effCap = (1-w)*historicalCap + w*clampedLive
+						capConfidence = "blended"
+					} else {
+						effCap = liveCap
+						capConfidence = "early"
+					}
+				} else if historicalCap > 0 {
+					effCap = historicalCap
+					capSource = "estimated"
+					capConfidence = "historical"
+				} else {
+					effCap = refCap
+					capSource = "reference"
+					capConfidence = "reference"
+				}
+			}
+
+			if hasSnap && snap != nil && snap.PrevRemainingFraction >= 0 && snap.PrevRemainingFraction > snap.RemainingFraction && snap.PrevObservedAt != "" && effCap > 0 {
+				if prevT, err := parseRFC3339(snap.PrevObservedAt); err == nil {
+					if curT, err2 := parseRFC3339(snap.ObservedAt); err2 == nil && curT.After(prevT) {
+						segSpent := 0.0
+						for _, pe := range priced {
+							if pe.pool == pool && !pe.at.Before(prevT) && !pe.at.After(curT) {
+								segSpent = safeAdd(segSpent, pe.costUSD)
+							}
+						}
+						offDeltaPct := (snap.PrevRemainingFraction - snap.RemainingFraction) * 100.0
+						repDeltaPct := safePct(segSpent, effCap)
+						gapPct = offDeltaPct - repDeltaPct
 					}
 				}
 			}
@@ -990,6 +1144,12 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				EffectiveCapUSD:      round2(effCap),
 				rawEffectiveCapUSD:   effCap,
 				CapSource:            capSource,
+				CapConfidence:        capConfidence,
+				CalibratedSamplePct:  calibratedSamplePct,
+				LearnedCapUSD:        round2(learnedCapUSD),
+				persistCycleKey:      persistCycleKey,
+				persistLiveCapUSD:    persistLiveCapUSD,
+				persistSampleFrac:    persistSampleFrac,
 				SpentUSD:             round2(spent),
 				ManualAdjustmentUSD:  round2(poolAdj),
 				UsedPct:              round2(usedPct),
@@ -1317,7 +1477,9 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	planSource := ""
 	if resolvedPlanName != "" {
 		planSource = "configured"
-	} else if gem7d, ok := allPoolSummaries[pricing.PoolGemini]["7d"]; ok && gem7d.CapSource == "calibrated" && gem7d.rawEffectiveCapUSD > 0 {
+	} else if gem7d, ok := allPoolSummaries[pricing.PoolGemini]["7d"]; ok &&
+		(gem7d.CapSource == "calibrated" || (gem7d.CapSource == "estimated" && gem7d.CapConfidence != "early")) &&
+		gem7d.rawEffectiveCapUSD > 0 {
 		if gem7d.rawEffectiveCapUSD >= 250 {
 			resolvedPlanName = "Google AI Ultra（推算）"
 			planSource = "inferred"
@@ -1624,6 +1786,43 @@ func (e *Engine) dispatchWithPolicy(carpoolID int64, tgCfg *storage.TelegramConf
 	return laneASent || laneBSent
 }
 
+func (e *Engine) persistCalibratedCaps(carpoolID int64, report *EvaluationReport) {
+	if e == nil || e.store == nil || report == nil || report.AllPoolSummaries == nil {
+		return
+	}
+	for _, pool := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
+		for _, wk := range []string{"5h", "7d"} {
+			ps, ok := report.AllPoolSummaries[pool][wk]
+			if !ok || ps.persistCycleKey == "" || ps.persistSampleFrac+capThresholdEps < MinCalibratedSampleFraction {
+				continue
+			}
+			_ = e.store.RecordCalibratedPoolCap(carpoolID, pool, wk, ps.persistCycleKey, ps.persistLiveCapUSD, ps.persistSampleFrac)
+		}
+	}
+}
+
+// SnapshotCalibratedCapsBeforeReset 在手动重置/强制重置锚点写入前快照当前周期已达 >=5% 的实测容量学习值。
+func (e *Engine) SnapshotCalibratedCapsBeforeReset(carpoolID int64) {
+	if e == nil || carpoolID <= 0 {
+		return
+	}
+	mu, ok := e.acquireActiveCarpool(carpoolID)
+	if !ok {
+		return
+	}
+	defer e.releaseActiveCarpool(carpoolID)
+	mu.Lock()
+	defer mu.Unlock()
+	if e.isRetired(carpoolID) {
+		return
+	}
+	report, err := e.EvaluateCarpool(carpoolID, "7d")
+	if err != nil {
+		return
+	}
+	e.persistCalibratedCaps(carpoolID, report)
+}
+
 // CheckAndAlert 执行单车队全部 6 类风控告警规则检查（按 carpool_id 串行 + 退休门控 + 原子冷却占位）。
 func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 	mu, ok := e.acquireActiveCarpool(carpoolID)
@@ -1642,6 +1841,7 @@ func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 	if err != nil {
 		return nil, err
 	}
+	e.persistCalibratedCaps(carpoolID, report)
 	tgCfg, err := e.store.GetTelegramConfigRaw(carpoolID)
 	if err != nil {
 		return nil, err
