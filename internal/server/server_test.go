@@ -1821,14 +1821,15 @@ func TestDashboardDisabledMembersReconciliationAndAdminList(t *testing.T) {
 		t.Fatalf("CreateMember disZero: %v", err)
 	}
 
-	// Spend on active ($10) and disSpend ($20) in claude_gpt pool; disZero has $0 spend.
+	// Spend on active ($10) and disSpend ($20) in claude_gpt pool 2h ago (inside 24h/7d windows,
+	// outside the default 15m burst protection rule); disZero has $0 spend.
 	if _, err := store.InsertUsageEvents(boot.DefaultCarpool.ID, mActive.ID, []scanner.UsageRecord{
-		{SessionHash: "dact000000000001", StepIndex: 1, CreatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 500_000},
+		{SessionHash: "dact000000000001", StepIndex: 1, CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 500_000},
 	}, now); err != nil {
 		t.Fatalf("InsertUsageEvents active: %v", err)
 	}
 	if _, err := store.InsertUsageEvents(boot.DefaultCarpool.ID, mDisSpend.ID, []scanner.UsageRecord{
-		{SessionHash: "ddis000000000001", StepIndex: 1, CreatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 1_000_000},
+		{SessionHash: "ddis000000000001", StepIndex: 1, CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 1_000_000},
 	}, now); err != nil {
 		t.Fatalf("InsertUsageEvents disSpend: %v", err)
 	}
