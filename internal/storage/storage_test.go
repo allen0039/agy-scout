@@ -401,8 +401,8 @@ PRAGMA user_version = 2;
 	defer store.Close()
 
 	var userVer int
-	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 8 {
-		t.Fatalf("expected user_version=8, got %d (err=%v)", userVer, err)
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 9 {
+		t.Fatalf("expected user_version=9, got %d (err=%v)", userVer, err)
 	}
 
 	cps, err := store.ListCarpools()
@@ -492,8 +492,8 @@ func TestMigrateV3ToV4BackfillsOrchestratorPricing(t *testing.T) {
 		t.Fatalf("OpenServerStore migrate v3->v7: %v", err)
 	}
 	var userVer int
-	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 8 {
-		t.Fatalf("expected user_version=8, got %d (err=%v)", userVer, err)
+	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 9 {
+		t.Fatalf("expected user_version=9, got %d (err=%v)", userVer, err)
 	}
 
 	toMap := func(list []pricing.ModelPrice) map[string]pricing.ModelPrice {
@@ -584,8 +584,8 @@ func TestCarpoolPlanNameMigrationAndUpdate(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
 		t.Fatalf("PRAGMA user_version: %v", err)
 	}
-	if ver != 8 {
-		t.Fatalf("expected user_version=8, got %d", ver)
+	if ver != 9 {
+		t.Fatalf("expected user_version=9, got %d", ver)
 	}
 
 	cp, _, err := store.CreateCarpool("套餐测试车队", 4)
@@ -848,8 +848,8 @@ PRAGMA user_version = 5;
 		t.Fatalf("OpenServerStore clean v5->v6: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 8 {
-		t.Fatalf("expected user_version=8 after clean upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 9 {
+		t.Fatalf("expected user_version=9 after clean upgrade, got %d err=%v", verClean, err)
 	}
 	legM, err := stClean.GetMemberByEmail(1, "legacy@example.com")
 	if err != nil || legM == nil || !legM.TGNotifyAlerts || !legM.TGNotifyDigest || !legM.TGNotifyPoolLow || legM.TGMutedUntil != "" {
@@ -1122,8 +1122,8 @@ PRAGMA user_version = 6;
 		t.Fatalf("OpenServerStore clean v6->v7: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 8 {
-		t.Fatalf("expected user_version=8 after clean v6 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 9 {
+		t.Fatalf("expected user_version=9 after clean v6 upgrade, got %d err=%v", verClean, err)
 	}
 	adj, err := stClean.CreateUsageAdjustment(1, 1, pricing.PoolGemini, 123.45, time.Now().UTC(), "迁移后补录", time.Now().UTC())
 	if err != nil || adj.ID == 0 {
@@ -1218,8 +1218,8 @@ PRAGMA user_version = 7;
 		t.Fatalf("OpenServerStore clean v7->v8: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 8 {
-		t.Fatalf("expected user_version=8 after clean v7 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 9 {
+		t.Fatalf("expected user_version=9 after clean v7 upgrade, got %d err=%v", verClean, err)
 	}
 	cols := map[string]bool{}
 	rows, err := stClean.db.Query(`PRAGMA table_info(carpool_quota_snapshots)`)
@@ -1621,5 +1621,282 @@ func TestQuotaSnapshotCycleResetMissingBucketSentinels(t *testing.T) {
 	}
 	if _, err := store.ClearQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "gemini-weekly"); !errors.Is(err, ErrQuotaSnapshotNotFound) {
 		t.Fatalf("Clear expected ErrQuotaSnapshotNotFound, got %v", err)
+	}
+}
+
+func TestMigrateV8ToV9AddsResetBaselineFraction(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339)
+	legacyV8SQL := `
+CREATE TABLE carpools (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	code_hash TEXT NOT NULL UNIQUE,
+	code_hint TEXT NOT NULL,
+	max_seats INTEGER NOT NULL DEFAULT 0,
+	locked INTEGER NOT NULL DEFAULT 0,
+	bound_accounts TEXT NOT NULL DEFAULT '',
+	strict_account_match INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE carpool_quota_snapshots (
+	carpool_id INTEGER NOT NULL,
+	bucket_id TEXT NOT NULL,
+	remaining_fraction REAL NOT NULL DEFAULT 1.0,
+	prev_remaining_fraction REAL NOT NULL DEFAULT -1.0,
+	prev_observed_at TEXT NOT NULL DEFAULT '',
+	reset_time TEXT NOT NULL DEFAULT '',
+	observed_at TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT 'cli',
+	reported_by_member_id INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL,
+	detected_reset_at TEXT NOT NULL DEFAULT '',
+	reset_reason TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY(carpool_id, bucket_id),
+	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+);
+INSERT INTO carpools(name, code_hash, code_hint, created_at, updated_at) VALUES('旧V8车队', '` + HashSecret("AGYS-V8V8-V8V8-V8V8") + `', 'AGYS-****-V8V8', '` + now + `', '` + now + `');
+INSERT INTO carpool_quota_snapshots(carpool_id, bucket_id, remaining_fraction, observed_at, updated_at, detected_reset_at, reset_reason) VALUES(1, 'gemini-weekly', 0.90, '` + now + `', '` + now + `', '` + now + `', 'manual_reset');
+PRAGMA user_version = 8;
+`
+
+	cleanPath := filepath.Join(dir, "legacy_v8_clean.db")
+	rawClean, err := sql.Open("sqlite", cleanPath)
+	if err != nil {
+		t.Fatalf("open raw clean v8: %v", err)
+	}
+	if _, err := rawClean.Exec(legacyV8SQL); err != nil {
+		_ = rawClean.Close()
+		t.Fatalf("seed clean v8: %v", err)
+	}
+	_ = rawClean.Close()
+
+	stClean, err := OpenServerStore(cleanPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore clean v8->v9: %v", err)
+	}
+	var verClean int
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 9 {
+		t.Fatalf("expected user_version=9 after clean v8 upgrade, got %d err=%v", verClean, err)
+	}
+	cols := map[string]bool{}
+	rows, err := stClean.db.Query(`PRAGMA table_info(carpool_quota_snapshots)`)
+	if err != nil {
+		t.Fatalf("table_info: %v", err)
+	}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			t.Fatalf("scan table_info: %v", err)
+		}
+		cols[name] = true
+	}
+	_ = rows.Close()
+	if !cols["detected_reset_remaining_fraction"] {
+		t.Fatalf("expected detected_reset_remaining_fraction column, got %+v", cols)
+	}
+	snaps, err := stClean.ListQuotaSnapshots(1)
+	if err != nil || len(snaps) != 1 {
+		t.Fatalf("expected 1 snapshot after v8->v9 migration, got %+v err=%v", snaps, err)
+	}
+	if snaps[0].DetectedResetAt != now || snaps[0].ResetReason != QuotaResetReasonManual || snaps[0].DetectedResetRemainingFraction != -1 {
+		t.Fatalf("expected legacy v8 anchor preserved with baseline=-1, got %+v", snaps[0])
+	}
+	// Idempotency: re-running migrateV8ToV9 directly and reopening succeeds without altering row.
+	if err := stClean.migrateV8ToV9(); err != nil {
+		t.Fatalf("idempotent migrateV8ToV9 failed: %v", err)
+	}
+	_ = stClean.Close()
+
+	stReopen, err := OpenServerStore(cleanPath)
+	if err != nil {
+		t.Fatalf("reopen v9 db: %v", err)
+	}
+	snaps2, err := stReopen.ListQuotaSnapshots(1)
+	if err != nil || len(snaps2) != 1 || snaps2[0].DetectedResetRemainingFraction != -1 {
+		t.Fatalf("expected legacy baseline=-1 after reopen, got %+v err=%v", snaps2, err)
+	}
+	_ = stReopen.Close()
+
+	// Dirty v8 rollback test: orphan snapshot FK keeps user_version=8 and no new column.
+	dirtyPath := filepath.Join(dir, "legacy_v8_dirty.db")
+	rawDirty, err := sql.Open("sqlite", dirtyPath)
+	if err != nil {
+		t.Fatalf("open raw dirty v8: %v", err)
+	}
+	if _, err := rawDirty.Exec(`PRAGMA foreign_keys = OFF; ` + legacyV8SQL + ` INSERT INTO carpool_quota_snapshots(carpool_id, bucket_id, remaining_fraction, observed_at, updated_at) VALUES(999, 'gemini-5h', 0.5, '` + now + `', '` + now + `');`); err != nil {
+		_ = rawDirty.Close()
+		t.Fatalf("seed dirty v8: %v", err)
+	}
+	_ = rawDirty.Close()
+
+	if stDirty, err := OpenServerStore(dirtyPath); err == nil {
+		_ = stDirty.Close()
+		t.Fatalf("expected OpenServerStore to fail on dirty v8 FK violation")
+	}
+
+	checkDB, err := sql.Open("sqlite", dirtyPath)
+	if err != nil {
+		t.Fatalf("reopen dirty v8 for inspection: %v", err)
+	}
+	defer checkDB.Close()
+	var verDirty int
+	if err := checkDB.QueryRow(`PRAGMA user_version`).Scan(&verDirty); err != nil || verDirty != 8 {
+		t.Fatalf("expected dirty v8 to stay at user_version=8, got %d err=%v", verDirty, err)
+	}
+	dirtyCols := map[string]bool{}
+	drows, err := checkDB.Query(`PRAGMA table_info(carpool_quota_snapshots)`)
+	if err != nil {
+		t.Fatalf("table_info dirty: %v", err)
+	}
+	for drows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		_ = drows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+		dirtyCols[name] = true
+	}
+	_ = drows.Close()
+	if dirtyCols["detected_reset_remaining_fraction"] {
+		t.Fatalf("detected_reset_remaining_fraction must NOT exist after dirty rollback, got %+v", dirtyCols)
+	}
+}
+
+func TestQuotaSnapshotResetBaselineLifecycleAndMidCycleRollover(t *testing.T) {
+	store, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	newCP := func(name string) int64 {
+		cp, _, cErr := store.CreateCarpool(name, 4)
+		if cErr != nil {
+			t.Fatalf("CreateCarpool: %v", cErr)
+		}
+		return cp.ID
+	}
+
+	// 1. manual_reset captures current remaining_fraction, preserves across snapshots, clears on undo.
+	cpManual := newCP("基线-手动归零")
+	reset := now.Add(5 * 24 * time.Hour)
+	upsertQuotaForEdgeCase(t, store, cpManual, "3p-weekly", 0.9672, reset, now.Add(-15*time.Minute), QuotaSourceCLI)
+	setSnap, err := store.SetQuotaSnapshotCycleResetContext(context.Background(), cpManual, "3p-weekly", now.Add(-10*time.Minute), QuotaResetReasonManual)
+	if err != nil {
+		t.Fatalf("SetQuotaSnapshotCycleResetContext: %v", err)
+	}
+	if math.Abs(setSnap.DetectedResetRemainingFraction-0.9672) > 1e-9 || setSnap.ResetReason != QuotaResetReasonManual {
+		t.Fatalf("expected manual_reset baseline=0.9672, got %+v", setSnap)
+	}
+	upsertQuotaForEdgeCase(t, store, cpManual, "3p-weekly", 0.93, reset, now.Add(-5*time.Minute), QuotaSourceCLI)
+	snaps, err := store.ListQuotaSnapshots(cpManual)
+	if err != nil || len(snaps) != 1 || math.Abs(snaps[0].DetectedResetRemainingFraction-0.9672) > 1e-9 {
+		t.Fatalf("expected baseline preserved across same-cycle snapshot, got %+v err=%v", snaps, err)
+	}
+	cleared, err := store.ClearQuotaSnapshotCycleResetContext(context.Background(), cpManual, "3p-weekly")
+	if err != nil {
+		t.Fatalf("ClearQuotaSnapshotCycleResetContext: %v", err)
+	}
+	if cleared.DetectedResetAt != "" || cleared.ResetReason != "" || cleared.DetectedResetRemainingFraction != -1 {
+		t.Fatalf("expected undo to clear baseline to -1, got %+v", cleared)
+	}
+
+	// 2. manual official quota with reset_cycle=true (ForceResetAnchor) captures baseline.
+	cpForce := newCP("基线-手动录入重置")
+	upsertQuotaForEdgeCase(t, store, cpForce, "gemini-weekly", 0.40, reset, now.Add(-15*time.Minute), QuotaSourceCLI)
+	if _, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cpForce, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.965,
+		ResetTime:         reset.Format(time.RFC3339),
+		ObservedAt:        now.Add(-5 * time.Minute).Format(time.RFC3339),
+	}, QuotaSourceManual, 0, QuotaSnapshotUpsertOptions{ForceResetAnchor: true}); err != nil {
+		t.Fatalf("Upsert ForceResetAnchor: %v", err)
+	}
+	forceSnaps, err := store.ListQuotaSnapshots(cpForce)
+	if err != nil || len(forceSnaps) != 1 || forceSnaps[0].ResetReason != QuotaResetReasonManual || math.Abs(forceSnaps[0].DetectedResetRemainingFraction-0.965) > 1e-9 {
+		t.Fatalf("expected ForceResetAnchor baseline=0.965, got %+v err=%v", forceSnaps, err)
+	}
+
+	// 3. official_refill captures baseline at both 1.0 and 0.97.
+	cpRefillFull := newCP("基线-回满1.0")
+	upsertQuotaForEdgeCase(t, store, cpRefillFull, "gemini-weekly", 0.25, reset, now.Add(-15*time.Minute), QuotaSourceCLI)
+	resFull := upsertQuotaForEdgeCase(t, store, cpRefillFull, "gemini-weekly", 1.0, reset, now.Add(-5*time.Minute), QuotaSourceCLI)
+	if !resFull.AutoResetTriggered || resFull.ResetReason != QuotaResetReasonOfficialRefill {
+		t.Fatalf("expected refill at 1.0, got %+v", resFull)
+	}
+	fullSnaps, _ := store.ListQuotaSnapshots(cpRefillFull)
+	if len(fullSnaps) != 1 || math.Abs(fullSnaps[0].DetectedResetRemainingFraction-1.0) > 1e-9 {
+		t.Fatalf("expected refill baseline=1.0, got %+v", fullSnaps)
+	}
+
+	cpRefill97 := newCP("基线-回满0.97")
+	upsertQuotaForEdgeCase(t, store, cpRefill97, "3p-weekly", 0.30, reset, now.Add(-15*time.Minute), QuotaSourceCLI)
+	res97 := upsertQuotaForEdgeCase(t, store, cpRefill97, "3p-weekly", 0.97, reset, now.Add(-5*time.Minute), QuotaSourceCLI)
+	if !res97.AutoResetTriggered || res97.ResetReason != QuotaResetReasonOfficialRefill {
+		t.Fatalf("expected refill at 0.97, got %+v", res97)
+	}
+	snaps97, _ := store.ListQuotaSnapshots(cpRefill97)
+	if len(snaps97) != 1 || math.Abs(snaps97[0].DetectedResetRemainingFraction-0.97) > 1e-9 {
+		t.Fatalf("expected refill baseline=0.97, got %+v", snaps97)
+	}
+
+	// 4. Mid-cycle refill where reset_time advances +1 day (obsTime < curResetTime, baseStart <= curObsTime)
+	// MUST fire official_refill and anchor baseline instead of being suppressed by rollover.
+	cpMidShift := newCP("中段漂移-回满")
+	curReset := now.Add(3 * 24 * time.Hour)
+	shiftedReset := now.Add(4 * 24 * time.Hour) // +1d advance; baseStart = now - 3d <= curObs = now - 10m
+	upsertQuotaForEdgeCase(t, store, cpMidShift, "3p-weekly", 0.25, curReset, now.Add(-10*time.Minute), QuotaSourceCLI)
+	resShift := upsertQuotaForEdgeCase(t, store, cpMidShift, "3p-weekly", 0.98, shiftedReset, now.Add(-1*time.Minute), QuotaSourceCLI)
+	if !resShift.AutoResetTriggered || resShift.ResetReason != QuotaResetReasonOfficialRefill || resShift.DetectedResetAt == "" {
+		t.Fatalf("mid-cycle +1d shift with refill jump must trigger official_refill, got %+v", resShift)
+	}
+	shiftSnaps, _ := store.ListQuotaSnapshots(cpMidShift)
+	if len(shiftSnaps) != 1 || shiftSnaps[0].PrevRemainingFraction != -1 || shiftSnaps[0].PrevObservedAt != "" ||
+		math.Abs(shiftSnaps[0].DetectedResetRemainingFraction-0.98) > 1e-9 {
+		t.Fatalf("unexpected mid-cycle shift refill snapshot: %+v", shiftSnaps)
+	}
+
+	// 5. Mid-cycle reset_time shift WITHOUT refill jump still clears anchor safely.
+	cpShiftNoRefill := newCP("中段漂移-无回满")
+	upsertQuotaForEdgeCase(t, store, cpShiftNoRefill, "gemini-weekly", 0.85, curReset, now.Add(-10*time.Minute), QuotaSourceCLI)
+	if _, err := store.SetQuotaSnapshotCycleResetContext(context.Background(), cpShiftNoRefill, "gemini-weekly", now.Add(-5*time.Minute), QuotaResetReasonManual); err != nil {
+		t.Fatalf("set anchor before non-refill shift: %v", err)
+	}
+	resShiftNoRefill := upsertQuotaForEdgeCase(t, store, cpShiftNoRefill, "gemini-weekly", 0.98, curReset.Add(2*time.Hour), now.Add(-1*time.Minute), QuotaSourceCLI)
+	if resShiftNoRefill.AutoResetTriggered || resShiftNoRefill.DetectedResetAt != "" || resShiftNoRefill.ResetReason != "" {
+		t.Fatalf("mid-cycle shift without refill jump must clear anchor without auto reset, got %+v", resShiftNoRefill)
+	}
+	noRefillSnaps, _ := store.ListQuotaSnapshots(cpShiftNoRefill)
+	if len(noRefillSnaps) != 1 || noRefillSnaps[0].DetectedResetRemainingFraction != -1 {
+		t.Fatalf("expected baseline reset to -1 on non-refill shift, got %+v", noRefillSnaps)
+	}
+
+	// 6. reset_time shift where baseStart > curObsTime (old spend naturally excluded) is treated as true rollover.
+	cpBasePast := newCP("自然排除-不触发回满")
+	upsertQuotaForEdgeCase(t, store, cpBasePast, "3p-weekly", 0.20, now.Add(2*time.Hour), now.Add(-3*24*time.Hour), QuotaSourceCLI)
+	resBasePast := upsertQuotaForEdgeCase(t, store, cpBasePast, "3p-weekly", 0.99, now.Add(7*24*time.Hour), now.Add(-1*time.Minute), QuotaSourceCLI)
+	if resBasePast.AutoResetTriggered || resBasePast.DetectedResetAt != "" || resBasePast.ResetReason != "" {
+		t.Fatalf("rollover with baseStart > curObsTime must not trigger auto reset, got %+v", resBasePast)
+	}
+
+	// 7. True natural rollover after curResetTime clears detected_reset_at, reset_reason, and baseline = -1.
+	cpTrueRoll := newCP("真实轮转-清理基线")
+	oldReset := now.Add(-1 * time.Hour)
+	upsertQuotaForEdgeCase(t, store, cpTrueRoll, "gemini-weekly", 0.96, oldReset, now.Add(-3*time.Hour), QuotaSourceCLI)
+	if _, err := store.SetQuotaSnapshotCycleResetContext(context.Background(), cpTrueRoll, "gemini-weekly", now.Add(-2*time.Hour), QuotaResetReasonManual); err != nil {
+		t.Fatalf("set anchor before true rollover: %v", err)
+	}
+	resTrueRoll := upsertQuotaForEdgeCase(t, store, cpTrueRoll, "gemini-weekly", 0.99, oldReset.Add(7*24*time.Hour), now, QuotaSourceCLI)
+	if resTrueRoll.AutoResetTriggered || resTrueRoll.DetectedResetAt != "" || resTrueRoll.ResetReason != "" {
+		t.Fatalf("true natural rollover must clear anchor without auto reset, got %+v", resTrueRoll)
+	}
+	rollSnaps, _ := store.ListQuotaSnapshots(cpTrueRoll)
+	if len(rollSnaps) != 1 || rollSnaps[0].DetectedResetRemainingFraction != -1 {
+		t.Fatalf("expected baseline=-1 after true natural rollover, got %+v", rollSnaps)
 	}
 }

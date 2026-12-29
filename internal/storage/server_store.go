@@ -249,18 +249,19 @@ type LimitRule struct {
 
 // QuotaSnapshot 表示车队某个官方配额桶的最新与上一次观测快照。
 type QuotaSnapshot struct {
-	CarpoolID             int64   `json:"carpool_id"`
-	BucketID              string  `json:"bucket_id"`
-	RemainingFraction     float64 `json:"remaining_fraction"`
-	PrevRemainingFraction float64 `json:"prev_remaining_fraction"`
-	PrevObservedAt        string  `json:"prev_observed_at"`
-	ResetTime             string  `json:"reset_time"`
-	ObservedAt            string  `json:"observed_at"`
-	Source                string  `json:"source"`
-	ReportedByMemberID    int64   `json:"reported_by_member_id"`
-	UpdatedAt             string  `json:"updated_at"`
-	DetectedResetAt       string  `json:"detected_reset_at,omitempty"`
-	ResetReason           string  `json:"reset_reason,omitempty"`
+	CarpoolID                      int64   `json:"carpool_id"`
+	BucketID                       string  `json:"bucket_id"`
+	RemainingFraction              float64 `json:"remaining_fraction"`
+	PrevRemainingFraction          float64 `json:"prev_remaining_fraction"`
+	PrevObservedAt                 string  `json:"prev_observed_at"`
+	ResetTime                      string  `json:"reset_time"`
+	ObservedAt                     string  `json:"observed_at"`
+	Source                         string  `json:"source"`
+	ReportedByMemberID             int64   `json:"reported_by_member_id"`
+	UpdatedAt                      string  `json:"updated_at"`
+	DetectedResetAt                string  `json:"detected_reset_at,omitempty"`
+	ResetReason                    string  `json:"reset_reason,omitempty"`
+	DetectedResetRemainingFraction float64 `json:"detected_reset_remaining_fraction"`
 }
 
 // QuotaSnapshotUpsertOptions 控制快照写入时的附加行为。
@@ -588,6 +589,7 @@ CREATE TABLE IF NOT EXISTS carpool_quota_snapshots (
 	source TEXT NOT NULL DEFAULT 'cli',
 	reported_by_member_id INTEGER NOT NULL DEFAULT 0,
 	updated_at TEXT NOT NULL,
+	detected_reset_remaining_fraction REAL NOT NULL DEFAULT -1,
 	PRIMARY KEY(carpool_id, bucket_id),
 	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
 );
@@ -682,6 +684,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_lookup ON alert_events(carpool_id, r
 	}
 	if userVer < 8 {
 		if err := s.migrateV7ToV8(); err != nil {
+			return err
+		}
+	}
+	if userVer < 9 {
+		if err := s.migrateV8ToV9(); err != nil {
 			return err
 		}
 	}
@@ -1398,6 +1405,77 @@ func (s *ServerStore) migrateV7ToV8() error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// migrateV8ToV9 为 carpool_quota_snapshots 幂等添加重置基线剩余比例列，
+// 仅在事务内 ALTER 并校验外键完整性通过后推进 PRAGMA user_version = 9。
+func (s *ServerStore) migrateV8ToV9() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	snapCols := map[string]bool{}
+	colRows, err := tx.QueryContext(ctx, `PRAGMA table_info(carpool_quota_snapshots)`)
+	if err != nil {
+		return err
+	}
+	for colRows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := colRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = colRows.Close()
+			return err
+		}
+		snapCols[name] = true
+	}
+	colErr := colRows.Err()
+	_ = colRows.Close()
+	if colErr != nil {
+		return colErr
+	}
+
+	if !snapCols["detected_reset_remaining_fraction"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE carpool_quota_snapshots ADD COLUMN detected_reset_remaining_fraction REAL NOT NULL DEFAULT -1`); err != nil {
+			return err
+		}
+	}
+
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		return fkErr
+	}
+	if hasViolation {
+		return errors.New("v8->v9 迁移后外键完整性校验失败 (foreign_key_check)，已回滚")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 9`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func normalizeResetBaselineFraction(rf float64) float64 {
+	if !math.IsNaN(rf) && !math.IsInf(rf, 0) && rf >= 0 && rf <= 1.0 {
+		return rf
+	}
+	return -1.0
 }
 
 func (s *ServerStore) getOrInitCodeEncKey(ctx context.Context) ([]byte, error) {
@@ -3521,12 +3599,12 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 		reportedByMemberID = 0
 	}
 
-	var curRF, curPrevRF float64
+	var curRF, curPrevRF, curDetectedResetRF float64
 	var curReset, curObs, curPrevObs, curDetectedResetAt, curResetReason string
 	err = tx.QueryRowContext(ctx, `
-		SELECT remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at, detected_reset_at, reset_reason
+		SELECT remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at, detected_reset_at, reset_reason, detected_reset_remaining_fraction
 		FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?
-	`, carpoolID, bucketID).Scan(&curRF, &curPrevRF, &curPrevObs, &curReset, &curObs, &curDetectedResetAt, &curResetReason)
+	`, carpoolID, bucketID).Scan(&curRF, &curPrevRF, &curPrevObs, &curReset, &curObs, &curDetectedResetAt, &curResetReason, &curDetectedResetRF)
 
 	prevRF := -1.0
 	prevObs := ""
@@ -3586,23 +3664,34 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 
 	nextDetectedResetAt := ""
 	nextResetReason := ""
+	nextDetectedResetRF := -1.0
 	if hasExistingRow {
 		nextDetectedResetAt = curDetectedResetAt
 		nextResetReason = curResetReason
+		nextDetectedResetRF = curDetectedResetRF
 	}
 
-	// 正常跨周期推进（reset_time 前进超过阈值，或截止时间已过且新快照清空 reset_time）
-	// 视为官方自然轮转，必须清理旧锚点且不得触发自动重置。
-	rollover := (hasReset && hasCurReset && resetTime.After(curResetTime.Add(ResetTimeAdvanceThreshold))) ||
-		(!hasReset && hasCurReset && !obsTime.Before(curResetTime))
-	if rollover {
+	// 区分「真实自然跨周期轮转」与「周期中段 reset_time 前移 + 明显回满跳变」：
+	// 若旧周期已接近或超过截止时间，或新周期自然起点已晚于旧观测（自然排除重置前花费），
+	// 则视为真实自然轮转，清理旧锚点且不得触发自动重置。
+	// 若仍在旧周期中段且 baseStart <= curObsTime（新周期回溯窗口仍会拉回旧花费），
+	// 则在无回满跳变时仍清理旧锚点（保持既有行为），在满足 CLI 回满条件时允许触发 official_refill。
+	resetTimeAdvanced := hasReset && hasCurReset && resetTime.After(curResetTime.Add(ResetTimeAdvanceThreshold))
+	blankResetAfterDeadline := !hasReset && hasCurReset && !obsTime.Before(curResetTime)
+	oldCycleEnded := hasCurReset && !obsTime.Before(curResetTime.Add(-ResetTimeAdvanceThreshold))
+	baseStartPastCurObs := curObsErr == nil && baseStart.After(curObsTime)
+	midCycleResetShift := resetTimeAdvanced && !oldCycleEnded && !baseStartPastCurObs
+	trueRollover := blankResetAfterDeadline || (resetTimeAdvanced && !midCycleResetShift)
+	if trueRollover || resetTimeAdvanced {
 		nextDetectedResetAt = ""
 		nextResetReason = ""
+		nextDetectedResetRF = -1.0
 	}
 	if nextDetectedResetAt != "" {
 		if detT, dErr := parseStrictRFC3339UTC(nextDetectedResetAt); dErr != nil || !detT.After(baseStart) {
 			nextDetectedResetAt = ""
 			nextResetReason = ""
+			nextDetectedResetRF = -1.0
 		}
 	}
 
@@ -3610,15 +3699,17 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 	if opts.ForceResetAnchor {
 		nextDetectedResetAt = obsTime.Format(time.RFC3339Nano)
 		nextResetReason = QuotaResetReasonManual
+		nextDetectedResetRF = normalizeResetBaselineFraction(rec.RemainingFraction)
 		prevRF = -1.0
 		prevObs = ""
 	} else if src == QuotaSourceCLI && hasExistingRow && curObsErr == nil &&
 		rec.RemainingFraction+autoResetFloatEpsilon >= AutoResetMinRemainingFraction &&
 		(rec.RemainingFraction-curRF)+autoResetFloatEpsilon >= AutoResetMinJumpFraction &&
-		!rollover &&
+		!trueRollover &&
 		!curObsTime.Before(baseStart) {
 		nextDetectedResetAt = obsTime.Format(time.RFC3339Nano)
 		nextResetReason = QuotaResetReasonOfficialRefill
+		nextDetectedResetRF = normalizeResetBaselineFraction(rec.RemainingFraction)
 		prevRF = -1.0
 		prevObs = ""
 		autoReset = true
@@ -3638,8 +3729,8 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO carpool_quota_snapshots(
 			carpool_id, bucket_id, remaining_fraction, prev_remaining_fraction, prev_observed_at,
-			reset_time, observed_at, source, reported_by_member_id, updated_at, detected_reset_at, reset_reason
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			reset_time, observed_at, source, reported_by_member_id, updated_at, detected_reset_at, reset_reason, detected_reset_remaining_fraction
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(carpool_id, bucket_id) DO UPDATE SET
 			remaining_fraction=excluded.remaining_fraction,
 			prev_remaining_fraction=excluded.prev_remaining_fraction,
@@ -3650,8 +3741,9 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 			reported_by_member_id=excluded.reported_by_member_id,
 			updated_at=excluded.updated_at,
 			detected_reset_at=excluded.detected_reset_at,
-			reset_reason=excluded.reset_reason
-	`, carpoolID, bucketID, rec.RemainingFraction, prevRF, prevObs, resetStr, obsStr, src, reportedByMemberID, nowStr, nextDetectedResetAt, nextResetReason)
+			reset_reason=excluded.reset_reason,
+			detected_reset_remaining_fraction=excluded.detected_reset_remaining_fraction
+	`, carpoolID, bucketID, rec.RemainingFraction, prevRF, prevObs, resetStr, obsStr, src, reportedByMemberID, nowStr, nextDetectedResetAt, nextResetReason, nextDetectedResetRF)
 	if err != nil {
 		return res, err
 	}
@@ -3667,7 +3759,7 @@ func (s *ServerStore) ListQuotaSnapshotsContext(ctx context.Context, carpoolID i
 		ctx = context.Background()
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT carpool_id, bucket_id, remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at, source, reported_by_member_id, updated_at, detected_reset_at, reset_reason
+		SELECT carpool_id, bucket_id, remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at, source, reported_by_member_id, updated_at, detected_reset_at, reset_reason, detected_reset_remaining_fraction
 		FROM carpool_quota_snapshots WHERE carpool_id=? ORDER BY bucket_id ASC
 	`, carpoolID)
 	if err != nil {
@@ -3677,7 +3769,7 @@ func (s *ServerStore) ListQuotaSnapshotsContext(ctx context.Context, carpoolID i
 	out := make([]QuotaSnapshot, 0)
 	for rows.Next() {
 		var qs QuotaSnapshot
-		if err := rows.Scan(&qs.CarpoolID, &qs.BucketID, &qs.RemainingFraction, &qs.PrevRemainingFraction, &qs.PrevObservedAt, &qs.ResetTime, &qs.ObservedAt, &qs.Source, &qs.ReportedByMemberID, &qs.UpdatedAt, &qs.DetectedResetAt, &qs.ResetReason); err != nil {
+		if err := rows.Scan(&qs.CarpoolID, &qs.BucketID, &qs.RemainingFraction, &qs.PrevRemainingFraction, &qs.PrevObservedAt, &qs.ResetTime, &qs.ObservedAt, &qs.Source, &qs.ReportedByMemberID, &qs.UpdatedAt, &qs.DetectedResetAt, &qs.ResetReason, &qs.DetectedResetRemainingFraction); err != nil {
 			return nil, err
 		}
 		out = append(out, qs)
@@ -3689,9 +3781,9 @@ func (s *ServerStore) ListQuotaSnapshotsContext(ctx context.Context, carpoolID i
 func getQuotaSnapshotTxContext(ctx context.Context, tx *sql.Tx, carpoolID int64, bucketID string) (*QuotaSnapshot, error) {
 	var qs QuotaSnapshot
 	err := tx.QueryRowContext(ctx, `
-		SELECT carpool_id, bucket_id, remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at, source, reported_by_member_id, updated_at, detected_reset_at, reset_reason
+		SELECT carpool_id, bucket_id, remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at, source, reported_by_member_id, updated_at, detected_reset_at, reset_reason, detected_reset_remaining_fraction
 		FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?
-	`, carpoolID, bucketID).Scan(&qs.CarpoolID, &qs.BucketID, &qs.RemainingFraction, &qs.PrevRemainingFraction, &qs.PrevObservedAt, &qs.ResetTime, &qs.ObservedAt, &qs.Source, &qs.ReportedByMemberID, &qs.UpdatedAt, &qs.DetectedResetAt, &qs.ResetReason)
+	`, carpoolID, bucketID).Scan(&qs.CarpoolID, &qs.BucketID, &qs.RemainingFraction, &qs.PrevRemainingFraction, &qs.PrevObservedAt, &qs.ResetTime, &qs.ObservedAt, &qs.Source, &qs.ReportedByMemberID, &qs.UpdatedAt, &qs.DetectedResetAt, &qs.ResetReason, &qs.DetectedResetRemainingFraction)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrQuotaSnapshotNotFound
@@ -3737,8 +3829,8 @@ func (s *ServerStore) SetQuotaSnapshotCycleResetContext(ctx context.Context, car
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var exists int
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?`, carpoolID, bucketID).Scan(&exists)
+	var curRF float64
+	err = tx.QueryRowContext(ctx, `SELECT remaining_fraction FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?`, carpoolID, bucketID).Scan(&curRF)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrQuotaSnapshotNotFound
 	}
@@ -3746,12 +3838,13 @@ func (s *ServerStore) SetQuotaSnapshotCycleResetContext(ctx context.Context, car
 		return nil, err
 	}
 
+	baselineRF := normalizeResetBaselineFraction(curRF)
 	nowStr := nowUTC.Format(time.RFC3339Nano)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE carpool_quota_snapshots
-		SET detected_reset_at=?, reset_reason=?, prev_remaining_fraction=-1.0, prev_observed_at='', updated_at=?
+		SET detected_reset_at=?, reset_reason=?, detected_reset_remaining_fraction=?, prev_remaining_fraction=-1.0, prev_observed_at='', updated_at=?
 		WHERE carpool_id=? AND bucket_id=?
-	`, resetUTC.Format(time.RFC3339Nano), reason, nowStr, carpoolID, bucketID); err != nil {
+	`, resetUTC.Format(time.RFC3339Nano), reason, baselineRF, nowStr, carpoolID, bucketID); err != nil {
 		return nil, err
 	}
 	snap, err := getQuotaSnapshotTxContext(ctx, tx, carpoolID, bucketID)
@@ -3797,7 +3890,7 @@ func (s *ServerStore) ClearQuotaSnapshotCycleResetContext(ctx context.Context, c
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE carpool_quota_snapshots
-		SET detected_reset_at='', reset_reason='', updated_at=?
+		SET detected_reset_at='', reset_reason='', detected_reset_remaining_fraction=-1.0, updated_at=?
 		WHERE carpool_id=? AND bucket_id=?
 	`, nowStr, carpoolID, bucketID); err != nil {
 		return nil, err

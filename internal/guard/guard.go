@@ -926,9 +926,17 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 					resetStr = snap.ResetTime
 				}
 				offUsed := 1.0 - snap.RemainingFraction
+				calOffUsed := offUsed
+				if bounds.CycleResetAt != "" &&
+					!math.IsNaN(snap.DetectedResetRemainingFraction) &&
+					!math.IsInf(snap.DetectedResetRemainingFraction, 0) &&
+					snap.DetectedResetRemainingFraction >= 0 &&
+					snap.DetectedResetRemainingFraction <= 1.0 {
+					calOffUsed = snap.DetectedResetRemainingFraction - snap.RemainingFraction
+				}
 
 				// Round-2 P1-8: 校准严格要求当前时刻与观测时刻均落在所选周期 [Start, End] 内，cutoff = min(now, obs, End)
-				if (wk == "5h" || wk == "7d") && offUsed >= 0.05 && strings.TrimSpace(snap.ResetTime) != "" &&
+				if (wk == "5h" || wk == "7d") && calOffUsed >= 0.05 && strings.TrimSpace(snap.ResetTime) != "" &&
 					!nowUTC.Before(bounds.Start) && nowUTC.Before(bounds.End) {
 					if snapRT, rErr := parseRFC3339(snap.ResetTime); rErr == nil && snapRT.After(nowUTC) {
 						if obsT, oErr := parseRFC3339(snap.ObservedAt); oErr == nil &&
@@ -942,7 +950,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 							}
 							calSpent, _ := sumWindowSpend(priced, adjs, pool, bounds.Start, cutoff)
 							if calSpent > 0 {
-								calibrated := calSpent / offUsed
+								calibrated := calSpent / calOffUsed
 								if !math.IsNaN(calibrated) && !math.IsInf(calibrated, 0) && calibrated > 0 {
 									effCap = calibrated
 									capSource = "calibrated"

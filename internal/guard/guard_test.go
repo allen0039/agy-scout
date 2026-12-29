@@ -2,12 +2,16 @@ package guard
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/allen0039/agy-scout/internal/pricing"
 	"github.com/allen0039/agy-scout/internal/scanner"
@@ -1270,7 +1274,8 @@ func TestOfficialResetAnchorZeroesCycleAndCalibratesOnlyPostReset(t *testing.T) 
 		}
 	}
 
-	// Post-reset observation of 10% used calibrates ONLY using post-reset spend: $10 / 0.10 = $100.
+	// Post-reset observation of 0.90 against refill baseline 0.99 gives 0.09 post-reset burn:
+	// calibrated cap = $10 / (0.99 - 0.90) = $111.11.
 	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
 		BucketID: "3p-weekly", RemainingFraction: 0.90, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-30 * time.Second).Format(time.RFC3339),
 	}, storage.QuotaSourceCLI, m.ID); err != nil {
@@ -1282,10 +1287,155 @@ func TestOfficialResetAnchorZeroesCycleAndCalibratesOnlyPostReset(t *testing.T) 
 	}
 	for _, ps := range rep2.Pools {
 		if ps.Pool == pricing.PoolClaudeGPT && ps.WindowKey == "7d" {
-			if ps.CapSource != "calibrated" || math.Abs(ps.EffectiveCapUSD-100) > 0.01 {
-				t.Fatalf("expected calibrated cap $100 from post-reset spend only, got %+v", ps)
+			wantCap := 10.0 / (0.99 - 0.90)
+			if ps.CapSource != "calibrated" || math.Abs(ps.EffectiveCapUSD-wantCap) > 0.05 {
+				t.Fatalf("expected calibrated cap $%.2f from post-reset baseline delta, got %+v", wantCap, ps)
 			}
 		}
+	}
+}
+
+func TestManualResetBaselineCalibrationThresholdsAndLegacyFallback(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("基线校准车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m, _, err := store.CreateMember(cp.ID, "baseline@example.com", "Bob", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	reset := now.Add(5 * 24 * time.Hour)
+
+	// Pre-reset spend $20 (1M output tokens) + post-reset spend $120 (6M output tokens).
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "basepre000000001", StepIndex: 1, CreatedAt: now.Add(-30 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 1_000_000},
+		{SessionHash: "basepost00000001", StepIndex: 1, CreatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 6_000_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+
+	// Capture manual_reset baseline = 0.9672.
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.9672, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-15 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("upsert baseline snapshot: %v", err)
+	}
+	setSnap, err := store.SetQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly", now.Add(-10*time.Minute), storage.QuotaResetReasonManual)
+	if err != nil {
+		t.Fatalf("SetQuotaSnapshotCycleResetContext: %v", err)
+	}
+	if math.Abs(setSnap.DetectedResetRemainingFraction-0.9672) > 1e-9 {
+		t.Fatalf("expected baseline 0.9672, got %+v", setSnap)
+	}
+
+	eng := New(store, DefaultLocation(), nil)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	evalClaude7d := func(e *Engine, cpID int64) PoolSummary {
+		t.Helper()
+		rep, evalErr := e.EvaluateCarpool(cpID, "7d")
+		if evalErr != nil {
+			t.Fatalf("EvaluateCarpool: %v", evalErr)
+		}
+		ps, ok := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+		if !ok {
+			t.Fatalf("missing claude 7d summary")
+		}
+		return ps
+	}
+
+	// 1. remaining=0.93 -> total offUsed=7%, but post-reset calOffUsed=3.72% < 5% => stays reference.
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.93, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-4 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("upsert 0.93: %v", err)
+	}
+	psLowBurn := evalClaude7d(eng, cp.ID)
+	if psLowBurn.CapSource != "reference" || math.Abs(psLowBurn.OfficialRemainingPct-93) > 0.01 {
+		t.Fatalf("expected reference cap with 93%% displayed remaining, got %+v", psLowBurn)
+	}
+
+	// 2. Slight upward bounce remaining=0.97 > 0.9672 => stays reference, no negative/NaN cap.
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.97, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-3 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("upsert 0.97: %v", err)
+	}
+	psBounce := evalClaude7d(eng, cp.ID)
+	if psBounce.CapSource != "reference" || math.IsNaN(psBounce.EffectiveCapUSD) || math.IsInf(psBounce.EffectiveCapUSD, 0) || psBounce.EffectiveCapUSD <= 0 {
+		t.Fatalf("expected safe reference cap on upward bounce, got %+v", psBounce)
+	}
+
+	// 3. >= 5pt post-reset burn: remaining=0.9072, calOffUsed=0.06, spent=$120 => cap=$2000 (not $1293).
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.9072, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("upsert 0.9072: %v", err)
+	}
+	psCal := evalClaude7d(eng, cp.ID)
+	if psCal.CapSource != "calibrated" || math.Abs(psCal.EffectiveCapUSD-2000.0) > 0.5 || math.Abs(psCal.OfficialRemainingPct-90.72) > 0.01 {
+		t.Fatalf("expected calibrated cap $2000 with 90.72%% remaining, got %+v", psCal)
+	}
+
+	// 4. Legacy row with detected_reset_at != "" and detected_reset_remaining_fraction = -1
+	// falls back gracefully to offUsed = 1.0 - remaining_fraction.
+	dbPath := filepath.Join(t.TempDir(), "legacy_fallback.db")
+	stLeg, err := storage.OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore legacy: %v", err)
+	}
+	cpLeg, _, err := stLeg.CreateCarpool("旧基线回退车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool legacy: %v", err)
+	}
+	mLeg, _, err := stLeg.CreateMember(cpLeg.ID, "legacy@example.com", "Leg", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember legacy: %v", err)
+	}
+	if _, err := stLeg.InsertUsageEvents(cpLeg.ID, mLeg.ID, []scanner.UsageRecord{
+		{SessionHash: "legpost000000001", StepIndex: 1, CreatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 500_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents legacy: %v", err)
+	}
+	if err := stLeg.UpsertQuotaSnapshotContext(context.Background(), cpLeg.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.90, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, mLeg.ID); err != nil {
+		t.Fatalf("upsert legacy snapshot: %v", err)
+	}
+	if _, err := stLeg.SetQuotaSnapshotCycleResetContext(context.Background(), cpLeg.ID, "3p-weekly", now.Add(-10*time.Minute), storage.QuotaResetReasonManual); err != nil {
+		t.Fatalf("set legacy reset anchor: %v", err)
+	}
+	_ = stLeg.Close()
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw legacy db: %v", err)
+	}
+	if _, err := rawDB.Exec(`UPDATE carpool_quota_snapshots SET detected_reset_remaining_fraction = -1 WHERE carpool_id = ? AND bucket_id = '3p-weekly'`, cpLeg.ID); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("force baseline=-1: %v", err)
+	}
+	_ = rawDB.Close()
+
+	stLeg2, err := storage.OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen legacy db: %v", err)
+	}
+	defer stLeg2.Close()
+	engLeg := New(stLeg2, DefaultLocation(), nil)
+	engLeg.SetNowFunc(func() time.Time { return now })
+	psLeg := evalClaude7d(engLeg, cpLeg.ID)
+	// Legacy fallback: $10 / (1.0 - 0.90) = $100.
+	if psLeg.CapSource != "calibrated" || math.Abs(psLeg.EffectiveCapUSD-100.0) > 0.05 {
+		t.Fatalf("expected legacy fallback calibrated cap $100, got %+v", psLeg)
 	}
 }
 
