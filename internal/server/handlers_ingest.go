@@ -91,8 +91,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 		if !scanner.IsAllowedOfficialBucket(strings.TrimSpace(q.BucketID)) {
 			continue
 		}
-		if err := s.store.UpsertQuotaSnapshot(cp.ID, q, storage.QuotaSourceCLI, member.ID); err == nil {
+		res, err := s.store.UpsertQuotaSnapshotDetailedContext(r.Context(), cp.ID, q, storage.QuotaSourceCLI, member.ID, storage.QuotaSnapshotUpsertOptions{})
+		if err == nil {
 			quotasUpdated++
+			if res.AutoResetTriggered && s.engine != nil {
+				go s.engine.NotifyPoolOfficialReset(cp.ID, strings.TrimSpace(q.BucketID), res.PrevRemainingFraction*100.0, res.NewRemainingFraction*100.0, res.DetectedResetAt)
+			}
 		}
 	}
 

@@ -1173,3 +1173,21 @@ func TestTelegramRedesignedACTemplates(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatAlertHTMLPoolOfficialResetIcon(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	alert := guard.PendingAlert{
+		CarpoolID: 1,
+		RuleKey:   "pool_official_reset:gemini-weekly",
+		Severity:  "info",
+		Title:     "[测试车队] Gemini 7d 周池检测到官方重置",
+		Message:   "官方剩余从 26.0% 回升至 99.0%，已自动将本周期统计起点对齐至 2026-12-29 08:15（30d/今日历史账单完整保留）。",
+	}
+	out := formatAlertHTML(alert, time.Date(2026, 12, 29, 12, 0, 0, 0, loc))
+	if !strings.Contains(out, "🔄") {
+		t.Fatalf("expected official reset icon 🔄, got:\n%s", out)
+	}
+	if !strings.Contains(out, "检测到官方重置") {
+		t.Fatalf("expected reset title in output, got:\n%s", out)
+	}
+}

@@ -156,6 +156,8 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/admin/pools", s.requireOwner(s.handleAdminListPools))
 	s.mux.HandleFunc("PUT /api/admin/pools/{pool}", s.requireOwner(s.handleAdminUpdatePool))
+	s.mux.HandleFunc("POST /api/admin/pools/{pool}/reset-cycle", s.requireOwner(s.handleAdminResetPoolCycle))
+	s.mux.HandleFunc("DELETE /api/admin/pools/{pool}/reset-cycle", s.requireOwner(s.handleAdminClearPoolCycleReset))
 
 	s.mux.HandleFunc("GET /api/admin/rules", s.requireOwner(s.handleAdminListRules))
 	s.mux.HandleFunc("POST /api/admin/rules", s.requireOwner(s.handleAdminCreateRule))

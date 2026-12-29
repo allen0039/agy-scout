@@ -154,6 +154,8 @@ export interface PoolSummary {
   cycle_start_override?: string
   effective_cycle_start?: string
   cycle_start_is_override?: boolean
+  cycle_reset_at?: string
+  cycle_reset_reason?: string
   implied_pool_low_sample?: boolean
 }
 

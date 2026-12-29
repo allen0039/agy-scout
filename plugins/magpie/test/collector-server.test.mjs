@@ -2577,3 +2577,76 @@ test('Magpie 成员卡对恶意计数/自定义文本严格转义，构造函数
   assert.equal(helpers.shortRuleName('constructor'), 'constructor');
   assert.equal(helpers.shortRuleName('toString'), 'toString');
 });
+
+test('官方重置锚点 DTO 转发与 formatPoolMetaSummary 文案', async () => {
+  const { normalizeDashboardDTO } = await import('../src/collector.mjs');
+  const fixture = {
+    window: '7d',
+    pool_filter: 'gemini',
+    pools: [
+      {
+        pool: 'gemini',
+        window_key: '7d',
+        spent_usd: 10,
+        effective_cap_usd: 100,
+        reference_cap_usd: 100,
+        cap_source: 'reference',
+        used_pct: 10,
+        remaining_pct: 90,
+        has_official_snapshot: true,
+        official_remaining_pct: 90,
+        official_observed_at: '2026-12-29T08:15:00Z',
+        official_source: 'cli',
+        reset_time: '2026-12-31T10:38:00Z',
+        effective_cycle_start: '2026-12-29T08:15:00Z',
+        cycle_start_is_override: false,
+        cycle_reset_at: '2026-12-29T08:15:00Z',
+        cycle_reset_reason: 'official_refill',
+      },
+    ],
+    members: [],
+  };
+  const norm = normalizeDashboardDTO(fixture, '7d', 'gemini');
+  const pool = norm.team.pools.gemini;
+  assert.equal(pool.cycle_reset_at, '2026-12-29T08:15:00Z');
+  assert.equal(pool.cycle_reset_reason, 'official_refill');
+  assert.equal(pool.effective_cycle_start, '2026-12-29T08:15:00Z');
+  assert.equal(pool.cycle_start_is_override, false);
+
+  const appSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page/app.js'),
+    'utf8',
+  );
+  const sandbox = {
+    URL, URLSearchParams, console, setTimeout, clearTimeout, setInterval, clearInterval, Buffer, TextDecoder, globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+
+  const refillMeta = helpers.formatPoolMetaSummary({
+    cost_usd: 10,
+    reference_cap_usd: 100,
+    effective_cap_usd: 100,
+    official_available: true,
+    official_remaining_pct: 90,
+    official_reset_at: '2026-12-31T10:38:00Z',
+    cycle_reset_at: '2026-12-29T08:15:00Z',
+    cycle_reset_reason: 'official_refill',
+  });
+  assert.ok(refillMeta.includes('已于'));
+  assert.ok(refillMeta.includes('跟随重置'));
+
+  const manualMeta = helpers.formatPoolMetaSummary({
+    cost_usd: 10,
+    reference_cap_usd: 100,
+    effective_cap_usd: 100,
+    official_available: true,
+    official_remaining_pct: 90,
+    official_reset_at: '2026-12-31T10:38:00Z',
+    cycle_reset_at: '2026-12-29T08:30:00Z',
+    cycle_reset_reason: 'manual_reset',
+  });
+  assert.ok(manualMeta.includes('已于'));
+  assert.ok(manualMeta.includes('手动归零'));
+});

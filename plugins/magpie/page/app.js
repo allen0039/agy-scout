@@ -1477,6 +1477,10 @@
       p.cycle_start_is_override && p.effective_cycle_start
         ? ` · 自 ${fmtResetShort(p.effective_cycle_start)} 起算`
         : '';
+    const cycleResetShort = p.cycle_reset_at ? fmtResetShort(p.cycle_reset_at) : '';
+    const cycleResetTxt = cycleResetShort
+      ? ` · 已于 ${cycleResetShort} ${p.cycle_reset_reason === 'official_refill' ? '跟随重置' : '手动归零'}`
+      : '';
     const srcTxt = hasOfficial ? (p.quota_source === 'manual_official' ? ' · 手填' : ' · CLI') : '';
     let resetTxt = '';
     if (hasOfficial && p.official_reset_at) {
@@ -1490,7 +1494,7 @@
         resetTxt = ` · ${cd}`;
       }
     }
-    return `已报 ${fmtUSD(p.cost_usd)} · 参考 ${fmtUSD(refCap)} · ${impliedTxt}${cycleStartTxt}${resetTxt}${srcTxt}`;
+    return `已报 ${fmtUSD(p.cost_usd)} · 参考 ${fmtUSD(refCap)} · ${impliedTxt}${cycleStartTxt}${cycleResetTxt}${resetTxt}${srcTxt}`;
   }
 
   function renderDashboard(resp) {

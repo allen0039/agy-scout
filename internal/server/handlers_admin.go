@@ -1,13 +1,16 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/allen0039/agy-scout/internal/guard"
 	"github.com/allen0039/agy-scout/internal/pricing"
 	"github.com/allen0039/agy-scout/internal/storage"
 )
@@ -402,6 +405,78 @@ func (s *Server) handleAdminUpdatePool(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pool": ps})
+}
+
+// handleAdminResetPoolCycle 由站长手动将某池某窗口的本周期统计起点归零（对齐到当前时刻）。
+func (s *Server) handleAdminResetPoolCycle(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	pool := strings.ToLower(strings.TrimSpace(r.PathValue("pool")))
+	if pool != pricing.PoolGemini && pool != pricing.PoolClaudeGPT {
+		writeError(w, http.StatusBadRequest, "无效的配额池")
+		return
+	}
+	var req struct {
+		Window string `json:"window"`
+	}
+	if r.Body != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes))
+		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "请求参数格式无效")
+			return
+		}
+	}
+	win := strings.ToLower(strings.TrimSpace(req.Window))
+	if win == "" {
+		win = "7d"
+	}
+	bucket := guard.SnapshotBucketForPoolWindow(pool, win)
+	if bucket == "" {
+		writeError(w, http.StatusBadRequest, "无效的窗口标识")
+		return
+	}
+	snap, err := s.store.SetQuotaSnapshotCycleResetContext(r.Context(), auth.CarpoolID, bucket, s.nowFunc().UTC(), storage.QuotaResetReasonManual)
+	if err != nil {
+		if errors.Is(err, storage.ErrQuotaSnapshotNotFound) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "重置本周期统计失败")
+		return
+	}
+	s.triggerAsyncCheck(auth.CarpoolID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"bucket_id":         bucket,
+		"detected_reset_at": snap.DetectedResetAt,
+		"reset_reason":      snap.ResetReason,
+	})
+}
+
+// handleAdminClearPoolCycleReset 撤销站长手动归零，恢复官方自然周期边界。
+func (s *Server) handleAdminClearPoolCycleReset(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	pool := strings.ToLower(strings.TrimSpace(r.PathValue("pool")))
+	if pool != pricing.PoolGemini && pool != pricing.PoolClaudeGPT {
+		writeError(w, http.StatusBadRequest, "无效的配额池")
+		return
+	}
+	win := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("window")))
+	if win == "" {
+		win = "7d"
+	}
+	bucket := guard.SnapshotBucketForPoolWindow(pool, win)
+	if bucket == "" {
+		writeError(w, http.StatusBadRequest, "无效的窗口标识")
+		return
+	}
+	if _, err := s.store.ClearQuotaSnapshotCycleResetContext(r.Context(), auth.CarpoolID, bucket); err != nil {
+		if errors.Is(err, storage.ErrQuotaSnapshotNotFound) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "撤销归零失败")
+		return
+	}
+	s.triggerAsyncCheck(auth.CarpoolID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bucket_id": bucket})
 }
 
 func (s *Server) handleAdminGetMemberQuotas(w http.ResponseWriter, r *http.Request, auth *AuthContext) {

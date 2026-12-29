@@ -150,6 +150,8 @@ func tgAlertCategoryIcon(ruleKey, severity string) string {
 			return "🚨"
 		}
 		return "⚠️"
+	case strings.HasPrefix(rk, "pool_official_reset:"):
+		return "🔄"
 	case strings.HasPrefix(rk, "unreported_gap:"):
 		return "📡"
 	case strings.HasPrefix(rk, "member_offline_during_drain:"):

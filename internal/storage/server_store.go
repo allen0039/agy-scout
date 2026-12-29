@@ -38,6 +38,21 @@ const (
 	QuotaSourceManual = "manual"
 	QuotaSourceTG     = "tg"
 
+	// 配额桶周期重置锚点原因常量。
+	QuotaResetReasonOfficialRefill = "official_refill"
+	QuotaResetReasonManual         = "manual_reset"
+
+	// 官方重置自动检测阈值：剩余回升到 >= 95% 且单次跃升 >= 15 个百分点。
+	AutoResetMinRemainingFraction = 0.95
+	AutoResetMinJumpFraction      = 0.15
+
+	// ResetTimeAdvanceThreshold 用于区分「正常跨周期推进」与「同周期内官方重置」。
+	ResetTimeAdvanceThreshold = 1 * time.Hour
+
+	// autoResetFloatEpsilon 吸收 IEEE-754 浮点误差（如 0.95-0.80 == 0.149999...），
+	// 使恰好 15 个百分点/恰好 95% 的边界仍判定为自动重置。
+	autoResetFloatEpsilon = 1e-9
+
 	// 默认参考容量（USD）。
 	DefaultGeminiCap5hUSD    = 600.0
 	DefaultGeminiCap7dUSD    = 2400.0
@@ -87,6 +102,7 @@ var (
 	ErrMemberCodeBindDisabled  = errors.New("该车队已关闭「拼车码 + 邮箱」自助绑定，请通过客户端生成一次性绑定码")
 	ErrMemberDisabled          = errors.New("该成员已被管理员禁用")
 	ErrAdjustmentNotFound      = errors.New("未找到对应的用量校准记录")
+	ErrQuotaSnapshotNotFound   = errors.New("当前配额桶暂无官方快照")
 )
 
 // Carpool 表示一个独立的多车队租户。
@@ -243,6 +259,23 @@ type QuotaSnapshot struct {
 	Source                string  `json:"source"`
 	ReportedByMemberID    int64   `json:"reported_by_member_id"`
 	UpdatedAt             string  `json:"updated_at"`
+	DetectedResetAt       string  `json:"detected_reset_at,omitempty"`
+	ResetReason           string  `json:"reset_reason,omitempty"`
+}
+
+// QuotaSnapshotUpsertOptions 控制快照写入时的附加行为。
+type QuotaSnapshotUpsertOptions struct {
+	// ForceResetAnchor 由站长手动归零触发，强制把周期起点对齐到本次观测时刻。
+	ForceResetAnchor bool
+}
+
+// QuotaSnapshotUpsertResult 返回快照写入后与周期重置锚点相关的诊断信息。
+type QuotaSnapshotUpsertResult struct {
+	AutoResetTriggered    bool
+	DetectedResetAt       string
+	ResetReason           string
+	PrevRemainingFraction float64
+	NewRemainingFraction  float64
 }
 
 // TelegramConfig 表示车队的 Telegram Bot 通知与告警策略配置。
@@ -644,6 +677,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_lookup ON alert_events(carpool_id, r
 	}
 	if userVer < 7 {
 		if err := s.migrateV6ToV7(); err != nil {
+			return err
+		}
+	}
+	if userVer < 8 {
+		if err := s.migrateV7ToV8(); err != nil {
 			return err
 		}
 	}
@@ -1284,6 +1322,79 @@ func (s *ServerStore) migrateV6ToV7() error {
 	}
 
 	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 7`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV7ToV8 为 carpool_quota_snapshots 幂等添加官方周期重置锚点列，
+// 仅在事务内 ALTER 并校验外键完整性通过后推进 PRAGMA user_version = 8。
+func (s *ServerStore) migrateV7ToV8() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	snapCols := map[string]bool{}
+	colRows, err := tx.QueryContext(ctx, `PRAGMA table_info(carpool_quota_snapshots)`)
+	if err != nil {
+		return err
+	}
+	for colRows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := colRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = colRows.Close()
+			return err
+		}
+		snapCols[name] = true
+	}
+	colErr := colRows.Err()
+	_ = colRows.Close()
+	if colErr != nil {
+		return colErr
+	}
+
+	alters := []struct {
+		col  string
+		stmt string
+	}{
+		{"detected_reset_at", `ALTER TABLE carpool_quota_snapshots ADD COLUMN detected_reset_at TEXT NOT NULL DEFAULT ''`},
+		{"reset_reason", `ALTER TABLE carpool_quota_snapshots ADD COLUMN reset_reason TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, a := range alters {
+		if !snapCols[a.col] {
+			if _, err := tx.ExecContext(ctx, a.stmt); err != nil {
+				return err
+			}
+		}
+	}
+
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		return fkErr
+	}
+	if hasViolation {
+		return errors.New("v7->v8 迁移后外键完整性校验失败 (foreign_key_check)，已回滚")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 8`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -3338,21 +3449,28 @@ func (s *ServerStore) UpsertQuotaSnapshot(carpoolID int64, rec scanner.OfficialQ
 	return s.UpsertQuotaSnapshotContext(context.Background(), carpoolID, rec, source, reportedByMemberID)
 }
 
-// UpsertQuotaSnapshotContext 在单个事务内原子校验时间、周期窗口边界、拒绝过旧/重复/超远未来观测，
-// 并仅在确认双方观测均处于同一有效周期内且下降时保留 prev_*。
+// UpsertQuotaSnapshotContext 保持向后兼容，内部调用详细版本并忽略诊断信息。
 func (s *ServerStore) UpsertQuotaSnapshotContext(ctx context.Context, carpoolID int64, rec scanner.OfficialQuotaRecord, source string, reportedByMemberID int64) error {
+	_, err := s.UpsertQuotaSnapshotDetailedContext(ctx, carpoolID, rec, source, reportedByMemberID, QuotaSnapshotUpsertOptions{})
+	return err
+}
+
+// UpsertQuotaSnapshotDetailedContext 在单个事务内原子校验时间、周期窗口边界、拒绝过旧/重复/超远未来观测，
+// 自动检测官方周期内的配额回升（重置锚点），并返回本次写入的锚点诊断信息。
+func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, carpoolID int64, rec scanner.OfficialQuotaRecord, source string, reportedByMemberID int64, opts QuotaSnapshotUpsertOptions) (QuotaSnapshotUpsertResult, error) {
+	res := QuotaSnapshotUpsertResult{}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return res, err
 	}
 	bucketID := strings.TrimSpace(rec.BucketID)
 	if !scanner.IsAllowedOfficialBucket(bucketID) {
-		return fmt.Errorf("不支持的配额桶: %s", bucketID)
+		return res, fmt.Errorf("不支持的配额桶: %s", bucketID)
 	}
 	if math.IsNaN(rec.RemainingFraction) || math.IsInf(rec.RemainingFraction, 0) || rec.RemainingFraction < 0 || rec.RemainingFraction > 1 {
-		return errors.New("无效的剩余比例（需在 0–1 之间）")
+		return res, errors.New("无效的剩余比例（需在 0–1 之间）")
 	}
 	src := strings.ToLower(strings.TrimSpace(source))
 	if src != QuotaSourceCLI && src != QuotaSourceManual && src != QuotaSourceTG {
@@ -3366,11 +3484,11 @@ func (s *ServerStore) UpsertQuotaSnapshotContext(ctx context.Context, carpoolID 
 	} else {
 		obsTime, err = parseStrictRFC3339UTC(rec.ObservedAt)
 		if err != nil {
-			return fmt.Errorf("observed_at %w", err)
+			return res, fmt.Errorf("observed_at %w", err)
 		}
 	}
 	if obsTime.After(nowUTC.Add(MaxSnapshotSkew)) {
-		return fmt.Errorf("observed_at 超出允许的未来时钟偏差 (%v)", MaxSnapshotSkew)
+		return res, fmt.Errorf("observed_at 超出允许的未来时钟偏差 (%v)", MaxSnapshotSkew)
 	}
 	bucketDur := bucketDurationForID(bucketID)
 	var resetTime time.Time
@@ -3378,37 +3496,37 @@ func (s *ServerStore) UpsertQuotaSnapshotContext(ctx context.Context, carpoolID 
 	if strings.TrimSpace(rec.ResetTime) != "" {
 		resetTime, err = parseStrictRFC3339UTC(rec.ResetTime)
 		if err != nil {
-			return fmt.Errorf("reset_time %w", err)
+			return res, fmt.Errorf("reset_time %w", err)
 		}
 		if !resetTime.After(obsTime) {
-			return errors.New("reset_time 必须晚于 observed_at")
+			return res, errors.New("reset_time 必须晚于 observed_at")
 		}
 		if resetTime.After(obsTime.Add(bucketDur + MaxSnapshotSkew)) {
-			return fmt.Errorf("reset_time 超出该配额桶合理周期上限 (%v)", bucketDur)
+			return res, fmt.Errorf("reset_time 超出该配额桶合理周期上限 (%v)", bucketDur)
 		}
 		hasReset = true
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return res, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if reportedByMemberID > 0 {
 		if err := validateMemberInCarpoolTxContext(ctx, tx, carpoolID, reportedByMemberID); err != nil {
-			return err
+			return res, err
 		}
 	} else {
 		reportedByMemberID = 0
 	}
 
 	var curRF, curPrevRF float64
-	var curReset, curObs, curPrevObs string
+	var curReset, curObs, curPrevObs, curDetectedResetAt, curResetReason string
 	err = tx.QueryRowContext(ctx, `
-		SELECT remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at
+		SELECT remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at, detected_reset_at, reset_reason
 		FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?
-	`, carpoolID, bucketID).Scan(&curRF, &curPrevRF, &curPrevObs, &curReset, &curObs)
+	`, carpoolID, bucketID).Scan(&curRF, &curPrevRF, &curPrevObs, &curReset, &curObs, &curDetectedResetAt, &curResetReason)
 
 	prevRF := -1.0
 	prevObs := ""
@@ -3417,13 +3535,17 @@ func (s *ServerStore) UpsertQuotaSnapshotContext(ctx context.Context, carpoolID 
 		resetStr = resetTime.Format(time.RFC3339Nano)
 	}
 
+	hasExistingRow := false
+	var curObsTime time.Time
+	var curObsErr error
+	var curResetTime time.Time
+	hasCurReset := false
 	if err == nil {
-		curObsTime, curObsErr := parseStrictRFC3339UTC(curObs)
+		hasExistingRow = true
+		curObsTime, curObsErr = parseStrictRFC3339UTC(curObs)
 		if curObsErr == nil && !obsTime.After(curObsTime) {
-			return ErrStaleQuotaSnapshot
+			return res, ErrStaleQuotaSnapshot
 		}
-		var curResetTime time.Time
-		hasCurReset := false
 		if strings.TrimSpace(curReset) != "" {
 			if crt, pErr := parseStrictRFC3339UTC(curReset); pErr == nil {
 				curResetTime = crt
@@ -3453,7 +3575,62 @@ func (s *ServerStore) UpsertQuotaSnapshotContext(ctx context.Context, carpoolID 
 			prevObs = ""
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return res, err
+	}
+
+	// 计算本周期自然起点（未截断前），用于锚点有效期与自动检测判定。
+	baseStart := obsTime.Add(-bucketDur)
+	if hasReset {
+		baseStart = resetTime.Add(-bucketDur)
+	}
+
+	nextDetectedResetAt := ""
+	nextResetReason := ""
+	if hasExistingRow {
+		nextDetectedResetAt = curDetectedResetAt
+		nextResetReason = curResetReason
+	}
+
+	// 正常跨周期推进（reset_time 前进超过阈值，或截止时间已过且新快照清空 reset_time）
+	// 视为官方自然轮转，必须清理旧锚点且不得触发自动重置。
+	rollover := (hasReset && hasCurReset && resetTime.After(curResetTime.Add(ResetTimeAdvanceThreshold))) ||
+		(!hasReset && hasCurReset && !obsTime.Before(curResetTime))
+	if rollover {
+		nextDetectedResetAt = ""
+		nextResetReason = ""
+	}
+	if nextDetectedResetAt != "" {
+		if detT, dErr := parseStrictRFC3339UTC(nextDetectedResetAt); dErr != nil || !detT.After(baseStart) {
+			nextDetectedResetAt = ""
+			nextResetReason = ""
+		}
+	}
+
+	autoReset := false
+	if opts.ForceResetAnchor {
+		nextDetectedResetAt = obsTime.Format(time.RFC3339Nano)
+		nextResetReason = QuotaResetReasonManual
+		prevRF = -1.0
+		prevObs = ""
+	} else if src == QuotaSourceCLI && hasExistingRow && curObsErr == nil &&
+		rec.RemainingFraction+autoResetFloatEpsilon >= AutoResetMinRemainingFraction &&
+		(rec.RemainingFraction-curRF)+autoResetFloatEpsilon >= AutoResetMinJumpFraction &&
+		!rollover &&
+		!curObsTime.Before(baseStart) {
+		nextDetectedResetAt = obsTime.Format(time.RFC3339Nano)
+		nextResetReason = QuotaResetReasonOfficialRefill
+		prevRF = -1.0
+		prevObs = ""
+		autoReset = true
+		res.PrevRemainingFraction = curRF
+		res.NewRemainingFraction = rec.RemainingFraction
+	}
+	res.AutoResetTriggered = autoReset
+	res.DetectedResetAt = nextDetectedResetAt
+	res.ResetReason = nextResetReason
+	if !autoReset {
+		res.PrevRemainingFraction = curRF
+		res.NewRemainingFraction = rec.RemainingFraction
 	}
 
 	obsStr := obsTime.Format(time.RFC3339Nano)
@@ -3461,8 +3638,8 @@ func (s *ServerStore) UpsertQuotaSnapshotContext(ctx context.Context, carpoolID 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO carpool_quota_snapshots(
 			carpool_id, bucket_id, remaining_fraction, prev_remaining_fraction, prev_observed_at,
-			reset_time, observed_at, source, reported_by_member_id, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			reset_time, observed_at, source, reported_by_member_id, updated_at, detected_reset_at, reset_reason
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(carpool_id, bucket_id) DO UPDATE SET
 			remaining_fraction=excluded.remaining_fraction,
 			prev_remaining_fraction=excluded.prev_remaining_fraction,
@@ -3471,12 +3648,14 @@ func (s *ServerStore) UpsertQuotaSnapshotContext(ctx context.Context, carpoolID 
 			observed_at=excluded.observed_at,
 			source=excluded.source,
 			reported_by_member_id=excluded.reported_by_member_id,
-			updated_at=excluded.updated_at
-	`, carpoolID, bucketID, rec.RemainingFraction, prevRF, prevObs, resetStr, obsStr, src, reportedByMemberID, nowStr)
+			updated_at=excluded.updated_at,
+			detected_reset_at=excluded.detected_reset_at,
+			reset_reason=excluded.reset_reason
+	`, carpoolID, bucketID, rec.RemainingFraction, prevRF, prevObs, resetStr, obsStr, src, reportedByMemberID, nowStr, nextDetectedResetAt, nextResetReason)
 	if err != nil {
-		return err
+		return res, err
 	}
-	return tx.Commit()
+	return res, tx.Commit()
 }
 
 func (s *ServerStore) ListQuotaSnapshots(carpoolID int64) ([]QuotaSnapshot, error) {
@@ -3488,7 +3667,7 @@ func (s *ServerStore) ListQuotaSnapshotsContext(ctx context.Context, carpoolID i
 		ctx = context.Background()
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT carpool_id, bucket_id, remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at, source, reported_by_member_id, updated_at
+		SELECT carpool_id, bucket_id, remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at, source, reported_by_member_id, updated_at, detected_reset_at, reset_reason
 		FROM carpool_quota_snapshots WHERE carpool_id=? ORDER BY bucket_id ASC
 	`, carpoolID)
 	if err != nil {
@@ -3498,12 +3677,139 @@ func (s *ServerStore) ListQuotaSnapshotsContext(ctx context.Context, carpoolID i
 	out := make([]QuotaSnapshot, 0)
 	for rows.Next() {
 		var qs QuotaSnapshot
-		if err := rows.Scan(&qs.CarpoolID, &qs.BucketID, &qs.RemainingFraction, &qs.PrevRemainingFraction, &qs.PrevObservedAt, &qs.ResetTime, &qs.ObservedAt, &qs.Source, &qs.ReportedByMemberID, &qs.UpdatedAt); err != nil {
+		if err := rows.Scan(&qs.CarpoolID, &qs.BucketID, &qs.RemainingFraction, &qs.PrevRemainingFraction, &qs.PrevObservedAt, &qs.ResetTime, &qs.ObservedAt, &qs.Source, &qs.ReportedByMemberID, &qs.UpdatedAt, &qs.DetectedResetAt, &qs.ResetReason); err != nil {
 			return nil, err
 		}
 		out = append(out, qs)
 	}
 	return out, rows.Err()
+}
+
+// getQuotaSnapshotTxContext 在事务内读取某个配额桶的完整快照行。
+func getQuotaSnapshotTxContext(ctx context.Context, tx *sql.Tx, carpoolID int64, bucketID string) (*QuotaSnapshot, error) {
+	var qs QuotaSnapshot
+	err := tx.QueryRowContext(ctx, `
+		SELECT carpool_id, bucket_id, remaining_fraction, prev_remaining_fraction, prev_observed_at, reset_time, observed_at, source, reported_by_member_id, updated_at, detected_reset_at, reset_reason
+		FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?
+	`, carpoolID, bucketID).Scan(&qs.CarpoolID, &qs.BucketID, &qs.RemainingFraction, &qs.PrevRemainingFraction, &qs.PrevObservedAt, &qs.ResetTime, &qs.ObservedAt, &qs.Source, &qs.ReportedByMemberID, &qs.UpdatedAt, &qs.DetectedResetAt, &qs.ResetReason)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrQuotaSnapshotNotFound
+		}
+		return nil, err
+	}
+	return &qs, nil
+}
+
+// SetQuotaSnapshotCycleReset 保持向后兼容，内部调用带上下文版本。
+func (s *ServerStore) SetQuotaSnapshotCycleReset(carpoolID int64, bucketID string, resetAt time.Time, reason string) (*QuotaSnapshot, error) {
+	return s.SetQuotaSnapshotCycleResetContext(context.Background(), carpoolID, bucketID, resetAt, reason)
+}
+
+// SetQuotaSnapshotCycleResetContext 将某个配额桶的统计起点手动对齐到 resetAt（站长手动归零）。
+func (s *ServerStore) SetQuotaSnapshotCycleResetContext(ctx context.Context, carpoolID int64, bucketID string, resetAt time.Time, reason string) (*QuotaSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bucketID = strings.TrimSpace(bucketID)
+	if !scanner.IsAllowedOfficialBucket(bucketID) {
+		return nil, fmt.Errorf("不支持的配额桶: %s", bucketID)
+	}
+	if resetAt.IsZero() {
+		return nil, errors.New("重置时间不能为空")
+	}
+	resetUTC := resetAt.UTC()
+	nowUTC := time.Now().UTC()
+	if resetUTC.After(nowUTC.Add(MaxSnapshotSkew)) {
+		return nil, errors.New("重置时间不能晚于当前时间")
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = QuotaResetReasonManual
+	}
+	if reason != QuotaResetReasonManual && reason != QuotaResetReasonOfficialRefill {
+		return nil, errors.New("无效的重置原因")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?`, carpoolID, bucketID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrQuotaSnapshotNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	nowStr := nowUTC.Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE carpool_quota_snapshots
+		SET detected_reset_at=?, reset_reason=?, prev_remaining_fraction=-1.0, prev_observed_at='', updated_at=?
+		WHERE carpool_id=? AND bucket_id=?
+	`, resetUTC.Format(time.RFC3339Nano), reason, nowStr, carpoolID, bucketID); err != nil {
+		return nil, err
+	}
+	snap, err := getQuotaSnapshotTxContext(ctx, tx, carpoolID, bucketID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+// ClearQuotaSnapshotCycleReset 保持向后兼容，内部调用带上下文版本。
+func (s *ServerStore) ClearQuotaSnapshotCycleReset(carpoolID int64, bucketID string) (*QuotaSnapshot, error) {
+	return s.ClearQuotaSnapshotCycleResetContext(context.Background(), carpoolID, bucketID)
+}
+
+// ClearQuotaSnapshotCycleResetContext 撤销某个配额桶的手动/自动统计起点锚点（恢复原周期）。
+func (s *ServerStore) ClearQuotaSnapshotCycleResetContext(ctx context.Context, carpoolID int64, bucketID string) (*QuotaSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bucketID = strings.TrimSpace(bucketID)
+	if !scanner.IsAllowedOfficialBucket(bucketID) {
+		return nil, fmt.Errorf("不支持的配额桶: %s", bucketID)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?`, carpoolID, bucketID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrQuotaSnapshotNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE carpool_quota_snapshots
+		SET detected_reset_at='', reset_reason='', updated_at=?
+		WHERE carpool_id=? AND bucket_id=?
+	`, nowStr, carpoolID, bucketID); err != nil {
+		return nil, err
+	}
+	snap, err := getQuotaSnapshotTxContext(ctx, tx, carpoolID, bucketID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return snap, nil
 }
 
 // --- Telegram Configs ---

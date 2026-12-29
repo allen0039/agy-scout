@@ -693,6 +693,10 @@ export function normalizeDashboardDTO(
       official_reset_at: String(p.reset_time ?? ''),
       observed_at: String(p.official_observed_at ?? ''),
       source: String(p.official_source ?? ''),
+      effective_cycle_start: String(p.effective_cycle_start ?? ''),
+      cycle_start_is_override: Boolean(p.cycle_start_is_override),
+      cycle_reset_at: String(p.cycle_reset_at ?? ''),
+      cycle_reset_reason: String(p.cycle_reset_reason ?? ''),
       implied_pool_usd: String(p.cap_source ?? '') === 'calibrated' ? effCap : 0
     }
   }

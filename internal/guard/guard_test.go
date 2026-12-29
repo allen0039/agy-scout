@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -1180,4 +1181,352 @@ func TestUsageAdjustmentsCalibrationWindowIsolationAndExpiry(t *testing.T) {
 	}
 	checkRollingAnchor("midday", time.Date(2026, 12, 28, 14, 0, 0, 0, loc))
 	checkRollingAnchor("02:00", time.Date(2026, 12, 28, 2, 0, 0, 0, loc))
+}
+
+func TestOfficialResetAnchorZeroesCycleAndCalibratesOnlyPostReset(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("官方重置车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m, _, err := store.CreateMember(cp.ID, "reset-anchor@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	reset := now.Add(5 * 24 * time.Hour)
+	// Pre-reset spend $20 (1M output tokens) and post-reset spend $10 (500k).
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "resetpre00000001", StepIndex: 1, CreatedAt: now.Add(-30 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 1_000_000},
+		{SessionHash: "resetpost0000001", StepIndex: 1, CreatedAt: now.Add(-1 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 500_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.25, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-25 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("upsert prev snapshot: %v", err)
+	}
+	res, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.99, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-10 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID, storage.QuotaSnapshotUpsertOptions{})
+	if err != nil || !res.AutoResetTriggered {
+		t.Fatalf("expected auto reset, res=%+v err=%v", res, err)
+	}
+
+	eng := New(store, DefaultLocation(), nil)
+	eng.SetNowFunc(func() time.Time { return now })
+	rep, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool: %v", err)
+	}
+	claude7d, ok7d := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	claude30d, ok30 := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"]
+	claudeToday, okToday := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["today"]
+	if !ok7d || !ok30 || !okToday {
+		t.Fatalf("expected claude 7d/30d/today summaries, flags=%v/%v/%v", ok7d, ok30, okToday)
+	}
+	if math.Abs(claude7d.SpentUSD-10) > 0.01 || !claude7d.HasOfficialSnapshot || math.Abs(claude7d.OfficialRemainingPct-99) > 0.01 {
+		t.Fatalf("expected post-reset 7d spend $10 with 99%% remaining, got %+v", claude7d)
+	}
+	if claude7d.CycleResetAt == "" || claude7d.CycleResetReason != storage.QuotaResetReasonOfficialRefill {
+		t.Fatalf("expected cycle reset fields on summary, got %+v", claude7d)
+	}
+	if claude7d.CapSource != "reference" {
+		t.Fatalf("expected reference cap while <5%% used post-reset, got %s", claude7d.CapSource)
+	}
+	if math.Abs(claude30d.SpentUSD-30) > 0.01 {
+		t.Fatalf("expected 30d spend untouched at $30, got %.2f", claude30d.SpentUSD)
+	}
+	// today 窗口不受周期锚点影响：按本地日界统计两笔事件的实际基线。
+	loc := DefaultLocation()
+	localNow := now.In(loc)
+	dayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+	wantTodaySpend := 0.0
+	if !now.Add(-30 * time.Minute).Before(dayStart) {
+		wantTodaySpend += 20
+	}
+	if !now.Add(-1 * time.Minute).Before(dayStart) {
+		wantTodaySpend += 10
+	}
+	if math.Abs(claudeToday.SpentUSD-wantTodaySpend) > 0.01 {
+		t.Fatalf("expected today spend baseline $%.2f preserved, got %.2f", wantTodaySpend, claudeToday.SpentUSD)
+	}
+	for _, me := range rep.Members {
+		if me.Member.ID != m.ID {
+			continue
+		}
+		for _, q := range me.Quotas {
+			if q.Pool == pricing.PoolClaudeGPT && q.WindowKey == "7d" && math.Abs(q.SpentUSD-10) > 0.01 {
+				t.Fatalf("expected member 7d spend $10 after reset, got %.2f", q.SpentUSD)
+			}
+		}
+	}
+
+	// Post-reset observation of 10% used calibrates ONLY using post-reset spend: $10 / 0.10 = $100.
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.90, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-30 * time.Second).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("upsert calibrated snapshot: %v", err)
+	}
+	rep2, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool after calibration: %v", err)
+	}
+	for _, ps := range rep2.Pools {
+		if ps.Pool == pricing.PoolClaudeGPT && ps.WindowKey == "7d" {
+			if ps.CapSource != "calibrated" || math.Abs(ps.EffectiveCapUSD-100) > 0.01 {
+				t.Fatalf("expected calibrated cap $100 from post-reset spend only, got %+v", ps)
+			}
+		}
+	}
+}
+
+func TestManualCycleResetKeepsRecentSnapshotVisibleAndUndoRestoresSpend(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("手动归零车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m, _, err := store.CreateMember(cp.ID, "manual-reset@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	reset := now.Add(5 * 24 * time.Hour)
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "manualpre0000001", StepIndex: 1, CreatedAt: now.Add(-30 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 1_000_000},
+		{SessionHash: "manualpost000001", StepIndex: 1, CreatedAt: now.Add(-1 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 500_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.50, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-15 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("upsert snapshot: %v", err)
+	}
+	if _, err := store.SetQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly", now.Add(-3*time.Minute), storage.QuotaResetReasonManual); err != nil {
+		t.Fatalf("SetQuotaSnapshotCycleReset: %v", err)
+	}
+
+	eng := New(store, DefaultLocation(), nil)
+	eng.SetNowFunc(func() time.Time { return now })
+	rep, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool: %v", err)
+	}
+	for _, ps := range rep.Pools {
+		if ps.Pool == pricing.PoolClaudeGPT && ps.WindowKey == "7d" {
+			if !ps.HasOfficialSnapshot || math.Abs(ps.OfficialRemainingPct-50) > 0.01 {
+				t.Fatalf("manual reset must keep recent 08:15 snapshot visible, got %+v", ps)
+			}
+			if math.Abs(ps.SpentUSD-10) > 0.01 || ps.CycleResetReason != storage.QuotaResetReasonManual {
+				t.Fatalf("expected $10 post-anchor spend with manual reset, got %+v", ps)
+			}
+		}
+	}
+
+	if _, err := store.ClearQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly"); err != nil {
+		t.Fatalf("ClearQuotaSnapshotCycleReset: %v", err)
+	}
+	rep2, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool after undo: %v", err)
+	}
+	for _, ps := range rep2.Pools {
+		if ps.Pool == pricing.PoolClaudeGPT && ps.WindowKey == "7d" {
+			if math.Abs(ps.SpentUSD-30) > 0.01 || ps.CycleResetAt != "" {
+				t.Fatalf("expected undo to restore full $30 spend, got %+v", ps)
+			}
+		}
+	}
+}
+
+func TestExpiredCycleStartOverrideFallsBackToSnapshot(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("过期起算车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
+		Pool: pricing.PoolGemini, Cap5hUSD: 600, Cap7dUSD: 2400, Cap30dUSD: 9600,
+		CycleStartOverride: now.Add(-8 * 24 * time.Hour).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.60, ResetTime: now.Add(5 * 24 * time.Hour).Format(time.RFC3339), ObservedAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, 0); err != nil {
+		t.Fatalf("upsert snapshot: %v", err)
+	}
+	eng := New(store, DefaultLocation(), nil)
+	eng.SetNowFunc(func() time.Time { return now })
+	rep, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool: %v", err)
+	}
+	for _, ps := range rep.Pools {
+		if ps.Pool == pricing.PoolGemini && ps.WindowKey == "7d" {
+			if !ps.HasOfficialSnapshot || ps.CycleStartIsOverride {
+				t.Fatalf("expired override must fall back to official snapshot, got %+v", ps)
+			}
+		}
+	}
+}
+
+func TestNotifyPoolOfficialResetLaneAOnlyAndCooldown(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("重置通知车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	if _, _, err := store.CreateMember(cp.ID, "resetdm@example.com", "Alice", "", "1001", storage.RoleMember, 1, -1, -1); err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "123:TOK",
+		AdminChatID: "77",
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+
+	now := time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)
+	disp := &personalCaptureDispatcher{}
+	eng := New(store, DefaultLocation(), disp)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	eng.NotifyPoolOfficialReset(cp.ID, "gemini-weekly", 26.0, 99.0, now.Add(-time.Minute).Format(time.RFC3339Nano))
+	if len(disp.teamAlerts) != 1 {
+		t.Fatalf("expected 1 team alert, got %d", len(disp.teamAlerts))
+	}
+	if disp.teamAlerts[0].RuleKey != "pool_official_reset:gemini-weekly" || disp.teamAlerts[0].Severity != "info" {
+		t.Fatalf("unexpected alert: %+v", disp.teamAlerts[0])
+	}
+	if len(disp.personalAlerts) != 0 {
+		t.Fatalf("pool official reset must not send personal DMs, got %d", len(disp.personalAlerts))
+	}
+
+	// Second call within 30m cooldown must be suppressed.
+	eng.NotifyPoolOfficialReset(cp.ID, "gemini-weekly", 26.0, 99.0, now.Add(-time.Minute).Format(time.RFC3339Nano))
+	if len(disp.teamAlerts) != 1 {
+		t.Fatalf("expected cooldown suppression, got %d team alerts", len(disp.teamAlerts))
+	}
+}
+
+// blockingDispatcher 在首次投递时阻塞，用于验证官方重置通知参与车队退役排空。
+type blockingDispatcher struct {
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	sent    int
+}
+
+func (b *blockingDispatcher) SendAlert(_ PendingAlert) (bool, bool, error) {
+	b.mu.Lock()
+	b.sent++
+	b.mu.Unlock()
+	if b.entered != nil {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+	}
+	<-b.release
+	return true, false, nil
+}
+
+func TestNotifyPoolOfficialResetJoinsRetirementDrain(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("退役排空通知车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "123:TOK",
+		AdminChatID: "77",
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+
+	now := time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)
+	disp := &blockingDispatcher{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	eng := New(store, DefaultLocation(), disp)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	notifyDone := make(chan struct{})
+	go func() {
+		defer close(notifyDone)
+		eng.NotifyPoolOfficialReset(cp.ID, "gemini-weekly", 26.0, 99.0, now.Add(-time.Minute).Format(time.RFC3339Nano))
+	}()
+
+	select {
+	case <-disp.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("NotifyPoolOfficialReset did not reach dispatcher")
+	}
+
+	retired := make(chan struct{})
+	go func() {
+		eng.RetireCarpool(cp.ID)
+		close(retired)
+	}()
+
+	select {
+	case <-retired:
+		t.Fatal("RetireCarpool returned while official-reset dispatch was blocked")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(disp.release)
+
+	select {
+	case <-retired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RetireCarpool did not drain after dispatch released")
+	}
+	select {
+	case <-notifyDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("NotifyPoolOfficialReset did not finish after release")
+	}
+
+	// 退役后再次通知必须被 acquireActiveCarpool 拒绝，不得新增投递。
+	eng.NotifyPoolOfficialReset(cp.ID, "gemini-weekly", 26.0, 99.0, now.Add(-time.Minute).Format(time.RFC3339Nano))
+	disp.mu.Lock()
+	got := disp.sent
+	disp.mu.Unlock()
+	if got != 1 {
+		t.Fatalf("expected exactly 1 dispatch after retirement, got %d", got)
+	}
 }

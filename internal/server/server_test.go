@@ -16,6 +16,7 @@ import (
 
 	"github.com/allen0039/agy-scout/internal/guard"
 	"github.com/allen0039/agy-scout/internal/notify"
+	"github.com/allen0039/agy-scout/internal/scanner"
 	"github.com/allen0039/agy-scout/internal/storage"
 )
 
@@ -1169,5 +1170,169 @@ func TestWebTitleAndFaviconAssets(t *testing.T) {
 	}
 	if !bytes.HasPrefix(rPng.Body.Bytes(), []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
 		t.Fatalf("GET /static/apple-touch-icon.png missing PNG magic header, len=%d", rPng.Body.Len())
+	}
+}
+
+func TestOfficialQuotaResetCycleEndpointsAndIngest(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("owner-reset-secret")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp := boot.DefaultCarpool
+	alice, tokAlice, err := store.CreateMember(cp.ID, "reset-cycle@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	srv := New(store)
+
+	rEnter := doJSONReq(srv, http.MethodPost, "/api/carpool/enter", map[string]any{"code": boot.DefaultCarpoolCode}, nil, "")
+	if rEnter.Code != http.StatusOK {
+		t.Fatalf("viewer enter failed: %d", rEnter.Code)
+	}
+	viewerCookie := rEnter.Result().Cookies()[0]
+	rLogin := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "owner-reset-secret"}, nil, "")
+	if rLogin.Code != http.StatusOK {
+		t.Fatalf("owner login failed: %d", rLogin.Code)
+	}
+	ownerCookie := rLogin.Result().Cookies()[0]
+
+	// Custom price: 1M output tokens = $100.
+	rPrice := doJSONReq(srv, http.MethodPost, "/api/admin/pricing", map[string]any{
+		"model_pattern": "gemini-reset-100", "match_type": "exact", "pool": "gemini",
+		"input_price": 0, "cache_read_price": 0, "output_price": 100, "enabled": true,
+	}, ownerCookie, "")
+	if rPrice.Code != http.StatusOK {
+		t.Fatalf("upsert pricing failed: %d body=%s", rPrice.Code, rPrice.Body.String())
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	rIng := doJSONReq(srv, http.MethodPost, "/api/ingest", map[string]any{
+		"usage": []map[string]any{
+			{"session_hash": "resetcycle000001", "step_index": 1, "created_at": now.Add(-10 * time.Minute).Format(time.RFC3339), "model": "gemini-reset-100", "output_tokens": 1_000_000},
+		},
+	}, nil, tokAlice)
+	if rIng.Code != http.StatusOK {
+		t.Fatalf("ingest usage failed: %d body=%s", rIng.Code, rIng.Body.String())
+	}
+
+	resetAt := now.Add(5 * 24 * time.Hour)
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.80, ResetTime: resetAt.Format(time.RFC3339), ObservedAt: now.Add(-20 * time.Second).Format(time.RFC3339),
+	}, storage.QuotaSourceManual, alice.ID); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+
+	dashPool := func(pool string) (spent float64, hasSnap bool) {
+		t.Helper()
+		r := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool="+pool, nil, ownerCookie, "")
+		if r.Code != http.StatusOK {
+			t.Fatalf("dashboard failed: %d body=%s", r.Code, r.Body.String())
+		}
+		var d struct {
+			Pools []struct {
+				Pool                string  `json:"pool"`
+				WindowKey           string  `json:"window_key"`
+				SpentUSD            float64 `json:"spent_usd"`
+				HasOfficialSnapshot bool    `json:"has_official_snapshot"`
+			} `json:"pools"`
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), &d); err != nil {
+			t.Fatalf("decode dashboard: %v", err)
+		}
+		for _, p := range d.Pools {
+			if p.Pool == pool && p.WindowKey == "7d" {
+				return p.SpentUSD, p.HasOfficialSnapshot
+			}
+		}
+		return 0, false
+	}
+
+	if spent, hasSnap := dashPool("gemini"); math.Abs(spent-100) > 0.01 || !hasSnap {
+		t.Fatalf("expected initial $100 spend with snapshot, got spent=%.2f hasSnap=%v", spent, hasSnap)
+	}
+
+	// 1. Non-owner manual reset_cycle => 403 without writing.
+	rViewerManual := doJSONReq(srv, http.MethodPost, "/api/official-quotas/manual", map[string]any{
+		"bucket_id": "gemini-weekly", "remaining_pct": 80, "reset_time": resetAt.Format(time.RFC3339), "reset_cycle": true,
+	}, viewerCookie, "")
+	if rViewerManual.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer reset_cycle, got %d body=%s", rViewerManual.Code, rViewerManual.Body.String())
+	}
+
+	// 2. Owner manual reset_cycle => 200 and zeroes the cycle spend.
+	rOwnerManual := doJSONReq(srv, http.MethodPost, "/api/official-quotas/manual", map[string]any{
+		"bucket_id": "gemini-weekly", "remaining_pct": 80, "reset_time": resetAt.Format(time.RFC3339), "reset_cycle": true,
+	}, ownerCookie, "")
+	if rOwnerManual.Code != http.StatusOK {
+		t.Fatalf("owner manual reset_cycle failed: %d body=%s", rOwnerManual.Code, rOwnerManual.Body.String())
+	}
+	if spent, hasSnap := dashPool("gemini"); math.Abs(spent) > 0.01 || !hasSnap {
+		t.Fatalf("expected owner reset to zero spend and keep snapshot, got spent=%.2f hasSnap=%v", spent, hasSnap)
+	}
+
+	// 3. Admin reset-cycle auth + missing snapshot boundaries.
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/pools/gemini/reset-cycle", map[string]any{"window": "7d"}, viewerCookie, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 viewer admin reset-cycle, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodDelete, "/api/admin/pools/gemini/reset-cycle?window=7d", nil, viewerCookie, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 viewer admin clear, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/pools/gemini/reset-cycle", map[string]any{"window": "5h"}, ownerCookie, ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 missing snapshot, got %d body=%s", r.Code, r.Body.String())
+	}
+
+	// 4. Owner reset (empty body defaults to 7d), then undo restores spend.
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/pools/gemini/reset-cycle", nil, ownerCookie, ""); r.Code != http.StatusOK {
+		t.Fatalf("owner admin reset-cycle failed: %d body=%s", r.Code, r.Body.String())
+	}
+	if spent, hasSnap := dashPool("gemini"); math.Abs(spent) > 0.01 || !hasSnap {
+		t.Fatalf("expected admin reset to zero spend, got spent=%.2f hasSnap=%v", spent, hasSnap)
+	}
+	if r := doJSONReq(srv, http.MethodDelete, "/api/admin/pools/gemini/reset-cycle?window=7d", nil, ownerCookie, ""); r.Code != http.StatusOK {
+		t.Fatalf("owner admin clear failed: %d body=%s", r.Code, r.Body.String())
+	}
+	if spent, _ := dashPool("gemini"); math.Abs(spent-100) > 0.01 {
+		t.Fatalf("expected undo to restore $100 spend, got %.2f", spent)
+	}
+
+	// 5. Mid-cycle CLI refill via /api/ingest triggers auto reset and zeroes spend immediately.
+	if _, err := store.InsertUsageEvents(cp.ID, alice.ID, []scanner.UsageRecord{
+		{SessionHash: "resetclaude00001", StepIndex: 1, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 1_000_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents claude: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.80, ResetTime: resetAt.Format(time.RFC3339), ObservedAt: now.Add(-20 * time.Second).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, alice.ID); err != nil {
+		t.Fatalf("seed 3p snapshot: %v", err)
+	}
+	rRefill := doJSONReq(srv, http.MethodPost, "/api/ingest", map[string]any{
+		"official_quotas": []map[string]any{
+			{"bucket_id": "3p-weekly", "remaining_fraction": 0.99, "reset_time": resetAt.Format(time.RFC3339), "observed_at": time.Now().UTC().Format(time.RFC3339)},
+		},
+	}, nil, tokAlice)
+	if rRefill.Code != http.StatusOK {
+		t.Fatalf("refill ingest failed: %d body=%s", rRefill.Code, rRefill.Body.String())
+	}
+	snaps, err := store.ListQuotaSnapshots(cp.ID)
+	if err != nil {
+		t.Fatalf("ListQuotaSnapshots: %v", err)
+	}
+	foundAnchor := false
+	for _, s := range snaps {
+		if s.BucketID == "3p-weekly" && s.ResetReason == storage.QuotaResetReasonOfficialRefill && s.DetectedResetAt != "" {
+			foundAnchor = true
+		}
+	}
+	if !foundAnchor {
+		t.Fatalf("expected official_refill anchor after mid-cycle CLI refill, got %+v", snaps)
+	}
+	if spent, hasSnap := dashPool("claude_gpt"); math.Abs(spent) > 0.01 || !hasSnap {
+		t.Fatalf("expected ingest refill to zero cycle spend, got spent=%.2f hasSnap=%v", spent, hasSnap)
 	}
 }

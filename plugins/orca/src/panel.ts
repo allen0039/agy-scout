@@ -9,6 +9,7 @@ import {
   formatConnectionBadge,
   formatHeartbeatLabel,
   formatPercent,
+  formatPoolCycleResetTag,
   formatPoolFootLine,
   formatRelativeTime,
   formatResetCountdown,
@@ -861,10 +862,7 @@ export function renderSharedPoolHero(
       claudePool.implied_pool_usd > 0
         ? claudePool.implied_pool_usd
         : 0
-    const cCycleShort =
-      claudePool.cycle_start_is_override && claudePool.effective_cycle_start
-        ? formatResetShort(claudePool.effective_cycle_start)
-        : ''
+    const claudeResetTag = formatPoolCycleResetTag(claudePool)
     const cCapPart = cImplied > 0 ? `算 ${formatUsdCompact(cImplied)}` : `参 ${formatUsdCompact(claudePool.cap_usd)}`
     const rightText = `${cDisp.subBadgePrefix} · ${formatUsd(claudePool.cost_usd)} / ${cCapPart}`
     const cResetCd =
@@ -882,7 +880,7 @@ export function renderSharedPoolHero(
     const subTitleParts = [
       'Claude & GPT 独立配额池',
       isClaudeToday ? (claudePool.cap_source === 'calibrated' ? '周池实测 ÷ 7 推算' : '周池参考 ÷ 7') : '',
-      cCycleShort ? `自 ${cCycleShort} 起算` : '',
+      claudeResetTag,
       cLowSample ? '已用不足 5%，暂按参考池均摊' : '',
       cResetPart
     ].filter(Boolean)
@@ -899,6 +897,7 @@ export function renderSharedPoolHero(
           </div>
         </div>
         <span class="aq-subpool-val aq-num" title="${esc(subTitleParts.join(' · '))}">${esc(rightText)}</span>
+        ${claudeResetTag ? `<span class="aq-subpool-val aq-num aq-subpool-reset" style="flex: 1 1 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; text-overflow: clip;" title="${esc(claudeResetTag)}">${esc(claudeResetTag)}</span>` : ''}
       </div>
     `
   }

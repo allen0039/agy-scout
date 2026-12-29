@@ -25,10 +25,13 @@ func DefaultLocation() *time.Location {
 
 // WindowBounds 描述一个统计时间窗口的起止时间。
 type WindowBounds struct {
-	Key       string    `json:"key"`
-	Start     time.Time `json:"start"`
-	End       time.Time `json:"end"`
-	ResetTime string    `json:"reset_time,omitempty"`
+	Key          string    `json:"key"`
+	Start        time.Time `json:"start"`
+	End          time.Time `json:"end"`
+	ResetTime    string    `json:"reset_time,omitempty"`
+	NaturalStart time.Time `json:"-"`
+	CycleResetAt string    `json:"cycle_reset_at,omitempty"`
+	ResetReason  string    `json:"reset_reason,omitempty"`
 }
 
 // PoolSummary 描述某个配额池在当前窗口的容量、消耗与官方剩余状态。
@@ -52,6 +55,10 @@ type PoolSummary struct {
 	WindowEnd            string  `json:"window_end"`
 	CycleStartOverride   string  `json:"cycle_start_override,omitempty"`
 	UnreportedGapPct     float64 `json:"unreported_gap_pct"`
+	EffectiveCycleStart  string  `json:"effective_cycle_start,omitempty"`
+	CycleStartIsOverride bool    `json:"cycle_start_is_override,omitempty"`
+	CycleResetAt         string  `json:"cycle_reset_at,omitempty"`
+	CycleResetReason     string  `json:"cycle_reset_reason,omitempty"`
 }
 
 // ModelBreakdown 描述某模型在统计窗口内的消费占比。
@@ -540,10 +547,15 @@ func isSnapshotValidForCycle(snap *storage.QuotaSnapshot, nowUTC time.Time, maxA
 	if err != nil {
 		return false
 	}
-	if obs.Before(bounds.Start) || obs.After(bounds.End) {
+	// 以未被重置锚点截断的自然周期起点校验快照，避免手动归零后把刚采集的官方快照判为过期。
+	cycleLower := bounds.NaturalStart
+	if cycleLower.IsZero() {
+		cycleLower = bounds.Start
+	}
+	if obs.Before(cycleLower) || obs.After(bounds.End) {
 		return false
 	}
-	if windowKey == "7d" && strings.TrimSpace(cycleStartOverride) != "" {
+	if _, active := isActiveCycleStartOverride(cycleStartOverride, nowUTC); windowKey == "7d" && active {
 		rt, err := parseRFC3339(snap.ResetTime)
 		if err != nil {
 			return false
@@ -563,16 +575,48 @@ func IsSnapshotFresh(snap *storage.QuotaSnapshot, nowUTC time.Time) bool {
 	return isActiveFreshSnapshot(snap, nowUTC, 24*time.Hour)
 }
 
+// bucketDurationForWindow 返回统计窗口对应的自然周期长度。
+func bucketDurationForWindow(wk string) time.Duration {
+	switch strings.ToLower(strings.TrimSpace(wk)) {
+	case "5h":
+		return 5 * time.Hour
+	case "30d":
+		return 30 * 24 * time.Hour
+	case "today":
+		return 24 * time.Hour
+	default:
+		return 7 * 24 * time.Hour
+	}
+}
+
+// isActiveCycleStartOverride 仅在手动周期起点尚未满 7 天时返回有效起点。
+func isActiveCycleStartOverride(raw string, nowUTC time.Time) (time.Time, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return time.Time{}, false
+	}
+	cs, err := parseRFC3339(raw)
+	if err != nil || cs.IsZero() {
+		return time.Time{}, false
+	}
+	cu := cs.UTC()
+	if cu.Add(7 * 24 * time.Hour).After(nowUTC) {
+		return cu, true
+	}
+	return time.Time{}, false
+}
+
 func ComputeWindowBounds(windowKey string, ps storage.PoolSetting, snap *storage.QuotaSnapshot, nowUTC time.Time, loc *time.Location) WindowBounds {
 	if loc == nil {
 		loc = DefaultLocation()
 	}
 	wk := strings.ToLower(strings.TrimSpace(windowKey))
+	var bounds WindowBounds
 	switch wk {
 	case "5h":
+		b := WindowBounds{Key: "5h", Start: nowUTC.Add(-5 * time.Hour), End: nowUTC}
 		if IsSnapshotFresh(snap, nowUTC) && strings.TrimSpace(snap.ResetTime) != "" {
 			if rt, err := parseRFC3339(snap.ResetTime); err == nil && rt.After(nowUTC) {
-				return WindowBounds{
+				b = WindowBounds{
 					Key:       "5h",
 					Start:     rt.Add(-5 * time.Hour),
 					End:       rt,
@@ -580,22 +624,21 @@ func ComputeWindowBounds(windowKey string, ps storage.PoolSetting, snap *storage
 				}
 			}
 		}
-		return WindowBounds{Key: "5h", Start: nowUTC.Add(-5 * time.Hour), End: nowUTC}
+		b.NaturalStart = b.Start
+		bounds = b
 
 	case "7d":
-		if strings.TrimSpace(ps.CycleStartOverride) != "" {
-			if cs, err := parseRFC3339(ps.CycleStartOverride); err == nil {
-				return WindowBounds{
-					Key:       "7d",
-					Start:     cs.UTC(),
-					End:       cs.UTC().Add(7 * 24 * time.Hour),
-					ResetTime: cs.UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339),
-				}
+		b := WindowBounds{Key: "7d", Start: nowUTC.Add(-7 * 24 * time.Hour), End: nowUTC}
+		if cs, active := isActiveCycleStartOverride(ps.CycleStartOverride, nowUTC); active {
+			b = WindowBounds{
+				Key:       "7d",
+				Start:     cs,
+				End:       cs.Add(7 * 24 * time.Hour),
+				ResetTime: cs.Add(7 * 24 * time.Hour).Format(time.RFC3339),
 			}
-		}
-		if IsSnapshotFresh(snap, nowUTC) && strings.TrimSpace(snap.ResetTime) != "" {
+		} else if IsSnapshotFresh(snap, nowUTC) && strings.TrimSpace(snap.ResetTime) != "" {
 			if rt, err := parseRFC3339(snap.ResetTime); err == nil && rt.After(nowUTC) {
-				return WindowBounds{
+				b = WindowBounds{
 					Key:       "7d",
 					Start:     rt.Add(-7 * 24 * time.Hour),
 					End:       rt,
@@ -603,19 +646,35 @@ func ComputeWindowBounds(windowKey string, ps storage.PoolSetting, snap *storage
 				}
 			}
 		}
-		return WindowBounds{Key: "7d", Start: nowUTC.Add(-7 * 24 * time.Hour), End: nowUTC}
+		b.NaturalStart = b.Start
+		bounds = b
 
 	case "30d":
-		return WindowBounds{Key: "30d", Start: nowUTC.Add(-30 * 24 * time.Hour), End: nowUTC}
+		start := nowUTC.Add(-30 * 24 * time.Hour)
+		return WindowBounds{Key: "30d", Start: start, End: nowUTC, NaturalStart: start}
 
 	case "today":
 		localNow := nowUTC.In(loc)
 		startLocal := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
-		return WindowBounds{Key: "today", Start: startLocal.UTC(), End: nowUTC}
+		return WindowBounds{Key: "today", Start: startLocal.UTC(), End: nowUTC, NaturalStart: startLocal.UTC()}
 
 	default:
 		return ComputeWindowBounds("7d", ps, snap, nowUTC, loc)
 	}
+
+	// 官方重置锚点：仅允许落在本周期内、非未来且不晚于重置末尾的时刻截断起点。
+	if snap != nil && strings.TrimSpace(snap.DetectedResetAt) != "" {
+		if detT, err := parseRFC3339(snap.DetectedResetAt); err == nil &&
+			detT.After(bounds.Start) && !detT.After(nowUTC) && !detT.After(bounds.End) {
+			if strings.TrimSpace(snap.ResetTime) == "" && nowUTC.Sub(detT) > bucketDurationForWindow(wk) {
+				return bounds
+			}
+			bounds.Start = detT.UTC()
+			bounds.CycleResetAt = detT.UTC().Format(time.RFC3339)
+			bounds.ResetReason = snap.ResetReason
+		}
+	}
+	return bounds
 }
 
 func clampRuleWindowSeconds(sec int) int {
@@ -820,6 +879,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	for _, pool := range poolList {
 		allPoolSummaries[pool] = make(map[string]PoolSummary, 4)
 		ps := psMap[pool]
+		_, hasActiveOverride := isActiveCycleStartOverride(ps.CycleStartOverride, nowUTC)
 		for _, wk := range windowList {
 			bucket := SnapshotBucketForPoolWindow(pool, wk)
 			var snap *storage.QuotaSnapshot
@@ -935,6 +995,10 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				WindowEnd:            bounds.End.UTC().Format(time.RFC3339),
 				CycleStartOverride:   ps.CycleStartOverride,
 				UnreportedGapPct:     round2(gapPct),
+				EffectiveCycleStart:  bounds.Start.UTC().Format(time.RFC3339),
+				CycleStartIsOverride: wk == "7d" && hasActiveOverride,
+				CycleResetAt:         bounds.CycleResetAt,
+				CycleResetReason:     bounds.ResetReason,
 			}
 		}
 	}
@@ -1383,10 +1447,11 @@ func (e *Engine) ResolveAdjustmentAnchorContext(ctx context.Context, carpoolID, 
 		RawCurrentSpentUSD: rawSpent,
 		DefaultEffectiveAt: cand.UTC(),
 		Bounds: WindowBounds{
-			Key:       wk,
-			Start:     ws,
-			End:       we,
-			ResetTime: ps.ResetTime,
+			Key:          wk,
+			Start:        ws,
+			End:          we,
+			ResetTime:    ps.ResetTime,
+			NaturalStart: ws,
 		},
 	}, nil
 }
@@ -1771,6 +1836,63 @@ func (e *Engine) NotifyMemberJoined(carpoolID int64, member storage.Member, clie
 func (e *Engine) NotifyMemberDeviceBound(carpoolID int64, member storage.Member, clientType string) {
 	e.notifyMemberEvent(carpoolID, member, fmt.Sprintf("member_device_bound:%d:%s", member.ID, clientType), "成员绑定新设备",
 		fmt.Sprintf("成员 %s (%s) 通过 %s 客户端绑定/更新了设备。", member.Name, member.Email, clientType), 5*time.Minute)
+}
+
+// officialResetBucketLabel 返回用于通知的配额桶友好名称。
+func officialResetBucketLabel(bucketID string) string {
+	switch strings.TrimSpace(bucketID) {
+	case "gemini-weekly":
+		return "Gemini 7d 周池"
+	case "gemini-5h":
+		return "Gemini 5h 池"
+	case "3p-weekly":
+		return "Claude/GPT 7d 周池"
+	case "3p-5h":
+		return "Claude/GPT 5h 池"
+	default:
+		return bucketID
+	}
+}
+
+// NotifyPoolOfficialReset 在检测到同周期官方配额回升后，向团队频道发送轻量重置提示（仅 Lane A）。
+func (e *Engine) NotifyPoolOfficialReset(carpoolID int64, bucketID string, prevRemPct, newRemPct float64, detectedResetAt string) {
+	if e == nil || carpoolID <= 0 {
+		return
+	}
+	// 与 CheckAndAlert 相同的活跃租约协议：通知期间阻止车队被回收，退役后不再发送。
+	mu, ok := e.acquireActiveCarpool(carpoolID)
+	if !ok {
+		return
+	}
+	defer e.releaseActiveCarpool(carpoolID)
+	mu.Lock()
+	defer mu.Unlock()
+	if e.isRetired(carpoolID) {
+		return
+	}
+	cp, err := e.store.GetCarpoolByID(carpoolID)
+	if err != nil || cp == nil {
+		return
+	}
+	tgCfg, err := e.store.GetTelegramConfigRaw(carpoolID)
+	if err != nil || tgCfg == nil {
+		return
+	}
+	bucketID = strings.TrimSpace(bucketID)
+	bucketLabel := officialResetBucketLabel(bucketID)
+	resetDisplay := detectedResetAt
+	if t, pErr := parseRFC3339(detectedResetAt); pErr == nil {
+		resetDisplay = t.In(e.loc).Format("2006-01-02 15:04")
+	}
+	e.dispatchWithPolicy(carpoolID, tgCfg, PendingAlert{
+		CarpoolID: carpoolID,
+		RuleKey:   "pool_official_reset:" + bucketID,
+		Severity:  "info",
+		Title:     fmt.Sprintf("[%s] %s检测到官方重置", cp.Name, bucketLabel),
+		Message: fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将本周期统计起点对齐至 %s（30d/今日历史账单完整保留）。",
+			prevRemPct, newRemPct, resetDisplay),
+		Cooldown: 30 * time.Minute,
+	}, nil, e.nowFunc().UTC())
 }
 
 func (e *Engine) notifyMemberEvent(carpoolID int64, member storage.Member, ruleKey, titleSuffix, msg string, cooldown time.Duration) {

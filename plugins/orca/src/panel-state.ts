@@ -529,6 +529,23 @@ export function formatResetCountdown(isoString?: string, nowMs: number = Date.no
   return `${body}后重置`
 }
 
+/** 统一生成池子周期归零/起算说明，供主池底部行与 Claude 副条复用。 */
+export function formatPoolCycleResetTag(pool: PoolSummary | undefined): string {
+  if (!pool) return ''
+  if (pool.cycle_reset_at) {
+    const resetShort = formatResetShort(pool.cycle_reset_at)
+    if (resetShort) {
+      if (pool.cycle_reset_reason === 'official_refill') return `已于 ${resetShort} 跟随重置`
+      if (pool.cycle_reset_reason === 'manual_reset') return `已于 ${resetShort} 手动归零`
+    }
+  }
+  if (pool.cycle_start_is_override && pool.effective_cycle_start) {
+    const cycleShort = formatResetShort(pool.effective_cycle_start)
+    if (cycleShort) return `自 ${cycleShort} 起算`
+  }
+  return ''
+}
+
 /** 格式化池子卡片单行底部说明（兼容手动起算时间与 <5% 低样本保护，保持单行不撑高面板）。 */
 export function formatPoolFootLine(
   pool: PoolSummary | undefined,
@@ -539,11 +556,7 @@ export function formatPoolFootLine(
   displayMode: DisplayMode = 'remaining'
 ): string {
   const mode = normalizeDisplayMode(displayMode)
-  const cycleShort =
-    pool?.cycle_start_is_override && pool.effective_cycle_start
-      ? formatResetShort(pool.effective_cycle_start)
-      : ''
-  const cycleTag = cycleShort ? `自 ${cycleShort} 起算` : ''
+  const cycleResetTag = formatPoolCycleResetTag(pool)
   const isLowSample = Boolean(pool?.implied_pool_low_sample)
   const remPct =
     hasOfficial && pool?.official_remaining_pct !== undefined
@@ -553,12 +566,12 @@ export function formatPoolFootLine(
 
   if (hasOfficial) {
     if (isLowSample) {
-      return [cycleTag, '已用不足 5%，暂按参考池均摊', `已报 ${formatUsd(costUsd)}`]
+      return [cycleResetTag, '已用不足 5%，暂按参考池均摊', `已报 ${formatUsd(costUsd)}`]
         .filter(Boolean)
         .join(' · ')
     }
     return [
-      cycleTag,
+      cycleResetTag,
       `全车已报 ${formatUsd(costUsd)}（${auxPctTxt}）`,
       `参考 ${formatUsdCompact(refCapUsd)}`
     ]
@@ -567,13 +580,15 @@ export function formatPoolFootLine(
   }
 
   if (pool?.window === 'today' && pool?.cap_source === 'calibrated') {
-    return [cycleTag, '按周池实测 ÷ 7', `参考 ${formatUsdCompact(refCapUsd)}`]
+    return [cycleResetTag, '按周池实测 ÷ 7', `参考 ${formatUsdCompact(refCapUsd)}`]
       .filter(Boolean)
       .join(' · ')
   }
 
-  if (cycleTag) {
-    return `${cycleTag} · 已报 ${formatUsd(costUsd)}（${auxPctTxt}）`
+  if (cycleResetTag) {
+    return [cycleResetTag, `已报 ${formatUsd(costUsd)}（${auxPctTxt}）`]
+      .filter(Boolean)
+      .join(' · ')
   }
   return `已报 ${formatUsd(costUsd)}（${auxPctTxt}） · 参考 ${formatUsdCompact(refCapUsd)}`
 }

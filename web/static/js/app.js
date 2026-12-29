@@ -26,6 +26,9 @@
     revealedCode: null,
     revealedCarpoolId: 0,
     switchingCarpool: false,
+    reconcilingTenant: false,
+    tenantUnconfirmed: false,
+    switchOpSeq: 0,
     codeGeneration: 0,
     codeFetchController: null,
     rotatingCode: false,
@@ -178,7 +181,7 @@
   }
 
   function toggleMemberCardExpand(rawId) {
-    if (state.switchingCarpool) return;
+    if (isTenantBlocked()) return;
     const cache = getUsableDashboardCache();
     if (!cache) return;
     const id = String(rawId ?? "");
@@ -231,8 +234,13 @@
     }
   }
 
+  /** 车队切换中、核对中或租户未确认时，禁止任何租户级操作。 */
+  function isTenantBlocked() {
+    return Boolean(state.switchingCarpool || state.reconcilingTenant || state.tenantUnconfirmed);
+  }
+
   function isCodeBarBusy() {
-    return Boolean(state.switchingCarpool || state.rotatingCode || state.deletingCarpool);
+    return Boolean(isTenantBlocked() || state.rotatingCode || state.deletingCarpool);
   }
 
   function invalidateCodeOperations() {
@@ -265,9 +273,12 @@
   function beginAuthTransition() {
     state.authGeneration += 1;
     state.carpoolGeneration += 1;
+    state.switchOpSeq += 1;
     invalidateDashboardCache();
     invalidateCodeOperations();
     state.switchingCarpool = false;
+    state.reconcilingTenant = false;
+    state.tenantUnconfirmed = false;
     state.rotatingCode = false;
     state.deletingCarpool = false;
     if (state.fetchController) {
@@ -317,6 +328,128 @@
   function invalidateDashboardCache() {
     state.dashboardFetchSeq += 1;
     state.lastDashboardCache = null;
+  }
+
+  /** 清空看板卡片并展示中性提示，确保任何旧车队按钮都不会在新语境下可点击。 */
+  function clearDashboardCardsForRetry(message) {
+    const poolBox = $("pool-cards");
+    if (poolBox) {
+      U.clear(poolBox);
+      poolBox.className = "hero-grid";
+    }
+    const memBox = $("member-cards");
+    if (memBox) {
+      U.clear(memBox);
+      memBox.className = "";
+      memBox.appendChild(U.el("div", { class: "card" }, [
+        U.el("p", { class: "hint", text: String(message || "车队状态未确认，请点击「刷新」重试") }),
+      ]));
+    }
+  }
+
+  /** 唯一入口：用权威车队身份同步徽标、选择器、拼车码栏与 state.currentCarpool。 */
+  function syncTenantIdentityUI(cp) {
+    const sel = $("carpool-switcher");
+    const badge = $("carpool-badge");
+    if (cp && Number(cp.id) > 0) {
+      const base = state.carpools.find((c) => Number(c.id) === Number(cp.id)) || {};
+      const resolved = Object.assign({}, base, cp, { id: Number(cp.id) });
+      state.currentCarpool = resolved;
+      const isOwner = Boolean(state.auth && state.auth.is_owner);
+      if (badge) badge.textContent = String(resolved.name || "") + (isOwner ? " · 主控" : " · 只读");
+      if (sel) {
+        const hasOption = Array.from(sel.options).some((o) => String(o.value) === String(resolved.id));
+        if (hasOption) sel.value = String(resolved.id);
+      }
+      renderCarpoolCodeBar(resolved);
+      return;
+    }
+    state.currentCarpool = null;
+    if (badge) badge.textContent = state.tenantUnconfirmed ? "车队未确认" : "";
+    const planBadge = $("plan-badge");
+    if (planBadge) {
+      planBadge.textContent = "";
+      planBadge.removeAttribute("title");
+      planBadge.classList.add("hidden");
+    }
+    const banner = $("unconfigured-banner");
+    if (banner) {
+      banner.textContent = "";
+      banner.classList.add("hidden");
+    }
+    const dist = $("team-distribution");
+    if (dist) {
+      U.clear(dist);
+      dist.classList.add("hidden");
+    }
+    if (sel) sel.value = "";
+    renderCarpoolCodeBar(null);
+  }
+
+  /** 唯一入口：按切换/核对/未确认状态同步所有租户级控件的可用性。 */
+  function syncTenantActionControls() {
+    const inFlight = Boolean(state.switchingCarpool || state.reconcilingTenant);
+    const blocked = isTenantBlocked();
+    const sel = $("carpool-switcher");
+    if (sel) sel.disabled = inFlight;
+    const refreshBtn = $("btn-refresh");
+    if (refreshBtn) refreshBtn.disabled = inFlight;
+    const manualBtn = $("btn-manual-official");
+    if (manualBtn) manualBtn.disabled = Boolean(blocked || !state.currentCarpool);
+    const poolFilter = $("pool-filter");
+    if (poolFilter) poolFilter.disabled = blocked;
+    document.querySelectorAll("#window-tabs .seg-btn, #display-mode-tabs .seg-btn, #card-density-tabs .seg-btn, #owner-tabs .tab-btn").forEach((b) => {
+      b.disabled = blocked;
+    });
+    for (const id of ["pool-cards", "member-cards"]) {
+      const node = $(id);
+      if (!node) continue;
+      if (inFlight) node.setAttribute("inert", "");
+      else node.removeAttribute("inert");
+    }
+    for (const id of ["tab-members", "tab-rules", "tab-pricing", "tab-telegram"]) {
+      const node = $(id);
+      if (!node) continue;
+      if (blocked) node.setAttribute("inert", "");
+      else node.removeAttribute("inert");
+    }
+  }
+
+  /** 进入租户未确认态：清空一切可能作用到未知车队的控件与数据。 */
+  function enterTenantUnconfirmed(message, { clearIdentity = true } = {}) {
+    state.carpoolGeneration += 1;
+    state.tenantUnconfirmed = true;
+    state.expandedMemberIds.clear();
+    invalidateDashboardCache();
+    invalidateCodeOperations();
+    state.tgFormHydratedCarpoolId = 0;
+    resetTelegramFormFields();
+    setTelegramFormDisabled(true);
+    closeModal();
+    if (clearIdentity) syncTenantIdentityUI(null);
+    clearDashboardCardsForRetry(message || "车队状态未确认，请点击「刷新」重试");
+    const staleDist = $("team-distribution");
+    if (staleDist) {
+      U.clear(staleDist);
+      staleDist.classList.add("hidden");
+    }
+    for (const id of ["members-tbody", "pool-settings-container", "matrix-tbody", "rules-tbody", "pricing-tbody", "alerts-tbody", "pricing-unconfigured"]) {
+      const node = $(id);
+      if (node) U.clear(node);
+    }
+    const uncBox = $("pricing-unconfigured");
+    if (uncBox) uncBox.classList.add("hidden");
+    syncTenantActionControls();
+  }
+
+  /** 统一的标签页/筛选加载错误处理：租户不匹配走核对，其余仅提示且保留本地缓存。 */
+  function handleScopedLoadError(err) {
+    if (!err || err.name === "AbortError") return;
+    if (err.code === "TENANT_MISMATCH") {
+      reconcileFromRefresh();
+      return;
+    }
+    U.toast("刷新失败: " + err.message);
   }
 
   function rotateFetchController() {
@@ -385,6 +518,8 @@
     }
     invalidateCodeOperations();
     state.switchingCarpool = false;
+    state.reconcilingTenant = false;
+    state.tenantUnconfirmed = false;
     state.rotatingCode = false;
     state.deletingCarpool = false;
     renderCarpoolCodeBar(null);
@@ -395,6 +530,7 @@
   }
 
   function showLogin() {
+    state.currentCarpool = null;
     resetToDashboardState();
     $("login-view").classList.remove("hidden");
     $("main-view").classList.add("hidden");
@@ -407,11 +543,21 @@
     const isOwner = Boolean(state.auth && state.auth.is_owner);
     $("owner-tabs").classList.toggle("hidden", !isOwner);
     $("carpool-switcher").classList.toggle("hidden", !isOwner);
-    $("carpool-badge").textContent = (state.currentCarpool ? state.currentCarpool.name : "") + (isOwner ? " · 主控" : " · 只读");
-    if (isOwner) {
-      await loadCarpools();
+    syncTenantIdentityUI(state.currentCarpool);
+    syncTenantActionControls();
+    try {
+      if (isOwner) {
+        await loadCarpools();
+      }
+      await loadDashboard();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (err && err.code === "TENANT_MISMATCH") {
+        await reconcileFromRefresh();
+        return;
+      }
+      enterTenantUnconfirmed("车队状态未确认，请点击「刷新」重试", { clearIdentity: true });
     }
-    await loadDashboard();
   }
 
   function bindEvents() {
@@ -465,11 +611,22 @@
     });
 
     $("btn-refresh").addEventListener("click", () => {
-      if (state.switchingCarpool) return;
-      refreshActiveTab();
+      if (state.switchingCarpool || state.reconcilingTenant) return;
+      if (state.tenantUnconfirmed) {
+        reconcileFromRefresh();
+        return;
+      }
+      refreshActiveTab().catch((err) => {
+        if (!err || err.name === "AbortError") return;
+        if (err.code === "TENANT_MISMATCH") {
+          reconcileFromRefresh();
+          return;
+        }
+        U.toast("刷新失败: " + err.message);
+      });
     });
     $("btn-manual-official").addEventListener("click", () => {
-      if (state.switchingCarpool) return;
+      if (isTenantBlocked() || !state.currentCarpool) return;
       openManualOfficialModal();
     });
     for (const id of ["btn-theme-toggle", "btn-login-theme-toggle"]) {
@@ -479,28 +636,28 @@
 
     document.querySelectorAll("#window-tabs .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (state.switchingCarpool) return;
+        if (isTenantBlocked()) return;
         document.querySelectorAll("#window-tabs .seg-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.windowKey = btn.dataset.window;
-        loadDashboard();
+        loadDashboard().catch(handleScopedLoadError);
       });
     });
 
     document.querySelectorAll("#display-mode-tabs .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (state.switchingCarpool) return;
+        if (isTenantBlocked()) return;
         document.querySelectorAll("#display-mode-tabs .seg-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.displayMode = btn.dataset.display;
-        loadDashboard();
+        loadDashboard().catch(handleScopedLoadError);
       });
     });
 
     const densityTabs = $("card-density-tabs");
     if (densityTabs) {
       densityTabs.addEventListener("click", (e) => {
-        if (state.switchingCarpool) return;
+        if (isTenantBlocked()) return;
         const cache = getUsableDashboardCache();
         if (!cache) return;
         const btn = e.target.closest("button[data-card-density]");
@@ -517,13 +674,14 @@
     const memberCardsBox = $("member-cards");
     if (memberCardsBox) {
       memberCardsBox.addEventListener("click", (e) => {
+        if (isTenantBlocked()) return;
         if (isInteractiveTarget(e.target)) return;
         const card = e.target.closest("[data-card-toggle]");
         if (!card) return;
         toggleMemberCardExpand(card.dataset.cardToggle);
       });
       memberCardsBox.addEventListener("keydown", (e) => {
-        if (state.switchingCarpool) return;
+        if (isTenantBlocked()) return;
         if (!getUsableDashboardCache()) return;
         if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
         if (isInteractiveTarget(e.target)) return;
@@ -535,27 +693,34 @@
     }
 
     $("pool-filter").addEventListener("change", (e) => {
-      if (state.switchingCarpool) return;
+      if (isTenantBlocked()) return;
       state.poolFilter = e.target.value;
-      loadDashboard();
+      loadDashboard().catch(handleScopedLoadError);
     });
 
     document.querySelectorAll("#owner-tabs .tab-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (state.switchingCarpool) return;
+        if (isTenantBlocked()) return;
         document.querySelectorAll("#owner-tabs .tab-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.activeTab = btn.dataset.tab;
         document.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
         $("tab-" + state.activeTab).classList.remove("hidden");
-        await refreshActiveTab();
+        try {
+          await refreshActiveTab();
+        } catch (err) {
+          handleScopedLoadError(err);
+        }
       });
     });
 
     $("carpool-switcher").addEventListener("change", async (e) => {
+      if (state.switchingCarpool || state.reconcilingTenant) return;
       const sel = e.target;
       const id = Number(sel.value);
       if (!id) return;
+      const opSeq = ++state.switchOpSeq;
+      const authGen = state.authGeneration;
       state.carpoolGeneration += 1;
       state.expandedMemberIds.clear();
       invalidateDashboardCache();
@@ -563,8 +728,6 @@
       state.rotatingCode = false;
       state.deletingCarpool = false;
       state.switchingCarpool = true;
-      const cardsDuringSwitch = $("member-cards");
-      if (cardsDuringSwitch) cardsDuringSwitch.setAttribute("inert", "");
       state.tgFormHydratedCarpoolId = 0;
       resetTelegramFormFields();
       setTelegramFormDisabled(true);
@@ -572,7 +735,6 @@
       rotateFetchController();
       const tok = currentTokens();
       closeModal();
-      sel.disabled = true;
       const clearPlanUI = () => {
         const planBadgeSw = $("plan-badge");
         if (planBadgeSw) {
@@ -585,37 +747,36 @@
         const presetBoxSw = $("plan-preset-chips");
         if (presetBoxSw) presetBoxSw.replaceChildren();
       };
-      const setControlsDisabled = (disabled) => {
-        for (const cid of ["btn-refresh", "btn-manual-official", "pool-filter"]) {
-          const el = $(cid);
-          if (el) el.disabled = disabled;
-        }
-        document.querySelectorAll("#window-tabs .seg-btn, #display-mode-tabs .seg-btn, #owner-tabs .tab-btn").forEach((b) => {
-          b.disabled = disabled;
-        });
-      };
       clearPlanUI();
-      setControlsDisabled(true);
+      clearDashboardCardsForRetry("正在确认车队状态…");
+      syncTenantActionControls();
+      let switchCommitted = false;
       try {
-        await scopedFetch("/api/owner/switch-carpool", { method: "POST", body: { carpool_id: id } }, tok);
-        if (isStaleToken(tok)) return;
-        await loadCarpools(tok);
-        if (isStaleToken(tok)) return;
-        await refreshActiveTab();
-        if (!isStaleToken(tok)) U.toast("已切换车队");
-      } catch (err) {
-        if (err && err.name === "AbortError") return;
-        U.toast("切换车队失败: " + err.message);
-      } finally {
-        sel.disabled = false;
-        setControlsDisabled(false);
+        try {
+          await scopedFetch("/api/owner/switch-carpool", { method: "POST", body: { carpool_id: id } }, tok);
+          if (!isStaleToken(tok)) switchCommitted = true;
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          U.toast("切换车队失败: " + err.message);
+          if (!isStaleToken(tok)) {
+            // 失败可能只是响应丢失：以下一律以服务端会话为准核对，绝不信任本地缓存的旧车队。
+            invalidateDashboardCache();
+            clearDashboardCardsForRetry("正在确认车队状态…");
+          }
+        }
         if (!isStaleToken(tok)) {
+          const ok = await reconcileAuthoritativeScope(tok, { switchCommitted });
+          if (ok && switchCommitted && !isStaleToken(tok)) U.toast("已切换车队");
+        }
+      } finally {
+        if (state.switchOpSeq === opSeq && state.authGeneration === authGen) {
           state.switchingCarpool = false;
+          state.reconcilingTenant = false;
           state.expandedMemberIds.clear();
-          const cardsAfterSwitch = $("member-cards");
-          if (cardsAfterSwitch) cardsAfterSwitch.removeAttribute("inert");
-          if (state.currentCarpool) sel.value = String(state.currentCarpool.id);
+          const selNow = $("carpool-switcher");
+          if (selNow) selNow.value = state.currentCarpool ? String(state.currentCarpool.id) : "";
           renderCarpoolCodeBar(state.currentCarpool);
+          syncTenantActionControls();
         }
       }
     });
@@ -636,43 +797,54 @@
       $("btn-apply-mute").addEventListener("click", applyTelegramMute);
     }
     $("btn-tg-test").addEventListener("click", async () => {
+      if (isTenantBlocked() || !state.currentCarpool) return;
       const tok = currentTokens();
       try { await scopedFetch("/api/admin/telegram/test", { method: "POST" }, tok); if (!isStaleToken(tok)) U.toast("测试消息已发送"); }
       catch (e) { if (e && e.name === "AbortError") return; U.toast("失败: " + e.message); }
     });
     $("btn-tg-digest").addEventListener("click", async () => {
+      if (isTenantBlocked() || !state.currentCarpool) return;
       const tok = currentTokens();
       try { await scopedFetch("/api/admin/telegram/digest", { method: "POST" }, tok); if (isStaleToken(tok)) return; U.toast("日报已发送"); await loadAlerts(tok); }
       catch (e) { if (e && e.name === "AbortError") return; U.toast("失败: " + e.message); }
     });
   }
 
-  async function refreshActiveTab() {
-    if (state.activeTab === "dashboard") return loadDashboard();
-    if (state.activeTab === "members") return loadMembersTab();
-    if (state.activeTab === "rules") return loadRulesTab();
-    if (state.activeTab === "pricing") return loadPricingTab();
-    if (state.activeTab === "telegram") return loadTelegramTab();
+  async function refreshActiveTab(tok = currentTokens()) {
+    if (state.activeTab === "dashboard") return loadDashboard(tok);
+    if (state.activeTab === "members") return loadMembersTab(tok);
+    if (state.activeTab === "rules") return loadRulesTab(tok);
+    if (state.activeTab === "pricing") return loadPricingTab(tok);
+    if (state.activeTab === "telegram") return loadTelegramTab(tok);
   }
 
   async function loadCarpools(tok = currentTokens()) {
     const data = await scopedFetch("/api/owner/carpools", {}, tok);
-    if (isStaleToken(tok)) return;
+    if (isStaleToken(tok)) return { matched: false, carpool: null, stale: true };
     state.carpools = data.carpools || [];
     const sel = $("carpool-switcher");
     U.clear(sel);
+    const rawCurrent = data.current_carpool_id;
+    const hasCurrent = rawCurrent !== null && rawCurrent !== undefined && rawCurrent !== "";
+    let matchedCp = null;
     for (const cp of state.carpools) {
       const opt = U.el("option", { value: cp.id, text: cp.name + " (" + cp.code_hint + ")" });
-      if (cp.id === data.current_carpool_id) {
+      if (hasCurrent && Number(cp.id) === Number(rawCurrent)) {
         opt.selected = true;
-        state.currentCarpool = cp;
+        matchedCp = cp;
       }
       sel.appendChild(opt);
     }
-    if (state.currentCarpool) {
-      $("carpool-badge").textContent = state.currentCarpool.name + " · 主控";
+    if (matchedCp) {
+      syncTenantIdentityUI(matchedCp);
+      return { matched: true, carpool: matchedCp };
     }
-    renderCarpoolCodeBar(state.currentCarpool);
+    syncTenantIdentityUI(null);
+    return { matched: false, carpool: null };
+  }
+
+  function makeTenantMismatchError(actualCarpool) {
+    return Object.assign(new Error("tenant scope mismatch"), { code: "TENANT_MISMATCH", actualCarpool });
   }
 
   async function loadDashboard(tok = currentTokens()) {
@@ -693,10 +865,13 @@
     if (seq !== state.dashboardFetchSeq) return;
     if (authGen !== state.authGeneration || carpoolGen !== state.carpoolGeneration) return;
     if (isStaleToken(tok)) return;
-    if (state.currentCarpool && data.carpool && Number(data.carpool.id) !== Number(state.currentCarpool.id)) {
-      return;
+    if (!data || !data.carpool || !(Number(data.carpool.id) > 0)) {
+      throw new Error("missing carpool identity");
     }
-    state.currentCarpool = data.carpool;
+    if (state.currentCarpool && Number(data.carpool.id) !== Number(state.currentCarpool.id)) {
+      throw makeTenantMismatchError(data.carpool);
+    }
+    syncTenantIdentityUI(data.carpool);
     state.lastDashboardCache = {
       authKey: currentAuthKey(),
       carpoolId: currentCarpoolId(),
@@ -705,6 +880,91 @@
       data,
     };
     renderDashboardData(data);
+  }
+
+  /**
+   * 以服务端会话为唯一事实来源核对当前租户，并加载对应页面。
+   * 仪表盘/成员接口返回的租户与本地不一致时最多重试一次，覆盖 split-read。
+   */
+  async function reconcileAuthoritativeScope(tok, { switchCommitted = false } = {}) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let cpRes = null;
+      try {
+        if (state.auth && state.auth.is_owner) {
+          cpRes = await loadCarpools(tok);
+          if (isStaleToken(tok)) return false;
+          if (!cpRes.matched && state.activeTab !== "dashboard" && state.activeTab !== "members") {
+            enterTenantUnconfirmed("车队状态未确认，请点击「刷新」重试", { clearIdentity: true });
+            return false;
+          }
+        } else {
+          const me = await scopedFetch("/api/auth/me", {}, tok);
+          if (isStaleToken(tok)) return false;
+          if (!me.authenticated) {
+            showLogin();
+            return false;
+          }
+          syncTenantIdentityUI(me.carpool);
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") return false;
+        enterTenantUnconfirmed("车队状态未确认，请点击「刷新」重试", { clearIdentity: true });
+        return false;
+      }
+
+      try {
+        await refreshActiveTab(tok);
+        if (isStaleToken(tok)) return false;
+        if (!state.currentCarpool || !(Number(state.currentCarpool.id) > 0)) {
+          throw new Error("missing carpool identity");
+        }
+        state.tenantUnconfirmed = false;
+        return true;
+      } catch (err) {
+        if (err && err.name === "AbortError") return false;
+        if (err && err.code === "TENANT_MISMATCH") {
+          if (attempt === 0) continue;
+          enterTenantUnconfirmed("车队状态未确认，请点击「刷新」重试", { clearIdentity: true });
+          return false;
+        }
+        if (switchCommitted && cpRes && cpRes.matched) {
+          enterTenantUnconfirmed("车队已切换，但看板加载失败，请点击「刷新」重试。", { clearIdentity: false });
+        } else {
+          enterTenantUnconfirmed("车队状态未确认，请点击「刷新」重试", { clearIdentity: true });
+        }
+        return false;
+      }
+    }
+    return false;
+  }
+
+  async function reconcileFromRefresh() {
+    if (state.switchingCarpool || state.reconcilingTenant) return;
+    const opSeq = ++state.switchOpSeq;
+    const authGen = state.authGeneration;
+    state.reconcilingTenant = true;
+    invalidateDashboardCache();
+    rotateFetchController();
+    const tok = currentTokens();
+    clearDashboardCardsForRetry("正在确认车队状态…");
+    syncTenantActionControls();
+    try {
+      await reconcileAuthoritativeScope(tok, { switchCommitted: false });
+    } catch (err) {
+      if (!err || err.name !== "AbortError") {
+        enterTenantUnconfirmed("车队状态未确认，请点击「刷新」重试", { clearIdentity: true });
+      }
+    } finally {
+      if (state.switchOpSeq === opSeq && state.authGeneration === authGen) {
+        state.switchingCarpool = false;
+        state.reconcilingTenant = false;
+        state.expandedMemberIds.clear();
+        const sel = $("carpool-switcher");
+        if (sel) sel.value = state.currentCarpool ? String(state.currentCarpool.id) : "";
+        renderCarpoolCodeBar(state.currentCarpool);
+        syncTenantActionControls();
+      }
+    }
   }
 
   function renderDashboardData(data) {
@@ -763,6 +1023,7 @@
     const poolBox = $("pool-cards");
     U.clear(poolBox);
     poolBox.className = pools.length === 1 ? "hero-grid is-single-pool" : "hero-grid";
+    if (!state.switchingCarpool) poolBox.removeAttribute("inert");
 
     for (const p of pools) {
       const displayPct = Math.max(0, Math.min(100, Number(state.displayMode === "remaining" ? p.remaining_pct : p.used_pct) || 0));
@@ -778,11 +1039,62 @@
       for (let i = 0; i < 20; i++) {
         cells.push(U.el("div", { class: "seg-cell" + (i < filledCells ? " is-filled " + fillTone : "") }));
       }
-      const subText = p.has_official_snapshot
+      const subTextBase = p.has_official_snapshot
         ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照"))
         : (isTodayCalibrated ? "周池实测 ÷ 7 推算" : "尚无官方快照");
+      const cycleResetAbs = p.cycle_reset_at ? U.fmtResetShort(p.cycle_reset_at) : "";
+      const cycleResetVerb = p.cycle_reset_reason === "official_refill" ? "跟随官方重置" : "手动归零";
+      const subText = (p.cycle_reset_at && cycleResetAbs)
+        ? (subTextBase + " · 已于 " + cycleResetAbs + " " + cycleResetVerb)
+        : subTextBase;
       const resetAbs = p.reset_time ? U.fmtResetShort(p.reset_time) : "";
       const resetText = p.reset_time ? U.fmtCountdown(p.reset_time) : "无快照";
+      const isOwner = Boolean(state.auth && state.auth.is_owner);
+      let cycleResetBtn = null;
+      if (isOwner && (p.window_key === "5h" || p.window_key === "7d")) {
+        const hasCycleReset = Boolean(p.cycle_reset_at);
+        if (hasCycleReset || p.has_official_snapshot) {
+          const renderedGen = state.carpoolGeneration;
+          const renderedAuthGen = state.authGeneration;
+          const renderedCarpoolId = state.currentCarpool ? state.currentCarpool.id : 0;
+          cycleResetBtn = U.el("button", {
+            type: "button",
+            class: "pill pill-action pool-reset-btn",
+            text: hasCycleReset ? "撤销归零" : "归零计数",
+            title: hasCycleReset ? "撤销归零，恢复官方自然周期" : "将本周期统计起点对齐到当前时刻",
+            onclick: async (ev) => {
+              if (
+                isTenantBlocked() ||
+                state.carpoolGeneration !== renderedGen ||
+                state.authGeneration !== renderedAuthGen ||
+                !state.currentCarpool ||
+                state.currentCarpool.id !== renderedCarpoolId
+              ) {
+                return;
+              }
+              const btn = ev && ev.currentTarget ? ev.currentTarget : null;
+              if (btn && btn.disabled) return;
+              const tok = currentTokens();
+              if (btn) btn.disabled = true;
+              try {
+                if (hasCycleReset) {
+                  await scopedFetch("/api/admin/pools/" + encodeURIComponent(p.pool) + "/reset-cycle?window=" + encodeURIComponent(p.window_key), { method: "DELETE" }, tok);
+                } else {
+                  await scopedFetch("/api/admin/pools/" + encodeURIComponent(p.pool) + "/reset-cycle", { method: "POST", body: { window: p.window_key } }, tok);
+                }
+                if (isStaleToken(tok)) return;
+                U.toast(hasCycleReset ? "已撤销归零" : "已归零本周期统计");
+                await loadDashboard();
+              } catch (err) {
+                if (err && err.name === "AbortError") return;
+                U.toast("失败: " + err.message);
+              } finally {
+                if (btn && btn.isConnected && !isStaleToken(tok)) btn.disabled = false;
+              }
+            },
+          });
+        }
+      }
 
       poolBox.appendChild(U.el("div", { class: "card pool-card" }, [
         U.el("div", { class: "card-head" }, [
@@ -791,7 +1103,10 @@
             U.el("span", { class: "pool-title", text: U.poolLabel(p.pool) }),
             U.el("span", { class: "pool-window", text: p.window_key }),
           ]),
-          U.el("span", { class: badgeCls, text: badgeText, title: subText }),
+          U.el("div", { class: "pool-head-right" }, [
+            U.el("span", { class: badgeCls, text: badgeText, title: subText }),
+            cycleResetBtn,
+          ]),
         ]),
         U.el("div", { class: "pool-hero-row" }, [
           U.el("div", { class: "pool-hero-main" }, [
@@ -1328,6 +1643,7 @@
   }
 
   function openManualOfficialModal() {
+    if (isTenantBlocked() || !state.currentCarpool) return;
     const bucket = U.el("select", {}, [
       U.el("option", { value: "gemini-5h", text: "Gemini 5h" }),
       U.el("option", { value: "gemini-weekly", text: "Gemini 7d (weekly)" }),
@@ -1336,30 +1652,50 @@
     ]);
     const pct = U.el("input", { type: "number", min: "0", max: "100", step: "0.1", value: "80", required: true });
     const reset = U.el("input", { type: "text", placeholder: "可选 ISO 时间，如 2026-12-26T12:00:00Z" });
+    const isOwner = Boolean(state.auth && state.auth.is_owner);
+    const resetCycleChk = isOwner
+      ? U.el("input", { type: "checkbox" })
+      : null;
     const modalTok = currentTokens();
+    const renderedCarpoolId = Number(state.currentCarpool.id);
+    const submitBtn = U.el("button", { type: "submit", class: "btn primary", text: "提交校准" });
     const form = U.el("form", {
       class: "stack",
       onsubmit: async (e) => {
         e.preventDefault();
+        if (
+          isTenantBlocked() ||
+          isStaleToken(modalTok) ||
+          !state.currentCarpool ||
+          Number(state.currentCarpool.id) !== renderedCarpoolId
+        ) {
+          return;
+        }
+        submitBtn.disabled = true;
         try {
+          const body = { bucket_id: bucket.value, remaining_pct: Number(pct.value), reset_time: reset.value.trim() };
+          if (resetCycleChk) body.reset_cycle = Boolean(resetCycleChk.checked);
           await scopedFetch("/api/official-quotas/manual", {
             method: "POST",
-            body: { bucket_id: bucket.value, remaining_pct: Number(pct.value), reset_time: reset.value.trim() },
+            body,
           }, modalTok);
           if (isStaleToken(modalTok)) return;
           closeModal();
           U.toast("已录入官方余量");
-          await loadDashboard();
+          await loadDashboard(modalTok);
         } catch (err) {
           if (err && err.name === "AbortError") return;
           U.toast("失败: " + err.message);
+        } finally {
+          if (submitBtn.isConnected && !isStaleToken(modalTok) && !isTenantBlocked()) submitBtn.disabled = false;
         }
       },
     }, [
       U.el("label", {}, ["配额桶", bucket]),
       U.el("label", {}, ["官方剩余百分比 (0–100)", pct]),
       U.el("label", {}, ["重置时间 (可选)", reset]),
-      U.el("button", { type: "submit", class: "btn primary", text: "提交校准" }),
+      resetCycleChk ? U.el("label", { class: "checkbox-row" }, [resetCycleChk, " 同时归零本周期个人统计（跟随官方重置）"]) : null,
+      submitBtn,
     ]);
     openModal("手动录入官方剩余百分比", form);
   }
@@ -1534,15 +1870,16 @@
     openModal(title, body);
   }
 
-  async function loadMembersTab() {
-    const tok = currentTokens();
+  async function loadMembersTab(tok = currentTokens()) {
     const s = await scopedFetch("/api/admin/settings", {}, tok);
     if (isStaleToken(tok)) return;
-    if (state.currentCarpool && s.carpool && Number(s.carpool.id) !== Number(state.currentCarpool.id)) {
-      return;
+    if (!s || !s.carpool || !(Number(s.carpool.id) > 0)) {
+      throw new Error("missing carpool identity");
     }
-    state.currentCarpool = s.carpool;
-    renderCarpoolCodeBar(state.currentCarpool);
+    if (state.currentCarpool && Number(s.carpool.id) !== Number(state.currentCarpool.id)) {
+      throw makeTenantMismatchError(s.carpool);
+    }
+    syncTenantIdentityUI(s.carpool);
     $("cp-name").value = s.carpool.name;
     const planInput = $("cp-plan-name");
     if (planInput) planInput.value = s.carpool.plan_name || "";
@@ -1621,7 +1958,7 @@
 
   async function saveCarpoolSettings(e) {
     e.preventDefault();
-    if (state.switchingCarpool) return;
+    if (isTenantBlocked() || !state.currentCarpool) return;
     const tok = currentTokens();
     try {
       await scopedFetch("/api/admin/settings", {
@@ -1641,6 +1978,7 @@
   }
 
   function openCreateCarpoolModal() {
+    if (isTenantBlocked()) return;
     const tok = currentTokens();
     const name = U.el("input", { required: true, placeholder: "新车队名称" });
     const seats = U.el("input", { type: "number", min: "0", value: "0" });
@@ -1705,6 +2043,7 @@
   }
 
   async function toggleCarpoolLock() {
+    if (isTenantBlocked() || !state.currentCarpool) return;
     const tok = currentTokens();
     const locked = !(state.currentCarpool && state.currentCarpool.locked);
     try {
@@ -1716,7 +2055,7 @@
   }
 
   async function deleteCurrentCarpool() {
-    if (!state.currentCarpool || isCodeBarBusy()) return;
+    if (isTenantBlocked() || !state.currentCarpool || isCodeBarBusy()) return;
     if (!confirm("确定永久删除车队「" + state.currentCarpool.name + "」？")) return;
     invalidateCodeOperations();
     state.deletingCarpool = true;
@@ -1744,6 +2083,7 @@
   }
 
   function openMemberModal(m) {
+    if (isTenantBlocked()) return;
     const isEdit = Boolean(m);
     const email = U.el("input", { value: isEdit ? m.email : "", disabled: isEdit, required: !isEdit });
     const name = U.el("input", { value: isEdit ? m.name : "", required: true });
@@ -1795,6 +2135,7 @@
   }
 
   async function openDevicesModal(m) {
+    if (isTenantBlocked()) return;
     const tok = currentTokens();
     const data = await scopedFetch("/api/admin/members/" + m.id + "/devices", {}, tok);
     if (isStaleToken(tok)) return;
@@ -1872,6 +2213,7 @@
   }
 
   async function openUsageAdjustModal(m) {
+    if (isTenantBlocked()) return;
     const tok = currentTokens();
     let data;
     try {
@@ -2063,8 +2405,7 @@
     openModal(m.name + " · 用量校准", U.el("div", { class: "stack" }, [form, listBox]));
   }
 
-  async function loadRulesTab() {
-    const tok = currentTokens();
+  async function loadRulesTab(tok = currentTokens()) {
     const [pData, mData, rData] = await Promise.all([
       scopedFetch("/api/admin/pools", {}, tok),
       scopedFetch("/api/admin/members", {}, tok),
@@ -2156,6 +2497,7 @@
   }
 
   function openRuleModal(r) {
+    if (isTenantBlocked()) return;
     const isEdit = Boolean(r);
     const name = U.el("input", { value: isEdit ? r.name : "", required: true });
     const memberSel = U.el("select", {}, [
@@ -2216,8 +2558,7 @@
     openModal(isEdit ? "编辑规则" : "新增限制规则", form);
   }
 
-  async function loadPricingTab() {
-    const tok = currentTokens();
+  async function loadPricingTab(tok = currentTokens()) {
     const [data, uncData] = await Promise.all([
       scopedFetch("/api/admin/pricing", {}, tok),
       scopedFetch("/api/admin/pricing/unconfigured", {}, tok),
@@ -2285,6 +2626,7 @@
   }
 
   function openPricingModal(p) {
+    if (isTenantBlocked()) return;
     const pat = U.el("input", { value: p ? p.model_pattern : "", required: true });
     const mt = U.el("select", {}, [
       U.el("option", { value: "prefix", text: "prefix（最长前缀）", selected: !p || p.match_type !== "exact" }),
@@ -2335,8 +2677,7 @@
     openModal(p ? "编辑模型定价" : "新增模型定价", form);
   }
 
-  async function loadTelegramTab() {
-    const tok = currentTokens();
+  async function loadTelegramTab(tok = currentTokens()) {
     const targetCarpoolId = Number((state.currentCarpool && state.currentCarpool.id) || 0);
     setTelegramFormDisabled(true);
     let data;
@@ -2377,6 +2718,7 @@
   }
 
   async function applyTelegramMute() {
+    if (isTenantBlocked() || !state.currentCarpool) return;
     const presetVal = ($("tg-mute-preset") ? $("tg-mute-preset").value : "");
     if (!presetVal) {
       U.toast("请先选择静音时长（30m / 2h / 12h / 24h / off）");
@@ -2401,7 +2743,7 @@
 
   async function saveTelegramConfig(e) {
     e.preventDefault();
-    if (state.switchingCarpool || !state.currentCarpool || state.tgFormHydratedCarpoolId !== state.currentCarpool.id) {
+    if (isTenantBlocked() || !state.currentCarpool || state.tgFormHydratedCarpoolId !== state.currentCarpool.id) {
       U.toast("Telegram 配置尚未加载完成，请稍后重试");
       return;
     }

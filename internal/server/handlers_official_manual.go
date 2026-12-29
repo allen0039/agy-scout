@@ -15,10 +15,15 @@ func (s *Server) handleManualOfficialQuota(w http.ResponseWriter, r *http.Reques
 		RemainingPct      *float64                      `json:"remaining_pct"`
 		RemainingFraction *float64                      `json:"remaining_fraction"`
 		ResetTime         string                        `json:"reset_time"`
+		ResetCycle        bool                          `json:"reset_cycle"`
 		Buckets           []scanner.OfficialQuotaRecord `json:"buckets"`
 	}
 	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
 		writeError(w, status, msg)
+		return
+	}
+	if req.ResetCycle && !auth.IsOwner {
+		writeError(w, http.StatusForbidden, "仅站长可重置本周期个人统计")
 		return
 	}
 
@@ -63,7 +68,9 @@ func (s *Server) handleManualOfficialQuota(w http.ResponseWriter, r *http.Reques
 		if !scanner.IsAllowedOfficialBucket(strings.TrimSpace(rec.BucketID)) {
 			continue
 		}
-		if err := s.store.UpsertQuotaSnapshot(auth.CarpoolID, rec, storage.QuotaSourceManual, reporterID); err != nil {
+		if _, err := s.store.UpsertQuotaSnapshotDetailedContext(r.Context(), auth.CarpoolID, rec, storage.QuotaSourceManual, reporterID, storage.QuotaSnapshotUpsertOptions{
+			ForceResetAnchor: req.ResetCycle && auth.IsOwner,
+		}); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}

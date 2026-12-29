@@ -12,9 +12,11 @@ import {
   formatConnectionBadge,
   formatHeartbeatLabel,
   formatPercent,
+  formatPoolCycleResetTag,
   formatPoolFootLine,
   formatRelativeTime,
   formatResetCountdown,
+  formatResetShort,
   formatSelfFocusTitle,
   formatTokensCompact,
   formatUsd,
@@ -2391,4 +2393,173 @@ test('Orca Worker 偏好写入失败后相同值可重试并落盘', async () =>
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('官方重置锚点 DTO 转发与 formatPoolFootLine 文案', async () => {
+  const { normalizeDashboardDTO } = await import('./api-client.ts')
+  const fixture = {
+    window: '7d',
+    pool_filter: 'gemini',
+    pools: [
+      {
+        pool: 'gemini',
+        window_key: '7d',
+        spent_usd: 10,
+        effective_cap_usd: 100,
+        reference_cap_usd: 100,
+        cap_source: 'reference',
+        used_pct: 10,
+        remaining_pct: 90,
+        has_official_snapshot: true,
+        official_remaining_pct: 90,
+        official_observed_at: '2026-12-29T08:15:00Z',
+        official_source: 'cli',
+        reset_time: '2026-12-31T10:38:00Z',
+        effective_cycle_start: '2026-12-29T08:15:00Z',
+        cycle_start_is_override: false,
+        cycle_reset_at: '2026-12-29T08:15:00Z',
+        cycle_reset_reason: 'official_refill'
+      }
+    ],
+    members: []
+  }
+  const norm = normalizeDashboardDTO(fixture, '7d', 'gemini') as Record<string, any>
+  const pool = norm.team.pools.gemini
+  assert.equal(pool.cycle_reset_at, '2026-12-29T08:15:00Z')
+  assert.equal(pool.cycle_reset_reason, 'official_refill')
+  assert.equal(pool.effective_cycle_start, '2026-12-29T08:15:00Z')
+  assert.equal(pool.cycle_start_is_override, false)
+
+  const refillLine = formatPoolFootLine(
+    {
+      pool: 'gemini',
+      label: 'Gemini 池',
+      cost_usd: 10,
+      cap_usd: 100,
+      usage_pct_of_cap: 10,
+      event_count: 1,
+      cap_5h_usd: 600,
+      cap_7d_usd: 2400,
+      official_available: true,
+      official_remaining_pct: 90,
+      official_used_pct: 10,
+      cycle_reset_at: '2026-12-29T08:15:00Z',
+      cycle_reset_reason: 'official_refill'
+    },
+    true,
+    10,
+    10,
+    100
+  )
+  assert.ok(refillLine.includes('已于'))
+  assert.ok(refillLine.includes('跟随重置'))
+
+  const manualLine = formatPoolFootLine(
+    {
+      pool: 'gemini',
+      label: 'Gemini 池',
+      cost_usd: 10,
+      cap_usd: 100,
+      usage_pct_of_cap: 10,
+      event_count: 1,
+      cap_5h_usd: 600,
+      cap_7d_usd: 2400,
+      official_available: true,
+      official_remaining_pct: 90,
+      official_used_pct: 10,
+      cycle_reset_at: '2026-12-29T08:30:00Z',
+      cycle_reset_reason: 'manual_reset'
+    },
+    true,
+    10,
+    10,
+    100
+  )
+  assert.ok(manualLine.includes('已于'))
+  assert.ok(manualLine.includes('手动归零'))
+})
+
+test('formatPoolCycleResetTag 与 all 视图 Claude 副条展示周期归零说明', async () => {
+  const { renderSharedPoolHero } = await import('./panel.ts')
+  const nowMs = Date.parse('2026-12-27T12:00:00Z')
+  const gemPool = {
+    pool: 'gemini',
+    label: 'Gemini 池',
+    cost_usd: 100,
+    cap_usd: 2400,
+    usage_pct_of_cap: 4.17,
+    event_count: 10,
+    cap_5h_usd: 600,
+    cap_7d_usd: 2400,
+    official_available: true,
+    official_remaining_pct: 70,
+    official_used_pct: 30,
+    official_reset_at: '2026-12-31T03:00:00Z'
+  }
+  const claudeBase = {
+    pool: 'claude_gpt',
+    label: 'Claude & GPT 池',
+    cost_usd: 20,
+    cap_usd: 50,
+    usage_pct_of_cap: 40,
+    event_count: 5,
+    cap_5h_usd: 25,
+    cap_7d_usd: 50,
+    official_available: true,
+    official_remaining_pct: 60,
+    official_used_pct: 40,
+    official_reset_at: '2027-01-02T00:00:00Z'
+  }
+
+  assert.equal(formatPoolCycleResetTag(undefined), '')
+  assert.equal(formatPoolCycleResetTag(claudeBase), '')
+  assert.equal(
+    formatPoolCycleResetTag({ ...claudeBase, cycle_reset_at: '2026-12-29T08:15:00Z', cycle_reset_reason: 'official_refill' }),
+    `已于 ${formatResetShort('2026-12-29T08:15:00Z')} 跟随重置`
+  )
+  assert.equal(
+    formatPoolCycleResetTag({ ...claudeBase, cycle_reset_at: '2026-12-29T08:30:00Z', cycle_reset_reason: 'manual_reset' }),
+    `已于 ${formatResetShort('2026-12-29T08:30:00Z')} 手动归零`
+  )
+  assert.equal(
+    formatPoolCycleResetTag({ ...claudeBase, cycle_start_is_override: true, effective_cycle_start: '2026-12-29T09:00:00Z' }),
+    `自 ${formatResetShort('2026-12-29T09:00:00Z')} 起算`
+  )
+
+  const refillTag = `已于 ${formatResetShort('2026-12-29T08:15:00Z')} 跟随重置`
+  const refillHtml = renderSharedPoolHero(
+    'all',
+    gemPool,
+    { ...claudeBase, cycle_reset_at: '2026-12-29T08:15:00Z', cycle_reset_reason: 'official_refill' },
+    4,
+    'remaining',
+    nowMs
+  )
+  assert.ok(refillHtml.includes('aq-subpool-row'))
+  assert.ok(refillHtml.includes(`title="${refillTag}"`))
+  assert.ok(refillHtml.includes(`>${refillTag}</span>`))
+  assert.ok(!refillHtml.includes('undefined'))
+
+  const manualTag = `已于 ${formatResetShort('2026-12-29T08:30:00Z')} 手动归零`
+  const manualHtml = renderSharedPoolHero(
+    'all',
+    gemPool,
+    { ...claudeBase, cycle_reset_at: '2026-12-29T08:30:00Z', cycle_reset_reason: 'manual_reset' },
+    4,
+    'remaining',
+    nowMs
+  )
+  assert.ok(manualHtml.includes(`title="${manualTag}"`))
+  assert.ok(manualHtml.includes(`>${manualTag}</span>`))
+
+  const geminiOnlyHtml = renderSharedPoolHero(
+    'gemini',
+    gemPool,
+    { ...claudeBase, cycle_reset_at: '2026-12-29T08:15:00Z', cycle_reset_reason: 'official_refill' },
+    4,
+    'remaining',
+    nowMs
+  )
+  assert.ok(!geminiOnlyHtml.includes('aq-subpool-row'))
+  assert.ok(!geminiOnlyHtml.includes(refillTag))
 })
