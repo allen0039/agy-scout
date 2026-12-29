@@ -2828,3 +2828,199 @@ test('combineCapSources、quota_source 映射与 mixed 状态展示对齐', asyn
   assert.equal(normDiff.pool_quotas.gemini.quota_source, 'static_reference')
   assert.equal(normDiff.team.pools.gemini.quota_source, 'static_reference')
 })
+
+test('hasCapMismatch 边界与置信度过滤矩阵严格防误报', async () => {
+  const { hasCapMismatch } = await import('./panel-state.ts')
+
+  // live / blended 触发边界：> 2.5 或 < 0.4
+  for (const conf of ['live', 'blended']) {
+    assert.equal(hasCapMismatch({ cap_confidence: conf, reference_cap_usd: 100, effective_cap_usd: 260 }), true, `${conf} 2.6x`)
+    assert.equal(hasCapMismatch({ cap_confidence: conf, reference_cap_usd: 100, effective_cap_usd: 250 }), false, `${conf} 2.5x`)
+    assert.equal(hasCapMismatch({ cap_confidence: conf, reference_cap_usd: 100, effective_cap_usd: 150 }), false, `${conf} 1.5x`)
+    assert.equal(hasCapMismatch({ cap_confidence: conf, reference_cap_usd: 100, effective_cap_usd: 40 }), false, `${conf} 0.4x`)
+    assert.equal(hasCapMismatch({ cap_confidence: conf, reference_cap_usd: 100, effective_cap_usd: 39 }), true, `${conf} 0.39x`)
+  }
+
+  // 非 live/blended 置信度一律排除
+  for (const conf of ['early', 'historical', 'reference', 'mixed', '']) {
+    assert.equal(hasCapMismatch({ cap_confidence: conf, reference_cap_usd: 100, effective_cap_usd: 500 }), false, `${conf} 5x excluded`)
+    assert.equal(hasCapMismatch({ cap_confidence: conf, reference_cap_usd: 100, effective_cap_usd: 10 }), false, `${conf} 0.1x excluded`)
+  }
+
+  // 0 / 负数 / NaN / undefined 排除
+  assert.equal(hasCapMismatch({ cap_confidence: 'live', reference_cap_usd: 0, effective_cap_usd: 500 }), false)
+  assert.equal(hasCapMismatch({ cap_confidence: 'live', reference_cap_usd: 100, effective_cap_usd: 0 }), false)
+  assert.equal(hasCapMismatch({ cap_confidence: 'live', reference_cap_usd: NaN, effective_cap_usd: 500 }), false)
+  assert.equal(hasCapMismatch({ cap_confidence: 'live', reference_cap_usd: 100, effective_cap_usd: NaN }), false)
+  assert.equal(hasCapMismatch(undefined), false)
+})
+
+test('formatPoolMetaSummary 输出紧凑双行摘要、置信度与来源映射并支持 omitReset 防重复', async () => {
+  const { formatCapConfidenceLabel, formatOfficialSourceLabel, formatPoolMetaSummary } = await import('./panel-state.ts')
+  assert.equal(formatCapConfidenceLabel('live'), '实时')
+  assert.equal(formatCapConfidenceLabel('blended'), '融合')
+  assert.equal(formatCapConfidenceLabel('early'), '早期样本')
+  assert.equal(formatCapConfidenceLabel('historical'), '沿用基线')
+  assert.equal(formatCapConfidenceLabel('reference'), '参考')
+  assert.equal(formatOfficialSourceLabel('cli'), 'CLI')
+  assert.equal(formatOfficialSourceLabel('manual'), '手填')
+  assert.equal(formatOfficialSourceLabel('tg'), 'TG')
+
+  const nowMs = Date.parse('2026-12-27T12:00:00Z')
+  const full = formatPoolMetaSummary(
+    {
+      pool: 'gemini',
+      label: 'Gemini 池',
+      spent_usd: 120,
+      cost_usd: 120,
+      cap_usd: 200,
+      reference_cap_usd: 200,
+      effective_cap_usd: 600,
+      cap_source: 'calibrated',
+      cap_confidence: 'live',
+      usage_pct_of_cap: 20,
+      event_count: 10,
+      cap_5h_usd: 100,
+      cap_7d_usd: 200,
+      official_available: true,
+      official_reset_at: '2026-12-31T03:00:00Z',
+      official_source: 'tg',
+      effective_cycle_start: '2026-12-25T02:00:00Z',
+      cycle_start_is_override: true
+    },
+    nowMs
+  )
+  assert.ok(full.line1.includes('已报 $120.00'))
+  assert.ok(full.line1.includes('参 $200'))
+  assert.ok(full.line1.includes('实测≈$600(实时)'))
+  assert.ok(full.line2.includes('起算'))
+  assert.ok(full.line2.includes('重置 '))
+  assert.ok(full.line2.includes('TG'))
+  assert.equal(full.mismatch, true)
+  assert.equal(full.mismatchLabel, '参考偏差')
+  assert.ok(full.full.includes('参考 $200.00'))
+  assert.ok(full.full.includes('实测 ≈ $600.00（实时）'))
+
+  // omitReset 防止主池顶部与底部重复时间戳
+  const noDup = formatPoolMetaSummary(
+    {
+      pool: 'gemini',
+      label: 'Gemini 池',
+      spent_usd: 120,
+      cost_usd: 120,
+      cap_usd: 200,
+      reference_cap_usd: 200,
+      effective_cap_usd: 250,
+      cap_source: 'calibrated',
+      cap_confidence: 'blended',
+      usage_pct_of_cap: 48,
+      event_count: 10,
+      cap_5h_usd: 100,
+      cap_7d_usd: 200,
+      official_available: true,
+      official_reset_at: '2026-12-31T03:00:00Z',
+      official_source: 'manual'
+    },
+    nowMs,
+    { omitReset: true }
+  )
+  assert.ok(!noDup.line2.includes('重置'))
+  assert.ok(noDup.line2.includes('手填'))
+  assert.ok(noDup.full.includes('重置 '))
+  assert.equal(noDup.mismatch, false)
+
+  // 缺失可选字段时优雅省略
+  const sparse = formatPoolMetaSummary(
+    {
+      pool: 'claude_gpt',
+      label: 'Claude',
+      cost_usd: 0,
+      cap_usd: 0,
+      usage_pct_of_cap: 0,
+      event_count: 0,
+      cap_5h_usd: 0,
+      cap_7d_usd: 0
+    },
+    nowMs
+  )
+  assert.equal(sparse.line1, '已报 $0.00')
+  assert.equal(sparse.line2, '')
+  assert.equal(sparse.mismatch, false)
+})
+
+test('renderMemberCard 在 all 模式保留独立 G/C 条并渲染参考行、已停用、校+$X 与 TG 徽章', async () => {
+  const { renderMemberCard, renderSharedPoolHero } = await import('./panel.ts')
+
+  const base = makeDualMember()
+  base.pool_quotas!.gemini.reference_cap_usd = 600
+  base.pool_quotas!.claude_gpt.reference_cap_usd = 12.5
+  base.enabled = true
+  base.tg_bound = true
+  base.manual_adjustment_usd = 20
+
+  const html7d = renderMemberCard(base, 'remaining', 'all', '7d')
+  assert.ok(html7d.includes('>G 实测<') && html7d.includes('>C 参考<'), '独立 G/C 条必须保留')
+  assert.ok(html7d.includes('参 G$600 · C$12.5'), `expected compact ref line in: ${html7d}`)
+  assert.ok(html7d.includes('aq-tag-calib') && html7d.includes('校+$20'), '应渲染紧凑校准徽章')
+  assert.ok(html7d.includes('校准 +$20.00'), 'title 应包含完整校准金额')
+  assert.ok(html7d.includes('aq-tag-tg') && html7d.includes('>TG<'), '应渲染 TG 徽章')
+  assert.ok(html7d.includes('已绑定 Telegram 个人通知'))
+  assert.ok(!html7d.includes('is-disabled'))
+
+  // 负校准与单池 ref=0 省略
+  const negAndZeroRef: MemberCard = {
+    ...base,
+    manual_adjustment_usd: -20,
+    pool_quotas: {
+      gemini: { ...base.pool_quotas!.gemini, reference_cap_usd: 600 },
+      claude_gpt: { ...base.pool_quotas!.claude_gpt, reference_cap_usd: 0 }
+    }
+  }
+  const htmlNeg = renderMemberCard(negAndZeroRef, 'remaining', 'all', '7d')
+  assert.ok(htmlNeg.includes('校-$20'))
+  assert.ok(htmlNeg.includes('参 G$600') && !htmlNeg.includes('C$0'))
+
+  // 30d / today 账单窗口不渲染参考行
+  const html30d = renderMemberCard(base, 'remaining', 'all', '30d')
+  assert.ok(!html30d.includes('aq-mc-ref-line'))
+  const htmlToday = renderMemberCard(base, 'remaining', 'all', 'today')
+  assert.ok(!htmlToday.includes('aq-mc-ref-line'))
+
+  // 已停用成员渲染已停用徽章与 is-disabled 且不渲染参考行
+  const disabledCard = renderMemberCard({ ...base, enabled: false }, 'remaining', 'all', '7d')
+  assert.ok(disabledCard.includes('is-disabled'))
+  assert.ok(disabledCard.includes('>已停用<'))
+  assert.ok(!disabledCard.includes('aq-mc-ref-line'))
+
+  // Hero 在偏差 >2.5x 时显示低噪琥珀色 参考偏差 徽章与双行元信息条
+  const heroMismatch = renderSharedPoolHero(
+    'gemini',
+    {
+      pool: 'gemini',
+      label: 'Gemini 池',
+      cost_usd: 100,
+      spent_usd: 100,
+      cap_usd: 100,
+      reference_cap_usd: 100,
+      effective_cap_usd: 300,
+      cap_source: 'calibrated',
+      cap_confidence: 'live',
+      usage_pct_of_cap: 33.3,
+      event_count: 10,
+      cap_5h_usd: 50,
+      cap_7d_usd: 100,
+      official_available: true,
+      official_remaining_pct: 66.7,
+      official_used_pct: 33.3,
+      official_reset_at: '2026-12-31T03:00:00Z',
+      official_source: 'cli'
+    },
+    undefined,
+    4,
+    'remaining',
+    Date.parse('2026-12-27T12:00:00Z')
+  )
+  assert.ok(heroMismatch.includes('aq-hero-meta-strip'))
+  assert.ok(heroMismatch.includes('aq-mismatch-pill') && heroMismatch.includes('参考偏差'))
+  assert.ok(heroMismatch.includes('偏差超过 2.5 倍'))
+})

@@ -2780,3 +2780,120 @@ test('combineCapSources、quota_source 映射与 mixed 展示文案对齐', asyn
   assert.equal(normDiff.pool_quotas.gemini.quota_source, 'static_reference');
   assert.equal(normDiff.team.pools.gemini.quota_source, 'static_reference');
 });
+
+test('Phase 3 DTO 透传 enabled / tg_bound / manual_adjustment_usd / per-pool reference_cap_usd 及卡片徽章与偏差提示', async () => {
+  const { normalizeDashboardDTO } = await import('../src/collector.mjs');
+  const fixture = {
+    window: '7d',
+    pool_filter: 'all',
+    pools: [
+      {
+        pool: 'gemini',
+        window_key: '7d',
+        reference_cap_usd: 2400,
+        effective_cap_usd: 1200,
+        cap_source: 'calibrated',
+        cap_confidence: 'live',
+        spent_usd: 300,
+        used_pct: 25,
+        remaining_pct: 75,
+        has_official_snapshot: true,
+        official_source: 'tg',
+      },
+      {
+        pool: 'claude_gpt',
+        window_key: '7d',
+        reference_cap_usd: 50,
+        effective_cap_usd: 50,
+        cap_source: 'reference',
+        cap_confidence: 'reference',
+        spent_usd: 10,
+        used_pct: 20,
+        remaining_pct: 80,
+        has_official_snapshot: false,
+      },
+    ],
+    members: [
+      {
+        member: { id: 1, name: 'Alice', email: 'a@example.com', enabled: true, share_weight: 1, tg_user_id: '123456' },
+        manual_adjustment_usd: 20.5,
+        quotas: [
+          { pool: 'gemini', window_key: '7d', quota_pct: 25, cap_usd: 300, spent_usd: 75, used_pct: 25, status: 'ok' },
+          { pool: 'claude_gpt', window_key: '7d', quota_pct: 25, cap_usd: 12.5, spent_usd: 2.5, used_pct: 20, status: 'ok' },
+        ],
+      },
+      {
+        member: { id: 2, name: 'Bob', email: 'b@example.com', enabled: false, share_weight: 1 },
+        tg_bound: true,
+        manual_adjustment_usd: -15,
+        quotas: [
+          { pool: 'gemini', window_key: '7d', quota_pct: 0, cap_usd: 0, spent_usd: 5, used_pct: 0, status: 'ok' },
+          { pool: 'claude_gpt', window_key: '7d', quota_pct: 0, cap_usd: 0, spent_usd: 0, used_pct: 0, status: 'ok' },
+        ],
+      },
+      {
+        member: { id: 3, name: 'Legacy', email: 'c@example.com', share_weight: 1 },
+        manual_adjustment_usd: Number.NaN,
+        quotas: [
+          { pool: 'gemini', window_key: '7d', quota_pct: 25, cap_usd: 300, spent_usd: 0, used_pct: 0, status: 'ok' },
+        ],
+      },
+    ],
+  };
+
+  const norm = normalizeDashboardDTO(fixture, '7d', 'all');
+  const alice = norm.members[0];
+  const bob = norm.members[1];
+  const legacy = norm.members[2];
+
+  assert.equal(alice.enabled, true);
+  assert.equal(alice.tg_bound, true);
+  assert.equal(alice.manual_adjustment_usd, 20.5);
+  assert.equal(alice.pool_quotas.gemini.reference_cap_usd, 600);
+  assert.equal(alice.pool_quotas.claude_gpt.reference_cap_usd, 12.5);
+
+  assert.equal(bob.enabled, false);
+  assert.equal(bob.tg_bound, true);
+  assert.equal(bob.manual_adjustment_usd, -15);
+  assert.equal(bob.pool_quotas.gemini.reference_cap_usd, 0);
+
+  assert.equal(legacy.enabled, true, 'strictly undefined enabled defaults to true for legacy mocks');
+  assert.equal(legacy.tg_bound, false);
+  assert.equal(legacy.manual_adjustment_usd, 0);
+
+  // 加载 Magpie 页面脚本验证徽章、参考行与 hasCapMismatch
+  const appSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page/app.js'),
+    'utf8',
+  );
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Buffer,
+    TextDecoder,
+    globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+
+  assert.equal(helpers.hasCapMismatch({ cap_confidence: 'live', reference_cap_usd: 100, effective_cap_usd: 260 }), true);
+  assert.equal(helpers.hasCapMismatch({ cap_confidence: 'early', reference_cap_usd: 100, effective_cap_usd: 500 }), false);
+  assert.equal(helpers.formatOfficialSourceLabel('tg'), 'TG');
+
+  const aliceCard = helpers.renderMemberCard(alice, 'remaining', 'all', '7d');
+  assert.ok(aliceCard.includes('参考 G $600 · C $12.50'), `got: ${aliceCard}`);
+  assert.ok(aliceCard.includes('校准 +$20.50'));
+  assert.ok(aliceCard.includes('badge-tg') && aliceCard.includes('>TG<'));
+
+  const bobCard = helpers.renderMemberCard(bob, 'remaining', 'all', '7d');
+  assert.ok(bobCard.includes('is-disabled'));
+  assert.ok(bobCard.includes('>已停用<'));
+  assert.ok(bobCard.includes('校准 -$15.00'));
+  assert.ok(!bobCard.includes('mc-ref-line'));
+});

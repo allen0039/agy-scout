@@ -135,6 +135,94 @@
     return "参考容量";
   }
 
+  const CAP_MISMATCH_TOOLTIP = "当前实测池容与预设参考上限偏差超过 2.5 倍，建议检查是否存在未上报设备或调整池参考上限";
+
+  function formatCapConfidenceLabel(conf) {
+    const c = String(conf || "").trim().toLowerCase();
+    if (c === "live") return "实时";
+    if (c === "blended") return "融合";
+    if (c === "early") return "早期样本";
+    if (c === "historical") return "沿用基线";
+    if (c === "reference") return "参考";
+    return "";
+  }
+
+  function formatOfficialSourceLabel(src) {
+    const s = String(src || "").trim().toLowerCase();
+    if (s === "cli" || s === "official_agy_usage") return "CLI";
+    if (s === "manual" || s === "manual_official") return "手填";
+    if (s === "tg") return "TG";
+    return "";
+  }
+
+  function hasCapMismatch(pool) {
+    const conf = String((pool && pool.cap_confidence) || "");
+    if (conf !== "live" && conf !== "blended") return false;
+    const ref = Number((pool && pool.reference_cap_usd) || 0);
+    const eff = Number((pool && pool.effective_cap_usd) || 0);
+    if (!Number.isFinite(ref) || !Number.isFinite(eff) || ref <= 0 || eff <= 0) return false;
+    const ratio = eff / ref;
+    return ratio > 2.5 || ratio < 0.4;
+  }
+
+  function fmtUsdRef(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n <= 0) return "$0";
+    if (Math.abs(n - Math.round(n)) < 0.005) return "$" + Math.round(n);
+    return "$" + n.toFixed(2);
+  }
+
+  function buildPoolMetaStrip(p, isLedger, resetAbs) {
+    const parts = [];
+    if (isLedger) {
+      if (p.cycle_reset_at) {
+        const cr = U.fmtResetShort(p.cycle_reset_at);
+        if (cr) parts.push("已于 " + cr + (p.cycle_reset_reason === "official_refill" ? " 跟随重置" : " 手动归零"));
+      }
+      if (!parts.length) return null;
+      return U.el("div", { class: "pool-meta-strip" }, [
+        U.el("span", { class: "pool-meta-text", text: parts.join(" · ") }),
+      ]);
+    }
+
+    const spent = Number(p.spent_usd || 0);
+    const refCap = Number(p.reference_cap_usd || 0);
+    const effCap = Number(p.effective_cap_usd || 0);
+    const isCal = p.cap_source === "calibrated";
+    const isEst = p.cap_source === "estimated";
+    const confLabel = formatCapConfidenceLabel(p.cap_confidence);
+    parts.push("已报 " + U.fmtUSD(spent));
+    if (Number.isFinite(refCap) && refCap > 0) {
+      parts.push("参考 " + fmtUsdRef(refCap));
+    }
+    if ((isCal || isEst) && Number.isFinite(effCap) && effCap > 0) {
+      const capVerb = isCal ? "实测" : (p.cap_confidence === "historical" ? "沿用" : "推算");
+      parts.push(capVerb + " ≈ " + fmtUsdRef(effCap) + (confLabel ? ("（" + confLabel + "）") : ""));
+    }
+    if (p.cycle_start_is_override && p.effective_cycle_start) {
+      const cs = U.fmtResetShort(p.effective_cycle_start);
+      if (cs) parts.push("自 " + cs + " 起算");
+    }
+    const srcLabel = formatOfficialSourceLabel(p.official_source);
+    const fullParts = parts.slice();
+    if (resetAbs) fullParts.push("重置 " + resetAbs);
+    if (srcLabel) {
+      parts.push(srcLabel);
+      fullParts.push(srcLabel);
+    }
+    const mismatch = hasCapMismatch(p);
+    return U.el("div", { class: "pool-meta-strip" }, [
+      U.el("span", { class: "pool-meta-text", text: parts.join(" · "), title: fullParts.join(" · ") }),
+      mismatch
+        ? U.el("span", {
+            class: "pill warn pool-mismatch-pill",
+            text: "参考额偏差较大",
+            title: CAP_MISMATCH_TOOLTIP,
+          })
+        : null,
+    ]);
+  }
+
   function fmtMemberShareVal(v) {
     const num = Number(v);
     if (!Number.isFinite(num) || num < 0) return "自动";
@@ -1213,6 +1301,7 @@
                 resetAbs ? U.el("span", { class: "pool-stat-sub", text: resetAbs }) : null,
               ]),
             ]),
+        buildPoolMetaStrip(p, isLedger, resetAbs),
       ]));
     }
 
@@ -1485,10 +1574,13 @@
 
       const hbStatus = me.heartbeat_status || (me.online ? "online" : (m.last_heartbeat_at ? "offline_warn" : "never"));
       const hbTitleMap = { online: "在线（10m 内有心跳）", recent: "近期在线（60m 内）", offline_warn: "离线超过 1 小时", never: "从未上报心跳" };
-      const calibChip = Math.abs(Number(me.manual_adjustment_usd || 0)) >= 0.005
+      const isEnabled = m.enabled === undefined ? true : Boolean(m.enabled);
+      const isTgBound = Boolean(me.tg_bound || String((m && m.tg_user_id) || me.tg_user_id || "").trim());
+      const adjUsd = Number(me.manual_adjustment_usd || 0);
+      const calibChip = Number.isFinite(adjUsd) && Math.abs(adjUsd) >= 0.005
         ? U.el("span", {
             class: "pill indigo",
-            text: "含校准 " + (Number(me.manual_adjustment_usd) >= 0 ? "+" : "-") + U.fmtUSD(Math.abs(Number(me.manual_adjustment_usd))),
+            text: "校准 " + (adjUsd >= 0 ? "+" : "-") + U.fmtUSD(Math.abs(adjUsd)),
             title: "当前窗口包含站长手动校准金额，切换周期后自动过期",
           })
         : null;
@@ -1507,11 +1599,13 @@
         U.el("span", { class: "status-dot " + hbStatus, title: hbTitleMap[hbStatus] || hbStatus }),
         U.el("span", { class: "mcard-name", text: m.name }),
       ];
+      if (!isEnabled) titleChips.push(U.el("span", { class: "pill pill-disabled", text: "已停用" }));
       if (me.is_self) titleChips.push(U.el("span", { class: "pill indigo", text: "我" }));
       if (m.role === "admin" || m.role === "captain") titleChips.push(U.el("span", { class: "pill", text: "管理员" }));
       const matchMap = { matched: ["已匹配", "pill ok"], mismatched: ["未匹配", "pill warn"], unidentified: ["未校验", "pill"] };
       const matchInfo = matchMap[m.account_match_status] || null;
       if (matchInfo) titleChips.push(U.el("span", { class: matchInfo[1], text: matchInfo[0] }));
+      if (isTgBound) titleChips.push(U.el("span", { class: "pill pill-tg", text: "TG", title: "已绑定 Telegram 个人通知" }));
       titleChips.push(U.el("span", { class: "pill", text: (m.device_count || 0) + " 台" }));
       if (calibChip) titleChips.push(calibChip);
       if (adjustBtn) titleChips.push(adjustBtn);
@@ -1603,6 +1697,28 @@
         ]),
       ]);
 
+      let refLineNode = null;
+      if (viewPoolFilter === "all" && !isLedger && isEnabled) {
+        const refParts = [];
+        for (const [pk, letter] of [["gemini", "G"], ["claude_gpt", "C"]]) {
+          const pm = poolMetaFor(pk);
+          const pq = quotas.find((q) => q.pool === pk);
+          const poolRef = pm ? Number(pm.reference_cap_usd || 0) : 0;
+          const qPct = pq ? Number(pq.quota_pct || 0) : 0;
+          const mRef = poolRef > 0 && qPct > 0 ? poolRef * (qPct / 100) : 0;
+          if (Number.isFinite(mRef) && mRef > 0) {
+            refParts.push(letter + " " + fmtUsdRef(mRef));
+          }
+        }
+        if (refParts.length > 0) {
+          refLineNode = U.el("div", {
+            class: "mcard-ref-line",
+            text: "参考 " + refParts.join(" · "),
+            title: "各池参考额上限（按成员当前份额计算）",
+          });
+        }
+      }
+
       const cardChildren = [
         U.el("div", { class: "mcard-head" }, [
           U.el("div", { class: "mcard-head-left" }, [
@@ -1614,6 +1730,7 @@
             U.el("span", { class: verdictCls, text: verdictText }),
           ]),
         ]),
+        refLineNode,
         U.el("div", { class: "mcard-bars" }, barRows),
         modelNode,
         tokenNode,
@@ -1623,7 +1740,7 @@
       return U.el("article", {
         id: "member-card-" + m.id,
         "data-member-card-id": memberId,
-        class: "card member-aurora-card mc-detail is-" + cardSeverity + (me.is_self ? " is-self" : ""),
+        class: "card member-aurora-card mc-detail is-" + cardSeverity + (me.is_self ? " is-self" : "") + (!isEnabled ? " is-disabled" : ""),
       }, cardChildren);
     }
     if (onlyCardId !== null) {

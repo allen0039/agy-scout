@@ -135,6 +135,63 @@
     return '参考容量';
   }
 
+  const CAP_MISMATCH_TOOLTIP = '当前实测池容与预设参考上限偏差超过 2.5 倍，建议检查是否存在未上报设备或调整池参考上限';
+
+  function formatCapConfidenceLabel(conf) {
+    const c = String(conf || '').trim().toLowerCase();
+    if (c === 'live') return '实时';
+    if (c === 'blended') return '融合';
+    if (c === 'early') return '早期样本';
+    if (c === 'historical') return '沿用基线';
+    if (c === 'reference') return '参考';
+    return '';
+  }
+
+  function formatOfficialSourceLabel(src) {
+    const s = String(src || '').trim().toLowerCase();
+    if (s === 'cli' || s === 'official_agy_usage') return 'CLI';
+    if (s === 'manual' || s === 'manual_official') return '手填';
+    if (s === 'tg') return 'TG';
+    return '';
+  }
+
+  function hasCapMismatch(pool) {
+    const conf = String(pool?.cap_confidence || '');
+    if (conf !== 'live' && conf !== 'blended') return false;
+    const ref = Number(pool?.reference_cap_usd || 0);
+    const eff = Number(pool?.effective_cap_usd || 0);
+    if (!Number.isFinite(ref) || !Number.isFinite(eff) || ref <= 0 || eff <= 0) return false;
+    const ratio = eff / ref;
+    return ratio > 2.5 || ratio < 0.4;
+  }
+
+  function fmtUsdRef(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n <= 0) return '$0';
+    if (Math.abs(n - Math.round(n)) < 0.005) return `$${Math.round(n)}`;
+    return `$${n.toFixed(2)}`;
+  }
+
+  function updatePoolMetaElement(metaEl, poolData) {
+    if (!metaEl) return;
+    const metaText = formatPoolMetaSummary(poolData);
+    metaEl.textContent = metaText;
+    metaEl.title = metaText;
+    if (
+      hasCapMismatch(poolData) &&
+      typeof document !== 'undefined' &&
+      typeof document.createElement === 'function' &&
+      typeof metaEl.appendChild === 'function'
+    ) {
+      const badge = document.createElement('span');
+      badge.className = 'badge badge-warn pool-mismatch-badge';
+      badge.textContent = '参考额偏差较大';
+      badge.title = CAP_MISMATCH_TOOLTIP;
+      metaEl.appendChild(document.createTextNode(' '));
+      metaEl.appendChild(badge);
+    }
+  }
+
   /** 仅预警冒泡：保留 warn / critical 规则，隐藏全部 ok 规则。 */
   function filterAlertRules(rawRules) {
     const list = Array.isArray(rawRules) ? rawRules : [];
@@ -1299,8 +1356,29 @@
             .join('')
         : '<span class="card-subtitle">当前窗口暂无调用记录</span>';
 
+    const isEnabled = m?.enabled === undefined ? true : Boolean(m.enabled);
+    const isTgBound = Boolean(m?.tg_bound || String(m?.member?.tg_user_id ?? m?.tg_user_id ?? '').trim());
+    const adjUsd = Number(m?.manual_adjustment_usd || 0);
+    const disabledBadge = !isEnabled ? '<span class="badge badge-neutral">已停用</span>' : '';
+    const tgBadge = isTgBound ? '<span class="badge badge-tg" title="已绑定 Telegram 个人通知">TG</span>' : '';
+    const calibBadge =
+      Number.isFinite(adjUsd) && Math.abs(adjUsd) >= 0.005
+        ? `<span class="badge badge-neutral num" title="当前窗口包含站长手动校准金额，切换周期后自动过期">校准 ${adjUsd >= 0 ? '+' : '-'}${escapeHTML(fmtUSD(Math.abs(adjUsd)))}</span>`
+        : '';
     const roleBadge = m.role === 'captain' || m.role === 'admin' ? '<span class="badge badge-gemini">管理员</span>' : '';
     const selfBadge = m.is_self ? '<span class="badge badge-ok">我</span>' : '';
+
+    let refLineHTML = '';
+    if (activePool === 'all' && !isLedger && isEnabled && dualPools) {
+      const refParts = [];
+      const gRef = Number(dualPools.gemini?.reference_cap_usd || 0);
+      const cRef = Number(dualPools.claude_gpt?.reference_cap_usd || 0);
+      if (Number.isFinite(gRef) && gRef > 0) refParts.push(`G ${fmtUsdRef(gRef)}`);
+      if (Number.isFinite(cRef) && cRef > 0) refParts.push(`C ${fmtUsdRef(cRef)}`);
+      if (refParts.length > 0) {
+        refLineHTML = `<div class="mc-ref-line num" title="各池参考额上限（按成员当前份额计算）">参考 ${escapeHTML(refParts.join(' · '))}</div>`;
+      }
+    }
 
     const rows = [];
     if (isLedger) {
@@ -1338,15 +1416,18 @@
           : `<div class="member-cap num">参考均摊 ${fmtUSD(dm.effectiveCapUsd)}</div>`;
 
     return `
-    <article id="member-card-${escapeHTML(memberKey)}" data-member-card-id="${escapeHTML(memberKey)}" class="card member-card mc-detail ${cardTone}${m.is_self ? ' is-self' : ''}">
+    <article id="member-card-${escapeHTML(memberKey)}" data-member-card-id="${escapeHTML(memberKey)}" class="card member-card mc-detail ${cardTone}${m.is_self ? ' is-self' : ''}${!isEnabled ? ' is-disabled' : ''}">
       <div class="member-top">
         <div class="member-ident">
           <div class="member-name-row">
             <span class="member-name">${escapeHTML(m.name)}</span>
+            ${disabledBadge}
             ${selfBadge}
             ${roleBadge}
             ${renderHeartbeatBadge(m.heartbeat_status, m.last_heartbeat_at)}
             ${renderMemberMatchBadge(m)}
+            ${tgBadge}
+            ${calibBadge}
             ${verdictHTML}
           </div>
           <div class="member-email-line">
@@ -1362,6 +1443,7 @@
         </div>
       </div>
 
+      ${refLineHTML}
       <div class="mc-rows">${rows.join('')}</div>
 
       <div class="token-strip">
@@ -1401,18 +1483,29 @@
     const hasDynamicCap = isCalibrated || isEstimated;
     const refCap = p.reference_cap_usd ?? p.cap_usd;
     const effCap = p.implied_pool_usd && Number(p.implied_pool_usd) > 0 ? p.implied_pool_usd : p.effective_cap_usd;
+    const confLabel = formatCapConfidenceLabel(capConfidence);
     let impliedTxt = '待用量推算';
     if (isToday && !hasOfficial) {
       impliedTxt = hasDynamicCap
         ? `周池${isCalibrated ? '实测' : capConfidence === 'historical' ? '历史基线' : '推算'} ÷ 7 (${fmtUSD(effCap)})`
         : '静态参考';
     } else if (isCalibrated && effCap && Number(effCap) > 0) {
-      impliedTxt = `实测 ≈ ${fmtUSD(effCap)}${samplePct > 0 ? `（样本 ${samplePct.toFixed(1)}%）` : ''}`;
+      if (confLabel && samplePct > 0) {
+        impliedTxt = `实测 ≈ ${fmtUSD(effCap)}（${confLabel} · 样本 ${samplePct.toFixed(1)}%）`;
+      } else if (confLabel) {
+        impliedTxt = `实测 ≈ ${fmtUSD(effCap)}（${confLabel}）`;
+      } else if (samplePct > 0) {
+        impliedTxt = `实测 ≈ ${fmtUSD(effCap)}（样本 ${samplePct.toFixed(1)}%）`;
+      } else {
+        impliedTxt = `实测 ≈ ${fmtUSD(effCap)}`;
+      }
     } else if (isEstimated && effCap && Number(effCap) > 0) {
       if (capConfidence === 'historical') {
         impliedTxt = `沿用上周期 ≈ ${fmtUSD(effCap)}`;
+      } else if (samplePct > 0) {
+        impliedTxt = `推算 ≈ ${fmtUSD(effCap)}（样本 ${samplePct.toFixed(1)}%）${confLabel ? ` · ${confLabel}` : ''}`;
       } else {
-        impliedTxt = `推算 ≈ ${fmtUSD(effCap)}${samplePct > 0 ? `（样本 ${samplePct.toFixed(1)}%）` : ''}`;
+        impliedTxt = `推算 ≈ ${fmtUSD(effCap)}${confLabel ? `（${confLabel}）` : ''}`;
       }
     }
     const cycleStartTxt =
@@ -1430,11 +1523,14 @@
     if (isToday && !hasOfficial) {
       return `今日累计 ${fmtUSD(p.cost_usd)} · 自然日账单（不随周重置清零）${cycleResetTxt}`;
     }
-    const srcTxt = hasOfficial ? (p.quota_source === 'manual_official' ? ' · 手填' : ' · CLI') : '';
+    const srcRaw = p.official_source || p.source || (hasOfficial ? p.quota_source : '');
+    const srcLabel = hasOfficial || p.official_source || p.source ? formatOfficialSourceLabel(srcRaw) : '';
+    const srcTxt = srcLabel ? ` · ${srcLabel}` : '';
     let resetTxt = '';
-    if (hasOfficial && p.official_reset_at) {
-      const cd = fmtResetCountdown(p.official_reset_at, nowMs);
-      const abs = fmtResetShort(p.official_reset_at);
+    const resetIso = p.official_reset_at || p.reset_time || '';
+    if (hasOfficial && resetIso) {
+      const cd = fmtResetCountdown(resetIso, nowMs);
+      const abs = fmtResetShort(resetIso);
       if (cd && abs) {
         resetTxt = ` · ${cd} (${abs})`;
       } else if (abs) {
@@ -1592,9 +1688,7 @@
 
       const poolMetaEl = byId(metaId);
       if (poolMetaEl) {
-        const metaText = formatPoolMetaSummary(poolData);
-        poolMetaEl.textContent = metaText;
-        poolMetaEl.title = metaText;
+        updatePoolMetaElement(poolMetaEl, poolData);
       }
     };
 
@@ -2307,9 +2401,7 @@
       if (!poolData) return;
       const metaEl = byId(metaId);
       if (!metaEl) return;
-      const metaText = formatPoolMetaSummary(poolData);
-      metaEl.textContent = metaText;
-      metaEl.title = metaText;
+      updatePoolMetaElement(metaEl, poolData);
     };
     updateOne(pools.gemini, 'pool-gemini-meta');
     updateOne(pools.claude_gpt, 'pool-claude-meta');
@@ -2395,6 +2487,9 @@
     renderStatus,
     fmtResetCountdown,
     formatPoolMetaSummary,
+    formatCapConfidenceLabel,
+    formatOfficialSourceLabel,
+    hasCapMismatch,
     isValidTelegramDeepLink,
     fetchJsonWithTimeout,
     bindTelegramEvents,

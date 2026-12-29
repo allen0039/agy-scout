@@ -969,6 +969,13 @@ button, input, select {
   color: var(--aq-muted-fg);
 }
 
+.aq-mini-pill.tone-warn,
+.aq-mismatch-pill {
+  background: var(--aq-warn-soft);
+  color: var(--aq-warn-text);
+  border-color: transparent;
+}
+
 .aq-hero-reset {
   font-size: 11px;
   color: var(--aq-muted-fg);
@@ -1088,6 +1095,26 @@ button, input, select {
   line-height: 1.4;
   min-width: 0;
   max-width: 100%;
+}
+
+.aq-hero-meta-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--aq-border);
+  font-size: 10.5px;
+  color: var(--aq-muted-fg);
+  font-family: var(--aq-mono);
+  line-height: 1.35;
+  min-width: 0;
+}
+
+.aq-hero-meta-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 /* Claude 独立紧凑副条 */
@@ -1387,6 +1414,10 @@ button, input, select {
   border-bottom-color: var(--aq-border-strong);
 }
 
+.aq-member-card.is-disabled {
+  opacity: 0.78;
+}
+
 .aq-member-top {
   display: flex;
   align-items: center;
@@ -1442,6 +1473,37 @@ button, input, select {
 .aq-tag-captain {
   background: var(--aq-surface);
   color: var(--aq-secondary-fg);
+}
+
+.aq-tag-disabled {
+  background: var(--aq-surface);
+  color: var(--aq-muted-fg);
+  border-color: var(--aq-border);
+}
+
+.aq-tag-calib {
+  background: var(--aq-accent-soft);
+  color: var(--aq-fg);
+  border-color: transparent;
+}
+
+.aq-tag-tg {
+  background: var(--aq-accent-soft);
+  color: var(--aq-fg);
+  border-color: transparent;
+  font-family: var(--aq-mono);
+  font-weight: 600;
+}
+
+.aq-mc-ref-line {
+  font-size: 11px;
+  color: var(--aq-muted-fg);
+  font-family: var(--aq-mono);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: -2px;
 }
 
 .aq-hb-dot {
@@ -1548,7 +1610,8 @@ button, input, select {
 .aq-mc-left {
   display: flex;
   align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 4px 5px;
   min-width: 0;
   flex: 1;
 }

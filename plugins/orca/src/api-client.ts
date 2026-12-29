@@ -435,13 +435,14 @@ export function normalizeDashboardDTO(
   const filteredTotalSpent = membersRaw.reduce((acc, entry) => acc + memberSpentForPool(entry), 0)
   const totalEnabledWeight = membersRaw.reduce((acc, entry) => {
     const m = (entry.member ?? entry) as Record<string, unknown>
-    const enabled = Boolean(m.enabled ?? true)
+    const enabled = m.enabled === undefined ? true : Boolean(m.enabled)
     const w = finiteNum(m.share_weight, 0)
     return enabled && w > 0 ? acc + w : acc
   }, 0)
   const enabledMemberCount = membersRaw.reduce((acc, entry) => {
     const m = (entry.member ?? entry) as Record<string, unknown>
-    return Boolean(m.enabled ?? true) ? acc + 1 : acc
+    const enabled = m.enabled === undefined ? true : Boolean(m.enabled)
+    return enabled ? acc + 1 : acc
   }, 0)
 
   const members = membersRaw.map((entry) => {
@@ -485,8 +486,8 @@ export function normalizeDashboardDTO(
       const poolRefCap = finiteNum(poolInfo?.reference_cap_usd, 0)
       const referenceCapUsd =
         poolInfo && poolRefCap > 0 && quotaPctVal > 0
-          ? poolRefCap * (quotaPctVal / 100)
-          : capUsd
+          ? finiteNum(poolRefCap * (quotaPctVal / 100), 0)
+          : finiteNum(capUsd, 0)
       const spentUsd = useSynthesizedToday
         ? pk === 'claude_gpt'
           ? claudeSpent
@@ -571,7 +572,9 @@ export function normalizeDashboardDTO(
       effectiveUsedPct = quotaPct
     }
 
-    const enabled = Boolean(m.enabled ?? true)
+    const enabled = m.enabled === undefined ? true : Boolean(m.enabled)
+    const tgBound = Boolean(entry.tg_bound || String(m.tg_user_id ?? entry.tg_user_id ?? '').trim())
+    const manualAdjustmentUsd = finiteNum(entry.manual_adjustment_usd, 0)
     const shareWeight = finiteNum(m.share_weight, 0)
     const quotaWK = activeWindow === 'today' ? '7d' : activeWindow
     const benchQuota = quotas.find(
@@ -643,6 +646,8 @@ export function normalizeDashboardDTO(
       email: String(m.email ?? ''),
       role: String(m.role ?? 'member'),
       enabled,
+      tg_bound: tgBound,
+      manual_adjustment_usd: manualAdjustmentUsd,
       online: Boolean(entry.online || heartbeatStatus === 'online'),
       heartbeat_status: heartbeatStatus,
       is_self: Boolean(entry.is_self),

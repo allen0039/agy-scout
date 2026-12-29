@@ -738,6 +738,32 @@ html, body {
   line-height: 1.2;
 }
 
+.pool-meta-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.pool-meta-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pool-mismatch-pill {
+  font-family: inherit;
+  font-size: 10.5px;
+  padding: 1px 7px;
+}
+
 /* Overview Summary Card (Right Hero Card) */
 .overview-card {
   gap: 10px;
@@ -941,6 +967,32 @@ html, body {
 .member-aurora-card.is-ok { border-left-color: var(--ok); }
 .member-aurora-card.is-warn { border-left-color: var(--warn); }
 .member-aurora-card.is-critical { border-left-color: var(--critical); }
+.member-aurora-card.is-disabled { opacity: 0.78; }
+
+.mcard-ref-line {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  margin-top: -4px;
+}
+
+.pill.pill-disabled {
+  background: var(--surface-alt);
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+.pill.pill-tg {
+  background: var(--indigo-soft);
+  border-color: transparent;
+  color: var(--indigo-text);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
 
 @keyframes memberHighlightPulse {
   0% { box-shadow: 0 0 0 0 var(--indigo); border-color: var(--indigo); }

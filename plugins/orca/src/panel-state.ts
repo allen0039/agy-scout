@@ -109,6 +109,142 @@ export function formatUsdCompact(amount: number): string {
   return `$${amount.toFixed(2)}`
 }
 
+/** 极简参考额/校准额格式化：$600 / $12.5 / $12.34（去掉多余末尾零）。 */
+export function formatUsdRefShort(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return '$0'
+  if (amount >= 100 && Math.abs(amount - Math.round(amount)) < 0.005) {
+    return `$${Math.round(amount)}`
+  }
+  if (Math.abs(amount - Math.round(amount)) < 0.005) return `$${Math.round(amount)}`
+  return `$${Number(amount.toFixed(2))}`
+}
+
+export const CAP_MISMATCH_TOOLTIP =
+  '当前实测池容与预设参考上限偏差超过 2.5 倍，建议检查是否存在未上报设备或调整池参考上限'
+
+export function formatCapConfidenceLabel(conf?: string): string {
+  const c = String(conf ?? '').trim().toLowerCase()
+  if (c === 'live') return '实时'
+  if (c === 'blended') return '融合'
+  if (c === 'early') return '早期样本'
+  if (c === 'historical') return '沿用基线'
+  if (c === 'reference') return '参考'
+  return ''
+}
+
+export function formatOfficialSourceLabel(src?: string): string {
+  const s = String(src ?? '').trim().toLowerCase()
+  if (s === 'cli' || s === 'official_agy_usage') return 'CLI'
+  if (s === 'manual' || s === 'manual_official') return '手填'
+  if (s === 'tg') return 'TG'
+  return ''
+}
+
+export function hasCapMismatch(pool: Partial<PoolSummary> | undefined | null): boolean {
+  const conf = String(pool?.cap_confidence || '')
+  if (conf !== 'live' && conf !== 'blended') return false
+  const ref = Number(pool?.reference_cap_usd || 0)
+  const eff = Number(pool?.effective_cap_usd || 0)
+  if (!Number.isFinite(ref) || !Number.isFinite(eff) || ref <= 0 || eff <= 0) return false
+  const ratio = eff / ref
+  return ratio > 2.5 || ratio < 0.4
+}
+
+export interface PoolMetaSummary {
+  line1: string
+  line2: string
+  full: string
+  mismatch: boolean
+  mismatchLabel: string
+  mismatchTitle: string
+}
+
+/** 格式化窄边栏双行池元信息摘要（完整单行字符串置于 title），并附带防误报偏差标识。 */
+export function formatPoolMetaSummary(
+  pool: PoolSummary | undefined,
+  nowMs: number = Date.now(),
+  opts?: { omitReset?: boolean }
+): PoolMetaSummary {
+  const p = pool
+  const mismatch = hasCapMismatch(p)
+  if (!p) {
+    return {
+      line1: '',
+      line2: '',
+      full: '',
+      mismatch: false,
+      mismatchLabel: '参考偏差',
+      mismatchTitle: CAP_MISMATCH_TOOLTIP
+    }
+  }
+  const spent = Number.isFinite(Number(p.spent_usd ?? p.cost_usd)) ? Number(p.spent_usd ?? p.cost_usd) : 0
+  const refCap = Number.isFinite(Number(p.reference_cap_usd ?? p.cap_usd))
+    ? Number(p.reference_cap_usd ?? p.cap_usd)
+    : 0
+  const rawEff =
+    p.implied_pool_usd !== undefined && Number(p.implied_pool_usd) > 0
+      ? Number(p.implied_pool_usd)
+      : Number(p.effective_cap_usd ?? 0)
+  const effCap = Number.isFinite(rawEff) ? rawEff : 0
+  const capSource = String(p.cap_source ?? '')
+  const isCal = capSource === 'calibrated'
+  const isEst = capSource === 'estimated'
+  const confLabel = formatCapConfidenceLabel(p.cap_confidence)
+  const capVerb = isCal ? '实测' : p.cap_confidence === 'historical' ? '沿用' : '推算'
+
+  const line1Parts: string[] = [`已报 ${formatUsd(spent)}`]
+  const fullParts: string[] = [`已报 ${formatUsd(spent)}`]
+  if (refCap > 0) {
+    line1Parts.push(`参 ${formatUsdRefShort(refCap)}`)
+    fullParts.push(`参考 ${formatUsd(refCap)}`)
+  }
+  if ((isCal || isEst) && effCap > 0) {
+    line1Parts.push(`${capVerb}≈${formatUsdRefShort(effCap)}${confLabel ? `(${confLabel})` : ''}`)
+    fullParts.push(`${capVerb} ≈ ${formatUsd(effCap)}${confLabel ? `（${confLabel}）` : ''}`)
+  }
+
+  const line2Parts: string[] = []
+  if (p.cycle_start_is_override && p.effective_cycle_start) {
+    const cs = formatResetShort(p.effective_cycle_start)
+    if (cs) {
+      line2Parts.push(`自 ${cs} 起算`)
+      fullParts.push(`自 ${cs} 起算`)
+    }
+  }
+  const resetIso = p.official_reset_at || p.reset_time || ''
+  if (resetIso) {
+    const abs = formatResetShort(resetIso)
+    const cd = formatResetCountdown(resetIso, nowMs)
+    if (abs) {
+      fullParts.push(`重置 ${abs}`)
+      if (!opts?.omitReset) {
+        line2Parts.push(`重置 ${abs}`)
+      }
+    } else if (cd) {
+      fullParts.push(cd)
+      if (!opts?.omitReset) {
+        line2Parts.push(cd)
+      }
+    }
+  }
+  const hasOfficial = Boolean(p.official_available || p.has_official_snapshot)
+  const srcRaw = p.official_source || p.source || (hasOfficial ? p.quota_source : '')
+  const srcLabel = hasOfficial || p.official_source || p.source ? formatOfficialSourceLabel(srcRaw) : ''
+  if (srcLabel) {
+    line2Parts.push(srcLabel)
+    fullParts.push(srcLabel)
+  }
+
+  return {
+    line1: line1Parts.join(' · '),
+    line2: line2Parts.join(' · '),
+    full: fullParts.join(' · '),
+    mismatch,
+    mismatchLabel: '参考偏差',
+    mismatchTitle: CAP_MISMATCH_TOOLTIP
+  }
+}
+
 export function formatPercent(value: number): string {
   if (!Number.isFinite(value) || value < 0) return '0.0%'
   return `${value.toFixed(1)}%`

@@ -1,6 +1,7 @@
 // AGY Scout 右侧栏 HTML 面板（零外部 CDN，通过 window.orca 与后台 Worker 通信）。
 import type {} from 'orca/frame'
 import {
+  CAP_MISMATCH_TOOLTIP,
   clampProgressPct,
   createPanelAutoRefreshController,
   describeCapSource,
@@ -11,12 +12,15 @@ import {
   formatPercent,
   formatPoolCycleResetTag,
   formatPoolFootLine,
+  formatPoolMetaSummary,
   formatRelativeTime,
   formatResetCountdown,
   formatResetShort,
   formatSelfFocusTitle,
   formatUsd,
   formatUsdCompact,
+  formatUsdRefShort,
+  hasCapMismatch,
   isPanelDashboardRefreshEligible,
   PANEL_POLL_INTERVAL_MS,
   PANEL_VISIBILITY_THROTTLE_MS,
@@ -810,6 +814,9 @@ export function renderSharedPoolHero(
   const resetIso = hasOfficial ? (primaryPool?.official_reset_at || '') : ''
   const resetShort = formatResetShort(resetIso)
   const resetCountdown = formatResetCountdown(resetIso, nowMs)
+  const metaSummary = formatPoolMetaSummary(primaryPool, nowMs, {
+    omitReset: Boolean(hasOfficial && resetCountdown)
+  })
   const primaryWin = primaryPool?.window || (primaryPool as unknown as Record<string, unknown> | undefined)?.window_key
   const isTodayLedger = !hasOfficial && primaryWin === 'today'
   const is30dLedger = !hasOfficial && primaryWin === '30d'
@@ -886,6 +893,7 @@ export function renderSharedPoolHero(
           </div>
         </div>
         <span class="aq-subpool-val aq-num" title="${esc(subTitleParts.join(' · '))}">${esc(rightText)}</span>
+        ${hasCapMismatch(claudePool) ? `<span class="aq-mini-pill tone-warn aq-mismatch-pill" title="${esc(CAP_MISMATCH_TOOLTIP)}">参考偏差</span>` : ''}
         ${claudeResetTag ? `<span class="aq-subpool-val aq-num aq-subpool-reset" style="flex: 1 1 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; text-overflow: clip;" title="${esc(claudeResetTag)}">${esc(claudeResetTag)}</span>` : ''}
       </div>
     `
@@ -937,6 +945,7 @@ export function renderSharedPoolHero(
           </div>
         </div>
         <span class="aq-subpool-val aq-num" title="${esc(subTitleParts.join(' · '))}">${esc(rightText)}</span>
+        ${hasCapMismatch(claudePool) ? `<span class="aq-mini-pill tone-warn aq-mismatch-pill" title="${esc(CAP_MISMATCH_TOOLTIP)}">参考偏差</span>` : ''}
         ${claudeResetTag ? `<span class="aq-subpool-val aq-num aq-subpool-reset" style="flex: 1 1 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; text-overflow: clip;" title="${esc(claudeResetTag)}">${esc(claudeResetTag)}</span>` : ''}
       </div>
     `
@@ -951,6 +960,7 @@ export function renderSharedPoolHero(
           <span class="aq-mini-pill ${!isLedger && hasOfficial ? 'tone-ok' : 'tone-muted'}">
             ${esc(sourceLabel)}
           </span>
+          ${!isLedger && metaSummary.mismatch ? `<span class="aq-mini-pill tone-warn aq-mismatch-pill" title="${esc(metaSummary.mismatchTitle)}">${esc(metaSummary.mismatchLabel)}</span>` : ''}
         </div>
         ${
           isLedger
@@ -1022,6 +1032,14 @@ export function renderSharedPoolHero(
       <div class="aq-hero-foot aq-num">
         <span class="aq-hero-foot-text" title="${esc(heroFootText)}">${esc(heroFootText)}</span>
       </div>
+      ${
+        !isLedger && (metaSummary.line1 || metaSummary.line2)
+          ? `<div class="aq-hero-meta-strip aq-num" title="${esc(metaSummary.full)}">
+              ${metaSummary.line1 ? `<span class="aq-hero-meta-line">${esc(metaSummary.line1)}</span>` : ''}
+              ${metaSummary.line2 ? `<span class="aq-hero-meta-line">${esc(metaSummary.line2)}</span>` : ''}
+            </div>`
+          : ''
+      }
 
       ${renderClaudeSubBar()}
     </section>
@@ -1317,12 +1335,52 @@ export function renderMemberCard(
   else if (hasWarn) toneClass = 'card-warn'
 
   const costHtml = `<span class="aq-member-cost aq-num">${esc(formatUsd(member.cost_usd))}</span>`
+  const isEnabled = member.enabled === undefined ? true : Boolean(member.enabled)
+  const isTgBound = Boolean(
+    member.tg_bound ||
+      String((member as unknown as Record<string, unknown>).tg_user_id ?? '').trim()
+  )
+  const adjUsd = Number(member.manual_adjustment_usd ?? 0)
+  const disabledTag = !isEnabled ? '<span class="aq-tag aq-tag-disabled">已停用</span>' : ''
   const selfTag = member.is_self ? '<span class="aq-tag aq-tag-self">我</span>' : ''
+  const calibTag =
+    Number.isFinite(adjUsd) && Math.abs(adjUsd) >= 0.005
+      ? `<span class="aq-tag aq-tag-calib aq-num" title="${esc(
+          `校准 ${adjUsd >= 0 ? '+' : '-'}${formatUsd(Math.abs(adjUsd))}（当前窗口包含站长手动校准金额，切换周期后自动过期）`
+        )}">${esc(`${adjUsd >= 0 ? '校+' : '校-'}${formatUsdRefShort(Math.abs(adjUsd))}`)}</span>`
+      : ''
+  const tgTag = isTgBound
+    ? '<span class="aq-tag aq-tag-tg" title="已绑定 Telegram 个人通知">TG</span>'
+    : ''
+
+  let refLineHtml = ''
+  if (pool === 'all' && !isLedger && isEnabled && isDual && dualG && dualC) {
+    const compactParts: string[] = []
+    const fullParts: string[] = []
+    const gRef = Number(dualG.reference_cap_usd ?? 0)
+    const cRef = Number(dualC.reference_cap_usd ?? 0)
+    if (Number.isFinite(gRef) && gRef > 0) {
+      compactParts.push(`G${formatUsdRefShort(gRef)}`)
+      fullParts.push(`Gemini ${formatUsd(gRef)}`)
+    }
+    if (Number.isFinite(cRef) && cRef > 0) {
+      compactParts.push(`C${formatUsdRefShort(cRef)}`)
+      fullParts.push(`Claude/GPT ${formatUsd(cRef)}`)
+    }
+    if (compactParts.length > 0) {
+      refLineHtml = `<div class="aq-mc-ref-line aq-num" title="${esc(
+        `参考额度：${fullParts.join(' · ')}`
+      )}">${esc(`参 ${compactParts.join(' · ')}`)}</div>`
+    }
+  }
 
   const headLeft = `<div class="aq-mc-left">
       <span class="aq-hb-dot tone-${hb.tone}" title="${esc(hb.label)}"></span>
       <span class="aq-member-name" title="${esc(member.name)}">${esc(member.name)}</span>
+      ${disabledTag}
       ${selfTag}
+      ${calibTag}
+      ${tgTag}
       ${isDual ? `<span class="aq-mc-share aq-num">占 ${esc(formatPercent(q.teamSharePct))}</span>` : ''}
     </div>`
 
@@ -1358,13 +1416,14 @@ export function renderMemberCard(
   rows.push(renderDetailShareRow(q))
 
   return `
-    <article data-member-card-id="${esc(memberKey)}" class="aq-member-card aq-mc-detail ${toneClass} ${member.is_self ? 'is-self' : ''}">
+    <article data-member-card-id="${esc(memberKey)}" class="aq-member-card aq-mc-detail ${toneClass}${member.is_self ? ' is-self' : ''}${!isEnabled ? ' is-disabled' : ''}">
       <div class="aq-mc-top">
         ${headLeft}
         <div class="aq-mc-right">${costHtml}<span class="aq-mc-events aq-num">${esc(
           `${member.event_count ?? 0} 次`
         )}</span></div>
       </div>
+      ${refLineHtml}
       <div class="aq-mc-rows">${rows.join('')}</div>
       ${renderGuardrailPills(rules)}
     </article>

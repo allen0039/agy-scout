@@ -104,6 +104,8 @@ export interface MemberCard {
   is_self: boolean
   role: string
   enabled: boolean
+  tg_bound?: boolean
+  manual_adjustment_usd?: number
   share_weight: number
   share_pct: number
   quota_cap_usd: number
@@ -155,6 +157,13 @@ export interface PoolSummary {
   official_used_pct?: number
   official_reset_at?: string
   official_observed_at?: string
+  official_source?: string
+  source?: string
+  reset_time?: string
+  observed_at?: string
+  spent_usd?: number
+  window?: string
+  has_official_snapshot?: boolean
   implied_pool_usd?: number
   quota_source?: 'official_agy_usage' | 'manual_official' | 'static_reference' | string
   window_start?: string
@@ -182,6 +191,13 @@ export interface TeamSummary {
   official_used_pct?: number
   official_reset_at?: string
   official_observed_at?: string
+  official_source?: string
+  source?: string
+  reset_time?: string
+  observed_at?: string
+  spent_usd?: number
+  window?: string
+  has_official_snapshot?: boolean
   implied_pool_usd?: number
   quota_source?: 'official_agy_usage' | 'manual_official' | 'static_reference' | string
   input_tokens: number
