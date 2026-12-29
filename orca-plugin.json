@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-scout",
   "name": "AGY Scout",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "多车队 AGY 拼车配额监控、风控护栏与官方余量校准插件：3 参数极简上车，支持 5h/7d/30d/今日窗口、自定义规则进度与手动官方余量上报。",
   "license": "MIT",
   "repository": "https://github.com/allen0039/agy-scout",
