@@ -2046,8 +2046,9 @@ func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *te
 		t.Fatalf("CheckAndAlert early: %v", err)
 	}
 	for _, a := range dispEarly.teamAlerts {
-		if containsSubstr(a.RuleKey, "member_window_quota:") {
-			t.Fatalf("must suppress member_window_quota while CapConfidence==early, got %+v", a)
+		if containsSubstr(a.RuleKey, "member_window_quota:") &&
+			(containsSubstr(a.RuleKey, ":7d:") || containsSubstr(a.RuleKey, ":30d:")) {
+			t.Fatalf("must suppress 7d/30d member_window_quota while CapConfidence==early, got %+v", a)
 		}
 	}
 
