@@ -447,6 +447,25 @@ func (s *Server) handleAdminResetPoolCycle(w http.ResponseWriter, r *http.Reques
 	if win == "" {
 		win = "7d"
 	}
+	if win == "30d" {
+		ps, err := s.store.SetPool30dCycleResetContext(r.Context(), auth.CarpoolID, pool, s.nowFunc().UTC(), storage.QuotaResetReasonManual)
+		if err != nil {
+			if errors.Is(err, storage.ErrInvalidPool) {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "重置 30d 统计失败")
+			return
+		}
+		s.triggerAsyncCheck(auth.CarpoolID)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                true,
+			"bucket_id":         pool + "-30d",
+			"detected_reset_at": ps.Reset30dAt,
+			"reset_reason":      ps.Reset30dReason,
+		})
+		return
+	}
 	bucket := guard.SnapshotBucketForPoolWindow(pool, win)
 	if bucket == "" {
 		writeError(w, http.StatusBadRequest, "无效的窗口标识")
@@ -483,6 +502,19 @@ func (s *Server) handleAdminClearPoolCycleReset(w http.ResponseWriter, r *http.R
 	win := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("window")))
 	if win == "" {
 		win = "7d"
+	}
+	if win == "30d" {
+		if _, err := s.store.ClearPool30dCycleResetContext(r.Context(), auth.CarpoolID, pool); err != nil {
+			if errors.Is(err, storage.ErrInvalidPool) {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "撤销 30d 归零失败")
+			return
+		}
+		s.triggerAsyncCheck(auth.CarpoolID)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bucket_id": pool + "-30d"})
+		return
 	}
 	bucket := guard.SnapshotBucketForPoolWindow(pool, win)
 	if bucket == "" {

@@ -693,7 +693,16 @@ func ComputeWindowBounds(windowKey string, ps storage.PoolSetting, snap *storage
 
 	case "30d":
 		start := nowUTC.Add(-30 * 24 * time.Hour)
-		return WindowBounds{Key: "30d", Start: start, End: nowUTC, NaturalStart: start}
+		b := WindowBounds{Key: "30d", Start: start, End: nowUTC, NaturalStart: start}
+		if strings.TrimSpace(ps.Reset30dAt) != "" {
+			if detT, err := parseRFC3339(ps.Reset30dAt); err == nil &&
+				detT.After(b.Start) && !detT.After(nowUTC) && !detT.After(b.End) {
+				b.Start = detT.UTC()
+				b.CycleResetAt = detT.UTC().Format(time.RFC3339)
+				b.ResetReason = ps.Reset30dReason
+			}
+		}
+		return b
 
 	case "today":
 		localNow := nowUTC.In(loc)
@@ -1863,6 +1872,9 @@ func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 			if q.WindowKey == "today" {
 				continue
 			}
+			if ps, ok := report.AllPoolSummaries[q.Pool][q.WindowKey]; ok && ps.CapConfidence == "early" {
+				continue
+			}
 			if q.Status == "ok" {
 				continue
 			}
@@ -2092,14 +2104,19 @@ func (e *Engine) NotifyPoolOfficialReset(carpoolID int64, bucketID string, prevR
 	if t, pErr := parseRFC3339(detectedResetAt); pErr == nil {
 		resetDisplay = t.In(e.loc).Format("2006-01-02 15:04")
 	}
+	msg := fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将本周期统计起点对齐至 %s（7d/30d/今日历史账单不受影响）。",
+		prevRemPct, newRemPct, resetDisplay)
+	if strings.HasSuffix(bucketID, "-weekly") {
+		msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 7d 与 30d 统计起点对齐至 %s（今日历史账单完整保留）。",
+			prevRemPct, newRemPct, resetDisplay)
+	}
 	e.dispatchWithPolicy(carpoolID, tgCfg, PendingAlert{
 		CarpoolID: carpoolID,
 		RuleKey:   "pool_official_reset:" + bucketID,
 		Severity:  "info",
 		Title:     fmt.Sprintf("[%s] %s检测到官方重置", cp.Name, bucketLabel),
-		Message: fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将本周期统计起点对齐至 %s（30d/今日历史账单完整保留）。",
-			prevRemPct, newRemPct, resetDisplay),
-		Cooldown: 30 * time.Minute,
+		Message:   msg,
+		Cooldown:  30 * time.Minute,
 	}, nil, e.nowFunc().UTC())
 }
 

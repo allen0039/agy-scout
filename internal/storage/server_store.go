@@ -218,6 +218,8 @@ type PoolSetting struct {
 	Cap5hCalibratedCycle string  `json:"cap_5h_calibrated_cycle,omitempty"`
 	Cap7dCalibratedCycle string  `json:"cap_7d_calibrated_cycle,omitempty"`
 	CycleStartOverride   string  `json:"cycle_start_override"`
+	Reset30dAt           string  `json:"reset_30d_at,omitempty"`
+	Reset30dReason       string  `json:"reset_30d_reason,omitempty"`
 	UpdatedAt            string  `json:"updated_at"`
 }
 
@@ -698,6 +700,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_lookup ON alert_events(carpool_id, r
 	}
 	if userVer < 10 {
 		if err := s.migrateV9ToV10(); err != nil {
+			return err
+		}
+	}
+	if userVer < 11 {
+		if err := s.migrateV10ToV11(); err != nil {
 			return err
 		}
 	}
@@ -1550,6 +1557,142 @@ func (s *ServerStore) migrateV9ToV10() error {
 	}
 
 	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 10`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV10ToV11 为 pool_settings 幂等添加 30d 统计起点重置锚点列，并在旧库具备周池重置锚点列时自动回填，
+// 仅在事务内 ALTER/回填并校验外键完整性通过后推进 PRAGMA user_version = 11。
+func (s *ServerStore) migrateV10ToV11() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cols := map[string]bool{}
+	colRows, err := tx.QueryContext(ctx, `PRAGMA table_info(pool_settings)`)
+	if err != nil {
+		return err
+	}
+	for colRows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := colRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = colRows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	colErr := colRows.Err()
+	_ = colRows.Close()
+	if colErr != nil {
+		return colErr
+	}
+
+	alters := []struct {
+		col  string
+		stmt string
+	}{
+		{"reset_30d_at", `ALTER TABLE pool_settings ADD COLUMN reset_30d_at TEXT NOT NULL DEFAULT ''`},
+		{"reset_30d_reason", `ALTER TABLE pool_settings ADD COLUMN reset_30d_reason TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, a := range alters {
+		if !cols[a.col] {
+			if _, err := tx.ExecContext(ctx, a.stmt); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 旧版测试库（如 v9）可能不存在 carpool_quota_snapshots.detected_reset_at/reset_reason，先探测列存在性再回填。
+	snapCols := map[string]bool{}
+	snapRows, err := tx.QueryContext(ctx, `PRAGMA table_info(carpool_quota_snapshots)`)
+	if err != nil {
+		return err
+	}
+	for snapRows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := snapRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = snapRows.Close()
+			return err
+		}
+		snapCols[name] = true
+	}
+	snapErr := snapRows.Err()
+	_ = snapRows.Close()
+	if snapErr != nil {
+		return snapErr
+	}
+	if snapCols["detected_reset_at"] && snapCols["reset_reason"] {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE pool_settings
+			SET reset_30d_at = (
+					SELECT qs.detected_reset_at
+					FROM carpool_quota_snapshots qs
+					WHERE qs.carpool_id = pool_settings.carpool_id
+					  AND qs.bucket_id = CASE pool_settings.pool
+						  WHEN 'gemini' THEN 'gemini-weekly'
+						  WHEN 'claude_gpt' THEN '3p-weekly'
+						  ELSE ''
+					  END
+					  AND qs.detected_reset_at <> ''
+				),
+				reset_30d_reason = (
+					SELECT qs.reset_reason
+					FROM carpool_quota_snapshots qs
+					WHERE qs.carpool_id = pool_settings.carpool_id
+					  AND qs.bucket_id = CASE pool_settings.pool
+						  WHEN 'gemini' THEN 'gemini-weekly'
+						  WHEN 'claude_gpt' THEN '3p-weekly'
+						  ELSE ''
+					  END
+					  AND qs.detected_reset_at <> ''
+				)
+			WHERE reset_30d_at = ''
+			  AND EXISTS (
+				  SELECT 1 FROM carpool_quota_snapshots qs
+				  WHERE qs.carpool_id = pool_settings.carpool_id
+					AND qs.bucket_id = CASE pool_settings.pool
+						WHEN 'gemini' THEN 'gemini-weekly'
+						WHEN 'claude_gpt' THEN '3p-weekly'
+						ELSE ''
+					END
+					AND qs.detected_reset_at <> ''
+			  )
+		`); err != nil {
+			return err
+		}
+	}
+
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		return fkErr
+	}
+	if hasViolation {
+		return errors.New("v10->v11 迁移后外键完整性校验失败 (foreign_key_check)，已回滚")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 11`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -3264,11 +3407,45 @@ func scanPoolSetting(row interface{ Scan(dest ...any) error }) (*PoolSetting, er
 		&ps.Cap5hCalibratedCycle,
 		&ps.Cap7dCalibratedCycle,
 		&ps.CycleStartOverride,
+		&ps.Reset30dAt,
+		&ps.Reset30dReason,
 		&ps.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
 	return &ps, nil
+}
+
+func poolForWeeklyBucket(bucketID string) (string, bool) {
+	switch strings.TrimSpace(bucketID) {
+	case "gemini-weekly":
+		return pricing.PoolGemini, true
+	case "3p-weekly":
+		return pricing.PoolClaudeGPT, true
+	default:
+		return "", false
+	}
+}
+
+func setPool30dResetTx(ctx context.Context, tx *sql.Tx, carpoolID int64, pool, resetAt, reason, nowStr string) error {
+	def5h, def7d, def30d := defaultCapsForPool(pool)
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO pool_settings(
+			carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd,
+			cap_5h_calibrated, cap_7d_calibrated,
+			cap_5h_prev_calibrated, cap_7d_prev_calibrated,
+			cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
+			cycle_start_override, reset_30d_at, reset_30d_reason, updated_at
+		) VALUES(?, ?, ?, ?, ?, 0, 0, 0, 0, '', '', '', '', '', ?)
+	`, carpoolID, pool, def5h, def7d, def30d, nowStr); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `
+		UPDATE pool_settings
+		SET reset_30d_at=?, reset_30d_reason=?, updated_at=?
+		WHERE carpool_id=? AND pool=?
+	`, strings.TrimSpace(resetAt), strings.TrimSpace(reason), nowStr, carpoolID, pool)
+	return err
 }
 
 func (s *ServerStore) ListPoolSettings(carpoolID int64) ([]PoolSetting, error) {
@@ -3284,7 +3461,7 @@ func (s *ServerStore) ListPoolSettingsContext(ctx context.Context, carpoolID int
 		       cap_5h_calibrated, cap_7d_calibrated,
 		       cap_5h_prev_calibrated, cap_7d_prev_calibrated,
 		       cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
-		       cycle_start_override, updated_at
+		       cycle_start_override, reset_30d_at, reset_30d_reason, updated_at
 		FROM pool_settings WHERE carpool_id=? ORDER BY pool ASC
 	`, carpoolID)
 	if err != nil {
@@ -3314,9 +3491,9 @@ func (s *ServerStore) UpsertPoolSetting(carpoolID int64, ps PoolSetting) (*PoolS
 			cap_5h_calibrated, cap_7d_calibrated,
 			cap_5h_prev_calibrated, cap_7d_prev_calibrated,
 			cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
-			cycle_start_override, updated_at
+			cycle_start_override, reset_30d_at, reset_30d_reason, updated_at
 		)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(carpool_id, pool) DO UPDATE SET
 			cap_5h_usd=excluded.cap_5h_usd,
 			cap_7d_usd=excluded.cap_7d_usd,
@@ -3333,7 +3510,7 @@ func (s *ServerStore) UpsertPoolSetting(carpoolID int64, ps PoolSetting) (*PoolS
 		maxZeroFloat(ps.Cap5hCalibrated), maxZeroFloat(ps.Cap7dCalibrated),
 		maxZeroFloat(ps.Cap5hPrevCalibrated), maxZeroFloat(ps.Cap7dPrevCalibrated),
 		strings.TrimSpace(ps.Cap5hCalibratedCycle), strings.TrimSpace(ps.Cap7dCalibratedCycle),
-		strings.TrimSpace(ps.CycleStartOverride), now)
+		strings.TrimSpace(ps.CycleStartOverride), strings.TrimSpace(ps.Reset30dAt), strings.TrimSpace(ps.Reset30dReason), now)
 	if err != nil {
 		return nil, err
 	}
@@ -3342,7 +3519,7 @@ func (s *ServerStore) UpsertPoolSetting(carpoolID int64, ps PoolSetting) (*PoolS
 		       cap_5h_calibrated, cap_7d_calibrated,
 		       cap_5h_prev_calibrated, cap_7d_prev_calibrated,
 		       cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
-		       cycle_start_override, updated_at
+		       cycle_start_override, reset_30d_at, reset_30d_reason, updated_at
 		FROM pool_settings WHERE carpool_id=? AND pool=?
 	`, carpoolID, pool))
 }
@@ -3496,7 +3673,96 @@ func (s *ServerStore) ClearPoolCalibratedCap(carpoolID int64, pool string) (*Poo
 		       cap_5h_calibrated, cap_7d_calibrated,
 		       cap_5h_prev_calibrated, cap_7d_prev_calibrated,
 		       cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
-		       cycle_start_override, updated_at
+		       cycle_start_override, reset_30d_at, reset_30d_reason, updated_at
+		FROM pool_settings WHERE carpool_id=? AND pool=?
+	`, carpoolID, p))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SetPool30dCycleResetContext 将指定配额池的 30d 统计起点对齐到 resetAt（站长手动归零）。
+func (s *ServerStore) SetPool30dCycleResetContext(ctx context.Context, carpoolID int64, pool string, resetAt time.Time, reason string) (*PoolSetting, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p := strings.ToLower(strings.TrimSpace(pool))
+	if p != pricing.PoolGemini && p != pricing.PoolClaudeGPT {
+		return nil, ErrInvalidPool
+	}
+	if resetAt.IsZero() {
+		return nil, errors.New("重置时间不能为空")
+	}
+	resetUTC := resetAt.UTC()
+	nowUTC := time.Now().UTC()
+	if resetUTC.After(nowUTC.Add(MaxSnapshotSkew)) {
+		return nil, errors.New("重置时间不能晚于当前时间")
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = QuotaResetReasonManual
+	}
+	if reason != QuotaResetReasonManual && reason != QuotaResetReasonOfficialRefill {
+		return nil, errors.New("无效的重置原因")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowStr := nowUTC.Format(time.RFC3339Nano)
+	if err := setPool30dResetTx(ctx, tx, carpoolID, p, resetUTC.Format(time.RFC3339Nano), reason, nowStr); err != nil {
+		return nil, err
+	}
+	out, err := scanPoolSetting(tx.QueryRowContext(ctx, `
+		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd,
+		       cap_5h_calibrated, cap_7d_calibrated,
+		       cap_5h_prev_calibrated, cap_7d_prev_calibrated,
+		       cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
+		       cycle_start_override, reset_30d_at, reset_30d_reason, updated_at
+		FROM pool_settings WHERE carpool_id=? AND pool=?
+	`, carpoolID, p))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ClearPool30dCycleResetContext 撤销指定配额池的 30d 统计起点锚点（恢复近 30 天滚动统计）。
+func (s *ServerStore) ClearPool30dCycleResetContext(ctx context.Context, carpoolID int64, pool string) (*PoolSetting, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p := strings.ToLower(strings.TrimSpace(pool))
+	if p != pricing.PoolGemini && p != pricing.PoolClaudeGPT {
+		return nil, ErrInvalidPool
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := setPool30dResetTx(ctx, tx, carpoolID, p, "", "", nowStr); err != nil {
+		return nil, err
+	}
+	out, err := scanPoolSetting(tx.QueryRowContext(ctx, `
+		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd,
+		       cap_5h_calibrated, cap_7d_calibrated,
+		       cap_5h_prev_calibrated, cap_7d_prev_calibrated,
+		       cap_5h_calibrated_cycle, cap_7d_calibrated_cycle,
+		       cycle_start_override, reset_30d_at, reset_30d_reason, updated_at
 		FROM pool_settings WHERE carpool_id=? AND pool=?
 	`, carpoolID, p))
 	if err != nil {
@@ -4040,6 +4306,13 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 	if err != nil {
 		return res, err
 	}
+	if (opts.ForceResetAnchor || autoReset) && nextDetectedResetAt != "" {
+		if pool, ok := poolForWeeklyBucket(bucketID); ok {
+			if err := setPool30dResetTx(ctx, tx, carpoolID, pool, nextDetectedResetAt, nextResetReason, nowStr); err != nil {
+				return res, err
+			}
+		}
+	}
 	return res, tx.Commit()
 }
 
@@ -4133,12 +4406,18 @@ func (s *ServerStore) SetQuotaSnapshotCycleResetContext(ctx context.Context, car
 
 	baselineRF := normalizeResetBaselineFraction(curRF)
 	nowStr := nowUTC.Format(time.RFC3339Nano)
+	resetAnchorStr := resetUTC.Format(time.RFC3339Nano)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE carpool_quota_snapshots
 		SET detected_reset_at=?, reset_reason=?, detected_reset_remaining_fraction=?, prev_remaining_fraction=-1.0, prev_observed_at='', updated_at=?
 		WHERE carpool_id=? AND bucket_id=?
-	`, resetUTC.Format(time.RFC3339Nano), reason, baselineRF, nowStr, carpoolID, bucketID); err != nil {
+	`, resetAnchorStr, reason, baselineRF, nowStr, carpoolID, bucketID); err != nil {
 		return nil, err
+	}
+	if pool, ok := poolForWeeklyBucket(bucketID); ok {
+		if err := setPool30dResetTx(ctx, tx, carpoolID, pool, resetAnchorStr, reason, nowStr); err != nil {
+			return nil, err
+		}
 	}
 	snap, err := getQuotaSnapshotTxContext(ctx, tx, carpoolID, bucketID)
 	if err != nil {
@@ -4171,8 +4450,8 @@ func (s *ServerStore) ClearQuotaSnapshotCycleResetContext(ctx context.Context, c
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var exists int
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?`, carpoolID, bucketID).Scan(&exists)
+	var prevDetectedResetAt string
+	err = tx.QueryRowContext(ctx, `SELECT detected_reset_at FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?`, carpoolID, bucketID).Scan(&prevDetectedResetAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrQuotaSnapshotNotFound
 	}
@@ -4187,6 +4466,15 @@ func (s *ServerStore) ClearQuotaSnapshotCycleResetContext(ctx context.Context, c
 		WHERE carpool_id=? AND bucket_id=?
 	`, nowStr, carpoolID, bucketID); err != nil {
 		return nil, err
+	}
+	if pool, ok := poolForWeeklyBucket(bucketID); ok && strings.TrimSpace(prevDetectedResetAt) != "" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE pool_settings
+			SET reset_30d_at='', reset_30d_reason='', updated_at=?
+			WHERE carpool_id=? AND pool=? AND reset_30d_at=?
+		`, nowStr, carpoolID, pool, strings.TrimSpace(prevDetectedResetAt)); err != nil {
+			return nil, err
+		}
 	}
 	snap, err := getQuotaSnapshotTxContext(ctx, tx, carpoolID, bucketID)
 	if err != nil {

@@ -1227,9 +1227,9 @@ func TestOfficialQuotaResetCycleEndpointsAndIngest(t *testing.T) {
 		t.Fatalf("seed snapshot: %v", err)
 	}
 
-	dashPool := func(pool string) (spent float64, hasSnap bool) {
+	dashPoolWin := func(pool, win string) (spent float64, hasSnap bool, cycleResetAt string) {
 		t.Helper()
-		r := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool="+pool, nil, ownerCookie, "")
+		r := doJSONReq(srv, http.MethodGet, "/api/dashboard?window="+win+"&pool="+pool, nil, ownerCookie, "")
 		if r.Code != http.StatusOK {
 			t.Fatalf("dashboard failed: %d body=%s", r.Code, r.Body.String())
 		}
@@ -1239,17 +1239,22 @@ func TestOfficialQuotaResetCycleEndpointsAndIngest(t *testing.T) {
 				WindowKey           string  `json:"window_key"`
 				SpentUSD            float64 `json:"spent_usd"`
 				HasOfficialSnapshot bool    `json:"has_official_snapshot"`
+				CycleResetAt        string  `json:"cycle_reset_at"`
 			} `json:"pools"`
 		}
 		if err := json.Unmarshal(r.Body.Bytes(), &d); err != nil {
 			t.Fatalf("decode dashboard: %v", err)
 		}
 		for _, p := range d.Pools {
-			if p.Pool == pool && p.WindowKey == "7d" {
-				return p.SpentUSD, p.HasOfficialSnapshot
+			if p.Pool == pool && p.WindowKey == win {
+				return p.SpentUSD, p.HasOfficialSnapshot, p.CycleResetAt
 			}
 		}
-		return 0, false
+		return 0, false, ""
+	}
+	dashPool := func(pool string) (spent float64, hasSnap bool) {
+		spent, hasSnap, _ = dashPoolWin(pool, "7d")
+		return spent, hasSnap
 	}
 
 	if spent, hasSnap := dashPool("gemini"); math.Abs(spent-100) > 0.01 || !hasSnap {
@@ -1264,7 +1269,7 @@ func TestOfficialQuotaResetCycleEndpointsAndIngest(t *testing.T) {
 		t.Fatalf("expected 403 for viewer reset_cycle, got %d body=%s", rViewerManual.Code, rViewerManual.Body.String())
 	}
 
-	// 2. Owner manual reset_cycle => 200 and zeroes the cycle spend.
+	// 2. Owner manual reset_cycle => 200 and zeroes both 7d and 30d spend.
 	rOwnerManual := doJSONReq(srv, http.MethodPost, "/api/official-quotas/manual", map[string]any{
 		"bucket_id": "gemini-weekly", "remaining_pct": 80, "reset_time": resetAt.Format(time.RFC3339), "reset_cycle": true,
 	}, ownerCookie, "")
@@ -1273,6 +1278,9 @@ func TestOfficialQuotaResetCycleEndpointsAndIngest(t *testing.T) {
 	}
 	if spent, hasSnap := dashPool("gemini"); math.Abs(spent) > 0.01 || !hasSnap {
 		t.Fatalf("expected owner reset to zero spend and keep snapshot, got spent=%.2f hasSnap=%v", spent, hasSnap)
+	}
+	if spent30, hasSnap30, reset30 := dashPoolWin("gemini", "30d"); math.Abs(spent30) > 0.01 || hasSnap30 || reset30 == "" {
+		t.Fatalf("expected owner manual reset_cycle to zero 30d spend with cycle_reset_at, got spent=%.2f hasSnap=%v reset=%q", spent30, hasSnap30, reset30)
 	}
 
 	// 3. Admin reset-cycle auth + missing snapshot boundaries.
@@ -1286,12 +1294,15 @@ func TestOfficialQuotaResetCycleEndpointsAndIngest(t *testing.T) {
 		t.Fatalf("expected 400 missing snapshot, got %d body=%s", r.Code, r.Body.String())
 	}
 
-	// 4. Owner reset (empty body defaults to 7d), then undo restores spend.
+	// 4. Owner reset (empty body defaults to 7d), then undo restores both 7d and 30d spend.
 	if r := doJSONReq(srv, http.MethodPost, "/api/admin/pools/gemini/reset-cycle", nil, ownerCookie, ""); r.Code != http.StatusOK {
 		t.Fatalf("owner admin reset-cycle failed: %d body=%s", r.Code, r.Body.String())
 	}
 	if spent, hasSnap := dashPool("gemini"); math.Abs(spent) > 0.01 || !hasSnap {
 		t.Fatalf("expected admin reset to zero spend, got spent=%.2f hasSnap=%v", spent, hasSnap)
+	}
+	if spent30, _, reset30 := dashPoolWin("gemini", "30d"); math.Abs(spent30) > 0.01 || reset30 == "" {
+		t.Fatalf("expected admin 7d reset to zero 30d spend, got spent=%.2f reset=%q", spent30, reset30)
 	}
 	if r := doJSONReq(srv, http.MethodDelete, "/api/admin/pools/gemini/reset-cycle?window=7d", nil, ownerCookie, ""); r.Code != http.StatusOK {
 		t.Fatalf("owner admin clear failed: %d body=%s", r.Code, r.Body.String())
@@ -1299,8 +1310,31 @@ func TestOfficialQuotaResetCycleEndpointsAndIngest(t *testing.T) {
 	if spent, _ := dashPool("gemini"); math.Abs(spent-100) > 0.01 {
 		t.Fatalf("expected undo to restore $100 spend, got %.2f", spent)
 	}
+	if spent30, _, reset30 := dashPoolWin("gemini", "30d"); math.Abs(spent30-100) > 0.01 || reset30 != "" {
+		t.Fatalf("expected 7d undo to restore 30d spend $100, got spent=%.2f reset=%q", spent30, reset30)
+	}
 
-	// 5. Mid-cycle CLI refill via /api/ingest triggers auto reset and zeroes spend immediately.
+	// 4b. Direct 30d reset & undo endpoints (without requiring official snapshot).
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/pools/gemini/reset-cycle", map[string]any{"window": "30d"}, viewerCookie, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 viewer 30d reset-cycle, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/pools/gemini/reset-cycle", map[string]any{"window": "30d"}, ownerCookie, ""); r.Code != http.StatusOK {
+		t.Fatalf("owner direct 30d reset-cycle failed: %d body=%s", r.Code, r.Body.String())
+	}
+	if spent30, _, reset30 := dashPoolWin("gemini", "30d"); math.Abs(spent30) > 0.01 || reset30 == "" {
+		t.Fatalf("expected direct 30d reset to zero 30d spend, got spent=%.2f reset=%q", spent30, reset30)
+	}
+	if spent7, _ := dashPool("gemini"); math.Abs(spent7-100) > 0.01 {
+		t.Fatalf("direct 30d reset must not alter 7d spend, got %.2f", spent7)
+	}
+	if r := doJSONReq(srv, http.MethodDelete, "/api/admin/pools/gemini/reset-cycle?window=30d", nil, ownerCookie, ""); r.Code != http.StatusOK {
+		t.Fatalf("owner direct 30d clear failed: %d body=%s", r.Code, r.Body.String())
+	}
+	if spent30, _, reset30 := dashPoolWin("gemini", "30d"); math.Abs(spent30-100) > 0.01 || reset30 != "" {
+		t.Fatalf("expected direct 30d undo to restore $100 spend, got spent=%.2f reset=%q", spent30, reset30)
+	}
+
+	// 5. Mid-cycle CLI refill via /api/ingest triggers auto reset and zeroes both 7d and 30d spend immediately.
 	if _, err := store.InsertUsageEvents(cp.ID, alice.ID, []scanner.UsageRecord{
 		{SessionHash: "resetclaude00001", StepIndex: 1, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 1_000_000},
 	}, now); err != nil {
@@ -1334,6 +1368,9 @@ func TestOfficialQuotaResetCycleEndpointsAndIngest(t *testing.T) {
 	}
 	if spent, hasSnap := dashPool("claude_gpt"); math.Abs(spent) > 0.01 || !hasSnap {
 		t.Fatalf("expected ingest refill to zero cycle spend, got spent=%.2f hasSnap=%v", spent, hasSnap)
+	}
+	if spent30, hasSnap30, reset30 := dashPoolWin("claude_gpt", "30d"); math.Abs(spent30) > 0.01 || hasSnap30 || reset30 == "" {
+		t.Fatalf("expected ingest refill on 3p-weekly to zero 30d spend with cycle_reset_at, got spent=%.2f hasSnap=%v reset=%q", spent30, hasSnap30, reset30)
 	}
 }
 

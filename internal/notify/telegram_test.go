@@ -1181,7 +1181,7 @@ func TestFormatAlertHTMLPoolOfficialResetIcon(t *testing.T) {
 		RuleKey:   "pool_official_reset:gemini-weekly",
 		Severity:  "info",
 		Title:     "[测试车队] Gemini 7d 周池检测到官方重置",
-		Message:   "官方剩余从 26.0% 回升至 99.0%，已自动将本周期统计起点对齐至 2026-12-29 08:15（30d/今日历史账单完整保留）。",
+		Message:   "官方剩余从 26.0% 回升至 99.0%，已自动将 7d 与 30d 统计起点对齐至 2026-12-29 08:15（今日历史账单完整保留）。",
 	}
 	out := formatAlertHTML(alert, time.Date(2026, 12, 29, 12, 0, 0, 0, loc))
 	if !strings.Contains(out, "🔄") {

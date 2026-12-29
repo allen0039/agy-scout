@@ -401,8 +401,8 @@ PRAGMA user_version = 2;
 	defer store.Close()
 
 	var userVer int
-	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 10 {
-		t.Fatalf("expected user_version=10, got %d (err=%v)", userVer, err)
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 11 {
+		t.Fatalf("expected user_version=11, got %d (err=%v)", userVer, err)
 	}
 
 	cps, err := store.ListCarpools()
@@ -492,8 +492,8 @@ func TestMigrateV3ToV4BackfillsOrchestratorPricing(t *testing.T) {
 		t.Fatalf("OpenServerStore migrate v3->v7: %v", err)
 	}
 	var userVer int
-	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 10 {
-		t.Fatalf("expected user_version=10, got %d (err=%v)", userVer, err)
+	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 11 {
+		t.Fatalf("expected user_version=11, got %d (err=%v)", userVer, err)
 	}
 
 	toMap := func(list []pricing.ModelPrice) map[string]pricing.ModelPrice {
@@ -584,8 +584,8 @@ func TestCarpoolPlanNameMigrationAndUpdate(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
 		t.Fatalf("PRAGMA user_version: %v", err)
 	}
-	if ver != 10 {
-		t.Fatalf("expected user_version=10, got %d", ver)
+	if ver != 11 {
+		t.Fatalf("expected user_version=11, got %d", ver)
 	}
 
 	cp, _, err := store.CreateCarpool("套餐测试车队", 4)
@@ -848,8 +848,8 @@ PRAGMA user_version = 5;
 		t.Fatalf("OpenServerStore clean v5->v6: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 10 {
-		t.Fatalf("expected user_version=10 after clean upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
+		t.Fatalf("expected user_version=11 after clean upgrade, got %d err=%v", verClean, err)
 	}
 	legM, err := stClean.GetMemberByEmail(1, "legacy@example.com")
 	if err != nil || legM == nil || !legM.TGNotifyAlerts || !legM.TGNotifyDigest || !legM.TGNotifyPoolLow || legM.TGMutedUntil != "" {
@@ -1122,8 +1122,8 @@ PRAGMA user_version = 6;
 		t.Fatalf("OpenServerStore clean v6->v7: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 10 {
-		t.Fatalf("expected user_version=10 after clean v6 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
+		t.Fatalf("expected user_version=11 after clean v6 upgrade, got %d err=%v", verClean, err)
 	}
 	adj, err := stClean.CreateUsageAdjustment(1, 1, pricing.PoolGemini, 123.45, time.Now().UTC(), "迁移后补录", time.Now().UTC())
 	if err != nil || adj.ID == 0 {
@@ -1218,8 +1218,8 @@ PRAGMA user_version = 7;
 		t.Fatalf("OpenServerStore clean v7->v8: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 10 {
-		t.Fatalf("expected user_version=10 after clean v7 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
+		t.Fatalf("expected user_version=11 after clean v7 upgrade, got %d err=%v", verClean, err)
 	}
 	cols := map[string]bool{}
 	rows, err := stClean.db.Query(`PRAGMA table_info(carpool_quota_snapshots)`)
@@ -1677,8 +1677,8 @@ PRAGMA user_version = 8;
 		t.Fatalf("OpenServerStore clean v8->v9: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 10 {
-		t.Fatalf("expected user_version=10 after clean v8 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
+		t.Fatalf("expected user_version=11 after clean v8 upgrade, got %d err=%v", verClean, err)
 	}
 	cols := map[string]bool{}
 	rows, err := stClean.db.Query(`PRAGMA table_info(carpool_quota_snapshots)`)
@@ -1955,8 +1955,8 @@ PRAGMA user_version = 9;
 		t.Fatalf("OpenServerStore clean v9->v10: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 10 {
-		t.Fatalf("expected user_version=10 after clean v9 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
+		t.Fatalf("expected user_version=11 after clean v9 upgrade, got %d err=%v", verClean, err)
 	}
 	cols := map[string]bool{}
 	rows, err := stClean.db.Query(`PRAGMA table_info(pool_settings)`)
@@ -2218,4 +2218,299 @@ PRAGMA user_version = 9;
 		t.Fatalf("ClearPoolCalibratedCap: %v", err)
 	}
 	assertCalibratedZero(*cleared)
+}
+
+func TestMigrateV10ToV11And30dCycleReset(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	nowStr := now.Format(time.RFC3339)
+	gemAnchor := now.Add(-2 * time.Hour).Format(time.RFC3339)
+	fiveHAnchor := now.Add(-30 * time.Minute).Format(time.RFC3339)
+
+	legacyV10SQL := `
+CREATE TABLE carpools (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	plan_name TEXT NOT NULL DEFAULT '',
+	code_hash TEXT NOT NULL UNIQUE,
+	code_hint TEXT NOT NULL,
+	code_enc TEXT NOT NULL DEFAULT '',
+	max_seats INTEGER NOT NULL DEFAULT 0,
+	locked INTEGER NOT NULL DEFAULT 0,
+	bound_accounts TEXT NOT NULL DEFAULT '',
+	strict_account_match INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE pool_settings (
+	carpool_id INTEGER NOT NULL,
+	pool TEXT NOT NULL,
+	cap_5h_usd REAL NOT NULL DEFAULT 0,
+	cap_7d_usd REAL NOT NULL DEFAULT 0,
+	cap_30d_usd REAL NOT NULL DEFAULT 0,
+	cap_5h_calibrated REAL NOT NULL DEFAULT 0,
+	cap_7d_calibrated REAL NOT NULL DEFAULT 0,
+	cap_5h_prev_calibrated REAL NOT NULL DEFAULT 0,
+	cap_7d_prev_calibrated REAL NOT NULL DEFAULT 0,
+	cap_5h_calibrated_cycle TEXT NOT NULL DEFAULT '',
+	cap_7d_calibrated_cycle TEXT NOT NULL DEFAULT '',
+	cycle_start_override TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY(carpool_id, pool),
+	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+);
+CREATE TABLE carpool_quota_snapshots (
+	carpool_id INTEGER NOT NULL,
+	bucket_id TEXT NOT NULL,
+	remaining_fraction REAL NOT NULL DEFAULT 1.0,
+	prev_remaining_fraction REAL NOT NULL DEFAULT -1.0,
+	prev_observed_at TEXT NOT NULL DEFAULT '',
+	reset_time TEXT NOT NULL DEFAULT '',
+	observed_at TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT 'cli',
+	reported_by_member_id INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL,
+	detected_reset_at TEXT NOT NULL DEFAULT '',
+	reset_reason TEXT NOT NULL DEFAULT '',
+	detected_reset_remaining_fraction REAL NOT NULL DEFAULT -1,
+	PRIMARY KEY(carpool_id, bucket_id),
+	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
+);
+INSERT INTO carpools(name, code_hash, code_hint, created_at, updated_at) VALUES('旧V10车队', '` + HashSecret("AGYS-V10V-10V1-0V10") + `', 'AGYS-****-0V10', '` + nowStr + `', '` + nowStr + `');
+INSERT INTO pool_settings(carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd, updated_at) VALUES(1, 'gemini', 600, 2400, 9600, '` + nowStr + `');
+INSERT INTO pool_settings(carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd, updated_at) VALUES(1, 'claude_gpt', 25, 50, 200, '` + nowStr + `');
+INSERT INTO carpool_quota_snapshots(carpool_id, bucket_id, remaining_fraction, observed_at, updated_at, detected_reset_at, reset_reason, detected_reset_remaining_fraction)
+VALUES(1, 'gemini-weekly', 0.98, '` + nowStr + `', '` + nowStr + `', '` + gemAnchor + `', 'official_refill', 0.99);
+INSERT INTO carpool_quota_snapshots(carpool_id, bucket_id, remaining_fraction, observed_at, updated_at, detected_reset_at, reset_reason, detected_reset_remaining_fraction)
+VALUES(1, 'gemini-5h', 0.95, '` + nowStr + `', '` + nowStr + `', '` + fiveHAnchor + `', 'manual_reset', 0.95);
+INSERT INTO carpool_quota_snapshots(carpool_id, bucket_id, remaining_fraction, observed_at, updated_at, detected_reset_at, reset_reason, detected_reset_remaining_fraction)
+VALUES(1, '3p-5h', 0.95, '` + nowStr + `', '` + nowStr + `', '` + fiveHAnchor + `', 'official_refill', 0.99);
+PRAGMA user_version = 10;
+`
+
+	// 1. Clean v10 -> v11 upgrade backfills gemini-weekly only and ignores 5h buckets.
+	cleanPath := filepath.Join(dir, "legacy_v10_clean.db")
+	rawClean, err := sql.Open("sqlite", cleanPath)
+	if err != nil {
+		t.Fatalf("open raw clean v10: %v", err)
+	}
+	if _, err := rawClean.Exec(legacyV10SQL); err != nil {
+		_ = rawClean.Close()
+		t.Fatalf("seed clean v10: %v", err)
+	}
+	_ = rawClean.Close()
+
+	stClean, err := OpenServerStore(cleanPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore clean v10->v11: %v", err)
+	}
+	var verClean int
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
+		t.Fatalf("expected user_version=11 after clean v10 upgrade, got %d err=%v", verClean, err)
+	}
+	psList, err := stClean.ListPoolSettings(1)
+	if err != nil || len(psList) != 2 {
+		t.Fatalf("expected 2 pool_settings after v10->v11, got %+v err=%v", psList, err)
+	}
+	var gotGem, gotCla PoolSetting
+	for _, ps := range psList {
+		if ps.Pool == pricing.PoolGemini {
+			gotGem = ps
+		} else if ps.Pool == pricing.PoolClaudeGPT {
+			gotCla = ps
+		}
+	}
+	if gotGem.Reset30dAt != gemAnchor || gotGem.Reset30dReason != QuotaResetReasonOfficialRefill {
+		t.Fatalf("expected gemini 30d backfilled from gemini-weekly, got %+v", gotGem)
+	}
+	if gotCla.Reset30dAt != "" || gotCla.Reset30dReason != "" {
+		t.Fatalf("expected claude_gpt 30d unaffected by 3p-5h, got %+v", gotCla)
+	}
+	if err := stClean.migrateV10ToV11(); err != nil {
+		t.Fatalf("idempotent migrateV10ToV11 failed: %v", err)
+	}
+	_ = stClean.Close()
+
+	// 2. Dirty v10 rollback keeps user_version=10 and no reset_30d_* columns.
+	dirtyPath := filepath.Join(dir, "legacy_v10_dirty.db")
+	rawDirty, err := sql.Open("sqlite", dirtyPath)
+	if err != nil {
+		t.Fatalf("open raw dirty v10: %v", err)
+	}
+	if _, err := rawDirty.Exec(`PRAGMA foreign_keys = OFF; ` + legacyV10SQL + ` INSERT INTO pool_settings(carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_30d_usd, updated_at) VALUES(999, 'gemini', 600, 2400, 9600, '` + nowStr + `');`); err != nil {
+		_ = rawDirty.Close()
+		t.Fatalf("seed dirty v10: %v", err)
+	}
+	_ = rawDirty.Close()
+
+	if stDirty, err := OpenServerStore(dirtyPath); err == nil {
+		_ = stDirty.Close()
+		t.Fatalf("expected OpenServerStore to fail on dirty v10 FK violation")
+	}
+	checkDB, err := sql.Open("sqlite", dirtyPath)
+	if err != nil {
+		t.Fatalf("reopen dirty v10: %v", err)
+	}
+	defer checkDB.Close()
+	var verDirty int
+	if err := checkDB.QueryRow(`PRAGMA user_version`).Scan(&verDirty); err != nil || verDirty != 10 {
+		t.Fatalf("expected dirty v10 to stay at user_version=10, got %d err=%v", verDirty, err)
+	}
+	dCols := map[string]bool{}
+	drows, err := checkDB.Query(`PRAGMA table_info(pool_settings)`)
+	if err != nil {
+		t.Fatalf("table_info dirty v10: %v", err)
+	}
+	for drows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		_ = drows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+		dCols[name] = true
+	}
+	_ = drows.Close()
+	if dCols["reset_30d_at"] || dCols["reset_30d_reason"] {
+		t.Fatalf("reset_30d_* columns must NOT exist after dirty v10 rollback, got %+v", dCols)
+	}
+
+	// 3. Full 30d reset sync lifecycle.
+	st, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore memory: %v", err)
+	}
+	defer st.Close()
+	cp, _, err := st.CreateCarpool("30d同步重置车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	getPS := func(pool string) PoolSetting {
+		t.Helper()
+		rows, lErr := st.ListPoolSettings(cp.ID)
+		if lErr != nil {
+			t.Fatalf("ListPoolSettings: %v", lErr)
+		}
+		for _, r := range rows {
+			if r.Pool == pool {
+				return r
+			}
+		}
+		t.Fatalf("pool %s not found", pool)
+		return PoolSetting{}
+	}
+
+	reset := now.Add(5 * 24 * time.Hour)
+	// Weekly official_refill sets Reset30dAt.
+	upsertQuotaForEdgeCase(t, st, cp.ID, "gemini-weekly", 0.30, reset, now.Add(-30*time.Minute), QuotaSourceCLI)
+	resGem := upsertQuotaForEdgeCase(t, st, cp.ID, "gemini-weekly", 0.99, reset, now.Add(-20*time.Minute), QuotaSourceCLI)
+	if !resGem.AutoResetTriggered || resGem.DetectedResetAt == "" {
+		t.Fatalf("expected gemini-weekly refill, got %+v", resGem)
+	}
+	gemPS := getPS(pricing.PoolGemini)
+	if gemPS.Reset30dAt != resGem.DetectedResetAt || gemPS.Reset30dReason != QuotaResetReasonOfficialRefill {
+		t.Fatalf("expected gemini Reset30dAt synced to weekly refill, got %+v", gemPS)
+	}
+
+	// ForceResetAnchor on weekly bucket updates Reset30dAt.
+	forceObs := now.Add(-15 * time.Minute).Format(time.RFC3339)
+	resForce, err := st.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.97, ResetTime: reset.Format(time.RFC3339), ObservedAt: forceObs,
+	}, QuotaSourceManual, 0, QuotaSnapshotUpsertOptions{ForceResetAnchor: true})
+	if err != nil {
+		t.Fatalf("ForceResetAnchor: %v", err)
+	}
+	gemPS = getPS(pricing.PoolGemini)
+	if gemPS.Reset30dAt != resForce.DetectedResetAt || gemPS.Reset30dReason != QuotaResetReasonManual {
+		t.Fatalf("expected gemini Reset30dAt updated by ForceResetAnchor, got %+v", gemPS)
+	}
+
+	// 5h refill does NOT set claude_gpt Reset30dAt.
+	upsertQuotaForEdgeCase(t, st, cp.ID, "3p-5h", 0.20, now.Add(3*time.Hour), now.Add(-20*time.Minute), QuotaSourceCLI)
+	res5h := upsertQuotaForEdgeCase(t, st, cp.ID, "3p-5h", 0.99, now.Add(3*time.Hour), now.Add(-10*time.Minute), QuotaSourceCLI)
+	if !res5h.AutoResetTriggered {
+		t.Fatalf("expected 3p-5h refill, got %+v", res5h)
+	}
+	if claPS := getPS(pricing.PoolClaudeGPT); claPS.Reset30dAt != "" {
+		t.Fatalf("5h refill must not modify 30d reset, got %+v", claPS)
+	}
+
+	// UpsertPoolSetting and ClearPoolCalibratedCap preserve Reset30dAt.
+	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "c1", 2000, 0.20); err != nil {
+		t.Fatalf("RecordCalibratedPoolCap: %v", err)
+	}
+	if _, err := st.UpsertPoolSetting(cp.ID, PoolSetting{Pool: pricing.PoolGemini, Cap5hUSD: 700, Cap7dUSD: 2800, Cap30dUSD: 11200}); err != nil {
+		t.Fatalf("UpsertPoolSetting: %v", err)
+	}
+	if got := getPS(pricing.PoolGemini); got.Reset30dAt != resForce.DetectedResetAt || got.Reset30dReason != QuotaResetReasonManual {
+		t.Fatalf("UpsertPoolSetting must preserve Reset30dAt, got %+v", got)
+	}
+	if _, err := st.ClearPoolCalibratedCap(cp.ID, pricing.PoolGemini); err != nil {
+		t.Fatalf("ClearPoolCalibratedCap: %v", err)
+	}
+	if got := getPS(pricing.PoolGemini); got.Reset30dAt != resForce.DetectedResetAt || got.Reset30dReason != QuotaResetReasonManual {
+		t.Fatalf("ClearPoolCalibratedCap must preserve Reset30dAt, got %+v", got)
+	}
+
+	// Natural weekly trueRollover clears 7d anchor while preserving Reset30dAt.
+	cpRoll, _, err := st.CreateCarpool("自然轮转保留30d", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool roll: %v", err)
+	}
+	oldReset := now.Add(-1 * time.Hour)
+	upsertQuotaForEdgeCase(t, st, cpRoll.ID, "gemini-weekly", 0.50, oldReset, now.Add(-3*time.Hour), QuotaSourceCLI)
+	anchorTime := now.Add(-2 * time.Hour)
+	if _, err := st.SetQuotaSnapshotCycleResetContext(context.Background(), cpRoll.ID, "gemini-weekly", anchorTime, QuotaResetReasonManual); err != nil {
+		t.Fatalf("SetQuotaSnapshotCycleResetContext roll: %v", err)
+	}
+	resRoll := upsertQuotaForEdgeCase(t, st, cpRoll.ID, "gemini-weekly", 0.99, oldReset.Add(7*24*time.Hour), now, QuotaSourceCLI)
+	if resRoll.AutoResetTriggered || resRoll.DetectedResetAt != "" {
+		t.Fatalf("expected 7d anchor cleared on natural rollover, got %+v", resRoll)
+	}
+	rollRows, _ := st.ListPoolSettings(cpRoll.ID)
+	var rollGem PoolSetting
+	for _, r := range rollRows {
+		if r.Pool == pricing.PoolGemini {
+			rollGem = r
+		}
+	}
+	if rollGem.Reset30dAt != anchorTime.Format(time.RFC3339Nano) || rollGem.Reset30dReason != QuotaResetReasonManual {
+		t.Fatalf("natural 7d rollover must preserve Reset30dAt, got %+v", rollGem)
+	}
+
+	// SetQuotaSnapshotCycleResetContext("3p-weekly") and ClearQuotaSnapshotCycleResetContext("3p-weekly") sync & undo together.
+	upsertQuotaForEdgeCase(t, st, cp.ID, "3p-weekly", 0.60, reset, now.Add(-20*time.Minute), QuotaSourceCLI)
+	t7d := now.Add(-10 * time.Minute)
+	if _, err := st.SetQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly", t7d, QuotaResetReasonManual); err != nil {
+		t.Fatalf("SetQuotaSnapshotCycleResetContext 3p-weekly: %v", err)
+	}
+	if got := getPS(pricing.PoolClaudeGPT); got.Reset30dAt != t7d.Format(time.RFC3339Nano) {
+		t.Fatalf("expected 30d synced to 3p-weekly reset, got %+v", got)
+	}
+	if _, err := st.ClearQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly"); err != nil {
+		t.Fatalf("ClearQuotaSnapshotCycleResetContext 3p-weekly: %v", err)
+	}
+	if got := getPS(pricing.PoolClaudeGPT); got.Reset30dAt != "" || got.Reset30dReason != "" {
+		t.Fatalf("expected clearing 3p-weekly to clear matching 30d anchor, got %+v", got)
+	}
+
+	// Independent newer SetPool30dCycleResetContext is NOT clobbered when undoing older 7d anchor, and clears via ClearPool30dCycleResetContext.
+	if _, err := st.SetQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly", t7d, QuotaResetReasonManual); err != nil {
+		t.Fatalf("SetQuotaSnapshotCycleResetContext 3p-weekly again: %v", err)
+	}
+	t30d := now.Add(-5 * time.Minute)
+	if _, err := st.SetPool30dCycleResetContext(context.Background(), cp.ID, pricing.PoolClaudeGPT, t30d, QuotaResetReasonManual); err != nil {
+		t.Fatalf("SetPool30dCycleResetContext: %v", err)
+	}
+	if _, err := st.ClearQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly"); err != nil {
+		t.Fatalf("ClearQuotaSnapshotCycleResetContext after independent 30d: %v", err)
+	}
+	if got := getPS(pricing.PoolClaudeGPT); got.Reset30dAt != t30d.Format(time.RFC3339Nano) {
+		t.Fatalf("undoing older 7d anchor must not clobber newer independent 30d reset, got %+v", got)
+	}
+	cleared30d, err := st.ClearPool30dCycleResetContext(context.Background(), cp.ID, pricing.PoolClaudeGPT)
+	if err != nil {
+		t.Fatalf("ClearPool30dCycleResetContext: %v", err)
+	}
+	if cleared30d.Reset30dAt != "" || cleared30d.Reset30dReason != "" {
+		t.Fatalf("expected ClearPool30dCycleResetContext to clear fields, got %+v", cleared30d)
+	}
 }

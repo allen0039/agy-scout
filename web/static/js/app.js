@@ -1003,17 +1003,20 @@
       const resetText = p.reset_time ? U.fmtCountdown(p.reset_time) : "无快照";
       const isOwner = Boolean(state.auth && state.auth.is_owner);
       let cycleResetBtn = null;
-      if (isOwner && (p.window_key === "5h" || p.window_key === "7d")) {
+      if (isOwner && (p.window_key === "5h" || p.window_key === "7d" || p.window_key === "30d")) {
         const hasCycleReset = Boolean(p.cycle_reset_at);
-        if (hasCycleReset || p.has_official_snapshot) {
+        if (hasCycleReset || p.has_official_snapshot || p.window_key === "30d") {
           const renderedGen = state.carpoolGeneration;
           const renderedAuthGen = state.authGeneration;
           const renderedCarpoolId = state.currentCarpool ? state.currentCarpool.id : 0;
+          const resetTitle = p.window_key === "30d"
+            ? (hasCycleReset ? "撤销 30d 归零，恢复近 30 天滚动统计" : "将 30d 统计起点对齐到当前时刻")
+            : (hasCycleReset ? "撤销归零，恢复官方自然周期" : (p.window_key === "7d" ? "将本周期（含 30d）统计起点对齐到当前时刻" : "将本周期统计起点对齐到当前时刻"));
           cycleResetBtn = U.el("button", {
             type: "button",
             class: "pill pill-action pool-reset-btn",
             text: hasCycleReset ? "撤销归零" : "归零计数",
-            title: hasCycleReset ? "撤销归零，恢复官方自然周期" : "将本周期统计起点对齐到当前时刻",
+            title: resetTitle,
             onclick: async (ev) => {
               if (
                 isTenantBlocked() ||
