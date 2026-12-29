@@ -103,7 +103,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 			matchStatus = "mismatched"
 		}
 	}
-	_ = s.store.UpdateMemberHeartbeat(cp.ID, member.ID, tokenID, req.AgentVersion, req.AgentOS, req.MatchedAccountMask, matchStatus, req.FilteredCount, added > 0, now)
+	_ = s.store.RecordTokenHeartbeat(cp.ID, member.ID, tokenID, req.DeviceID, req.AgentVersion, req.AgentOS, req.MatchedAccountMask, matchStatus, req.FilteredCount, added > 0, now)
 
 	quotasUpdated := 0
 	fiveHQuotas := make([]scanner.OfficialQuotaRecord, 0, len(req.OfficialQuotas))

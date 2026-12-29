@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -73,6 +74,9 @@ const (
 	tgBindTokenPrefix = "TGB_"
 	ownerKeyPrefix    = "agys_own_"
 	sessionTTL        = 30 * 24 * time.Hour
+
+	activeDeviceCountWindow         = 7 * 24 * time.Hour
+	secondaryHeartbeatProtectWindow = 10 * time.Minute
 
 	settingOwnerKeyHash = "owner_key_hash"
 	settingCodeEncKey   = "carpool_code_enc_key"
@@ -351,7 +355,9 @@ type JoinCarpoolResult struct {
 
 // ServerStore 封装服务端多车队 SQLite 存储（严格按 carpool_id 隔离全部 13 张表）。
 type ServerStore struct {
-	db *sql.DB
+	db      *sql.DB
+	nowMu   sync.RWMutex
+	nowFunc func() time.Time
 }
 
 func buildSQLiteDSN(dbPath string) (string, bool) {
@@ -407,7 +413,10 @@ func OpenServerStore(dbPath string) (*ServerStore, error) {
 		}
 	}
 
-	s := &ServerStore{db: db}
+	s := &ServerStore{
+		db:      db,
+		nowFunc: func() time.Time { return time.Now().UTC() },
+	}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -424,6 +433,105 @@ func (s *ServerStore) Close() error {
 		return nil
 	}
 	return s.db.Close()
+}
+
+// SetNowFunc 注入自定义时钟（仅用于测试或时间旅行验证）。
+func (s *ServerStore) SetNowFunc(fn func() time.Time) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.nowMu.Lock()
+	s.nowFunc = fn
+	s.nowMu.Unlock()
+}
+
+func (s *ServerStore) nowUTC() time.Time {
+	if s == nil {
+		return time.Now().UTC()
+	}
+	s.nowMu.RLock()
+	fn := s.nowFunc
+	s.nowMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *ServerStore) activeDeviceCutoff(now time.Time) string {
+	if now.IsZero() {
+		now = s.nowUTC()
+	}
+	return now.UTC().Add(-activeDeviceCountWindow).Format(time.RFC3339)
+}
+
+// NormalizeAgentOS 归一化采集端 OS/Arch 字符串（如 win32/x64 -> windows/amd64）。
+func NormalizeAgentOS(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	normalizeOS := func(v string) string {
+		v = strings.TrimSpace(v)
+		switch v {
+		case "win32":
+			return "windows"
+		default:
+			return v
+		}
+	}
+	normalizeArch := func(v string) string {
+		v = strings.TrimSpace(v)
+		switch v {
+		case "x64":
+			return "amd64"
+		case "ia32":
+			return "386"
+		default:
+			return v
+		}
+	}
+	if osPart, archPart, ok := strings.Cut(s, "/"); ok {
+		osPart = normalizeOS(osPart)
+		archPart = normalizeArch(archPart)
+		if osPart == "" && archPart == "" {
+			return ""
+		}
+		if archPart == "" {
+			return osPart
+		}
+		if osPart == "" {
+			return archPart
+		}
+		return osPart + "/" + archPart
+	}
+	switch s {
+	case "win32":
+		return "windows"
+	case "x64":
+		return "amd64"
+	case "ia32":
+		return "386"
+	default:
+		return s
+	}
+}
+
+// NormalizeDeviceID 归一化并校验设备标识（允许 8..64 位 [a-z0-9_-]）。
+func NormalizeDeviceID(raw string) string {
+	id := strings.ToLower(strings.TrimSpace(raw))
+	if len(id) < 8 || len(id) > 64 {
+		return ""
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' && c != '_' {
+			return ""
+		}
+	}
+	return id
 }
 
 func (s *ServerStore) migrate() error {
@@ -498,6 +606,7 @@ CREATE TABLE IF NOT EXISTS member_tokens (
 	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_member_tokens_carpool_member ON member_tokens(carpool_id, member_id);
+CREATE INDEX IF NOT EXISTS idx_member_tokens_active_lookup ON member_tokens(carpool_id, member_id, last_used_at, account_match, device_id);
 
 CREATE TABLE IF NOT EXISTS sessions (
 	token_hash TEXT PRIMARY KEY,
@@ -711,6 +820,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_lookup ON alert_events(carpool_id, r
 	}
 	if userVer < 11 {
 		if err := s.migrateV10ToV11(); err != nil {
+			return err
+		}
+	}
+	if userVer < 12 {
+		if err := s.migrateV11ToV12(); err != nil {
 			return err
 		}
 	}
@@ -1641,6 +1755,89 @@ func (s *ServerStore) migrateV10ToV11() error {
 	return tx.Commit()
 }
 
+// migrateV11ToV12 幂等添加活跃设备去重复合索引并归一化存量 agent_os 字符串（如 win32/x64 -> windows/amd64），
+// 校验外键完整性通过后推进 PRAGMA user_version = 12。
+func (s *ServerStore) migrateV11ToV12() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_member_tokens_active_lookup
+		  ON member_tokens(carpool_id, member_id, last_used_at, account_match, device_id)
+	`); err != nil {
+		return err
+	}
+
+	type osUpdate struct {
+		id  int64
+		val string
+	}
+	normalizeTableOS := func(table string) error {
+		rows, qErr := tx.QueryContext(ctx, `SELECT id, agent_os FROM `+table+` WHERE agent_os != ''`)
+		if qErr != nil {
+			return qErr
+		}
+		var updates []osUpdate
+		for rows.Next() {
+			var id int64
+			var raw string
+			if sErr := rows.Scan(&id, &raw); sErr != nil {
+				_ = rows.Close()
+				return sErr
+			}
+			if norm := NormalizeAgentOS(raw); norm != raw {
+				updates = append(updates, osUpdate{id: id, val: norm})
+			}
+		}
+		rErr := rows.Err()
+		_ = rows.Close()
+		if rErr != nil {
+			return rErr
+		}
+		for _, u := range updates {
+			if _, eErr := tx.ExecContext(ctx, `UPDATE `+table+` SET agent_os=? WHERE id=?`, u.val, u.id); eErr != nil {
+				return eErr
+			}
+		}
+		return nil
+	}
+	if err := normalizeTableOS("member_tokens"); err != nil {
+		return err
+	}
+	if err := normalizeTableOS("members"); err != nil {
+		return err
+	}
+
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		return fkErr
+	}
+	if hasViolation {
+		return errors.New("v11->v12 迁移后外键完整性校验失败 (foreign_key_check)，已回滚")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 12`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func normalizeResetBaselineFraction(rf float64) float64 {
 	if !math.IsNaN(rf) && !math.IsInf(rf, 0) && rf >= 0 && rf <= 1.0 {
 		return rf
@@ -2324,7 +2521,18 @@ const memberSelectCols = `
 	m.role, m.share_weight, m.share_gemini_pct, m.share_3p_pct,
 	m.device_token_prefix, m.enabled, m.last_heartbeat_at, m.agent_version,
 	m.agent_os, m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at,
-	(SELECT COUNT(1) FROM member_tokens mt WHERE mt.member_id = m.id AND mt.carpool_id = m.carpool_id)
+	(SELECT COUNT(DISTINCT COALESCE(NULLIF(mt.device_id, ''), 'tok:' || mt.id))
+	 FROM member_tokens mt
+	 WHERE mt.member_id = m.id
+	   AND mt.carpool_id = m.carpool_id
+	   AND mt.last_used_at != ''
+	   AND mt.last_used_at >= ?
+	   AND (
+	     mt.account_match = 'matched'
+	     OR (mt.last_usage_at != '' AND mt.last_usage_at >= ?)
+	     OR (mt.account_match IN ('unknown', '') AND mt.last_used_at >= ?)
+	   )
+	) AS device_count
 `
 
 func (s *ServerStore) ListMembers(carpoolID int64) ([]Member, error) {
@@ -2335,12 +2543,13 @@ func (s *ServerStore) ListMembersContext(ctx context.Context, carpoolID int64) (
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	cutoff7d := s.activeDeviceCutoff(s.nowUTC())
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+memberSelectCols+`
 		FROM members m
 		WHERE m.carpool_id=?
 		ORDER BY m.id ASC
-	`, carpoolID)
+	`, cutoff7d, cutoff7d, cutoff7d, carpoolID)
 	if err != nil {
 		return nil, err
 	}
@@ -2357,11 +2566,19 @@ func (s *ServerStore) ListMembersContext(ctx context.Context, carpoolID int64) (
 }
 
 func (s *ServerStore) GetMemberByIDInCarpool(carpoolID, memberID int64) (*Member, error) {
-	m, err := scanMember(s.db.QueryRow(`
+	return s.getMemberByIDInCarpoolAt(context.Background(), carpoolID, memberID, s.nowUTC())
+}
+
+func (s *ServerStore) getMemberByIDInCarpoolAt(ctx context.Context, carpoolID, memberID int64, now time.Time) (*Member, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cutoff7d := s.activeDeviceCutoff(now)
+	m, err := scanMember(s.db.QueryRowContext(ctx, `
 		SELECT `+memberSelectCols+`
 		FROM members m
 		WHERE m.carpool_id=? AND m.id=?
-	`, carpoolID, memberID))
+	`, cutoff7d, cutoff7d, cutoff7d, carpoolID, memberID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2370,11 +2587,12 @@ func (s *ServerStore) GetMemberByIDInCarpool(carpoolID, memberID int64) (*Member
 
 func (s *ServerStore) GetMemberByEmail(carpoolID int64, email string) (*Member, error) {
 	norm := scanner.NormalizeEmail(email)
+	cutoff7d := s.activeDeviceCutoff(s.nowUTC())
 	m, err := scanMember(s.db.QueryRow(`
 		SELECT `+memberSelectCols+`
 		FROM members m
 		WHERE m.carpool_id=? AND m.email=?
-	`, carpoolID, norm))
+	`, cutoff7d, cutoff7d, cutoff7d, carpoolID, norm))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2393,12 +2611,13 @@ func (s *ServerStore) FindMemberByTGUserIDContext(ctx context.Context, carpoolID
 	if uid == "" {
 		return nil, nil
 	}
+	cutoff7d := s.activeDeviceCutoff(s.nowUTC())
 	m, err := scanMember(s.db.QueryRowContext(ctx, `
 		SELECT `+memberSelectCols+`
 		FROM members m
 		WHERE m.carpool_id=? AND m.tg_user_id=?
 		LIMIT 1
-	`, carpoolID, uid))
+	`, cutoff7d, cutoff7d, cutoff7d, carpoolID, uid))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2429,7 +2648,7 @@ func (s *ServerStore) CreateMember(carpoolID int64, email, name, note, tgUserID,
 	if err != nil {
 		return nil, "", err
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
+	now := s.nowUTC().Format(time.RFC3339)
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -2456,9 +2675,9 @@ func (s *ServerStore) CreateMember(carpoolID int64, email, name, note, tgUserID,
 		return nil, "", err
 	}
 	if _, err = tx.Exec(`
-		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, client_type, label, created_at)
-		VALUES(?, ?, ?, ?, 'go', '默认设备', ?)
-	`, memberID, carpoolID, hash, prefix, now); err != nil {
+		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, client_type, label, account_match, agent_os, created_at, last_used_at)
+		VALUES(?, ?, ?, ?, 'go', '默认设备', 'unknown', '', ?, ?)
+	`, memberID, carpoolID, hash, prefix, now, now); err != nil {
 		return nil, "", err
 	}
 	if err = tx.Commit(); err != nil {
@@ -2519,12 +2738,15 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 		return nil, ErrInvalidEmail
 	}
 	ct := NormalizeClientType(clientType)
-	deviceID = strings.TrimSpace(deviceID)
+	deviceID = NormalizeDeviceID(deviceID)
+	agentOS = NormalizeAgentOS(agentOS)
+	agentVersion = strings.TrimSpace(agentVersion)
 	label = strings.TrimSpace(label)
 	if label == "" {
 		label = ct
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
+	nowUTC := s.nowUTC()
+	now := nowUTC.Format(time.RFC3339)
 
 	plain, hash, prefix, err := GenerateSecretToken(deviceTokenPrefix)
 	if err != nil {
@@ -2593,8 +2815,8 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 		}
 		tokRes, err := tx.Exec(`
 			INSERT INTO member_tokens(
-				member_id, carpool_id, token_hash, token_prefix, client_type, label, device_id, agent_os, agent_version, created_at, last_used_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				member_id, carpool_id, token_hash, token_prefix, client_type, label, device_id, account_match, agent_os, agent_version, created_at, last_used_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?)
 		`, memberID, cp.ID, hash, prefix, ct, label, deviceID, agentOS, agentVersion, now, now)
 		if err != nil {
 			return nil, err
@@ -2637,7 +2859,7 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 					return nil, ErrInvalidEnrollGrant
 				}
 				expT, pErr := parseStrictRFC3339UTC(expStr)
-				if pErr != nil || !expT.After(time.Now().UTC()) {
+				if pErr != nil || !expT.After(s.nowUTC()) {
 					return nil, ErrInvalidEnrollGrant
 				}
 				updRes, uErr := tx.Exec(`
@@ -2658,8 +2880,8 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 
 		if deviceID != "" {
 			err = tx.QueryRow(`
-				SELECT id FROM member_tokens WHERE carpool_id=? AND member_id=? AND device_id=? LIMIT 1
-			`, cp.ID, memberID, deviceID).Scan(&tokID)
+				SELECT id FROM member_tokens WHERE carpool_id=? AND member_id=? AND device_id=? AND client_type=? LIMIT 1
+			`, cp.ID, memberID, deviceID, ct).Scan(&tokID)
 			if errors.Is(err, sql.ErrNoRows) {
 				tokID = 0
 			} else if err != nil {
@@ -2677,19 +2899,40 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 		} else {
 			tokRes, insertErr := tx.Exec(`
 				INSERT INTO member_tokens(
-					member_id, carpool_id, token_hash, token_prefix, client_type, label, device_id, agent_os, agent_version, created_at, last_used_at
-				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					member_id, carpool_id, token_hash, token_prefix, client_type, label, device_id, account_match, agent_os, agent_version, created_at, last_used_at
+				) VALUES(?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?)
 			`, memberID, cp.ID, hash, prefix, ct, label, deviceID, agentOS, agentVersion, now, now)
 			if insertErr != nil {
 				return nil, insertErr
 			}
 			tokID, _ = tokRes.LastInsertId()
 		}
-		if _, err = tx.Exec(`
-			UPDATE members SET device_token_hash=?, device_token_prefix=?, last_heartbeat_at=?, agent_version=?, agent_os=?
-			WHERE id=? AND carpool_id=?
-		`, hash, prefix, now, agentVersion, agentOS, memberID, cp.ID); err != nil {
+		protectCutoff := nowUTC.Add(-secondaryHeartbeatProtectWindow).Format(time.RFC3339)
+		var activeMatched int
+		if err = tx.QueryRow(`
+			SELECT COUNT(1) FROM member_tokens
+			WHERE carpool_id=? AND member_id=?
+			  AND id != ?
+			  AND account_match = 'matched'
+			  AND last_used_at != ''
+			  AND last_used_at >= ?
+		`, cp.ID, memberID, tokID, protectCutoff).Scan(&activeMatched); err != nil {
 			return nil, err
+		}
+		if activeMatched > 0 {
+			if _, err = tx.Exec(`
+				UPDATE members SET device_token_hash=?, device_token_prefix=?
+				WHERE id=? AND carpool_id=?
+			`, hash, prefix, memberID, cp.ID); err != nil {
+				return nil, err
+			}
+		} else {
+			if _, err = tx.Exec(`
+				UPDATE members SET device_token_hash=?, device_token_prefix=?, last_heartbeat_at=?, agent_version=?, agent_os=?
+				WHERE id=? AND carpool_id=?
+			`, hash, prefix, now, agentVersion, agentOS, memberID, cp.ID); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -2785,8 +3028,8 @@ func (s *ServerStore) ResetMemberTokenAndGrant(carpoolID, memberID int64, ttl ti
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
-	nowUTC := time.Now().UTC()
-	now := nowUTC.Format(time.RFC3339Nano)
+	nowUTC := s.nowUTC()
+	now := nowUTC.Format(time.RFC3339)
 	exp := nowUTC.Add(ttl)
 
 	tx, err := s.db.Begin()
@@ -2809,9 +3052,9 @@ func (s *ServerStore) ResetMemberTokenAndGrant(carpoolID, memberID int64, ttl ti
 		return "", "", time.Time{}, err
 	}
 	if _, err = tx.Exec(`
-		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, client_type, label, created_at)
-		VALUES(?, ?, ?, ?, 'go', '重置后默认设备', ?)
-	`, memberID, carpoolID, hash, prefix, now); err != nil {
+		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, client_type, label, account_match, agent_os, created_at, last_used_at)
+		VALUES(?, ?, ?, ?, 'go', '重置后默认设备', 'unknown', '', ?, ?)
+	`, memberID, carpoolID, hash, prefix, now, now); err != nil {
 		return "", "", time.Time{}, err
 	}
 	if _, err = tx.Exec(`
@@ -2843,7 +3086,10 @@ func (s *ServerStore) GetMemberByDeviceTokenAt(plainToken string, now time.Time)
 	if err != nil {
 		return nil, 0, err
 	}
-	m, err := s.GetMemberByIDInCarpool(carpoolID, memberID)
+	if now.IsZero() {
+		now = s.nowUTC()
+	}
+	m, err := s.getMemberByIDInCarpoolAt(context.Background(), carpoolID, memberID, now)
 	if err != nil || m == nil {
 		return m, 0, err
 	}
@@ -2908,29 +3154,85 @@ func (s *ServerStore) DeleteMemberDevice(carpoolID, memberID, tokenID int64) err
 	return tx.Commit()
 }
 
-func (s *ServerStore) UpdateMemberHeartbeat(carpoolID, memberID, tokenID int64, agentVersion, agentOS, detectedMask, matchStatus string, filteredCount int, hasUsage bool, now time.Time) error {
-	ts := now.UTC().Format(time.RFC3339)
-	if _, err := s.db.Exec(`
-		UPDATE members
-		SET last_heartbeat_at=?, agent_version=?, agent_os=?, detected_account_mask=?, account_match_status=?, filtered_count=?
-		WHERE carpool_id=? AND id=?
-	`, ts, strings.TrimSpace(agentVersion), strings.TrimSpace(agentOS), strings.TrimSpace(detectedMask), strings.TrimSpace(matchStatus), filteredCount, carpoolID, memberID); err != nil {
-		return err
+// RecordTokenHeartbeat 记录单设备心跳与状态回填；未登录/未匹配且无流水的副机在近 10m 有已匹配主设备活跃时不覆盖成员级摘要。
+func (s *ServerStore) RecordTokenHeartbeat(carpoolID, memberID, tokenID int64, rawDeviceID, agentVersion, agentOS, detectedMask, matchStatus string, filteredCount int, hasUsage bool, now time.Time) error {
+	if now.IsZero() {
+		now = s.nowUTC()
 	}
+	nowUTC := now.UTC()
+	ts := nowUTC.Format(time.RFC3339)
+	normDeviceID := NormalizeDeviceID(rawDeviceID)
+	normOS := NormalizeAgentOS(agentOS)
+	ver := strings.TrimSpace(agentVersion)
+	status := strings.TrimSpace(matchStatus)
+	if status == "" {
+		status = "unknown"
+	}
+	mask := strings.TrimSpace(detectedMask)
+	if status != "matched" {
+		mask = ""
+	}
+	if filteredCount < 0 {
+		filteredCount = 0
+	}
+
 	if tokenID > 0 {
 		if hasUsage {
-			_, _ = s.db.Exec(`
-				UPDATE member_tokens SET agent_version=?, agent_os=?, account_match=?, last_used_at=?, last_usage_at=?
-				WHERE id=? AND carpool_id=? AND member_id=?
-			`, strings.TrimSpace(agentVersion), strings.TrimSpace(agentOS), strings.TrimSpace(matchStatus), ts, ts, tokenID, carpoolID, memberID)
+			if _, err := s.db.Exec(`
+				UPDATE member_tokens
+				SET agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
+				    agent_os = CASE WHEN ? != '' THEN ? ELSE agent_os END,
+				    device_id = CASE WHEN ? != '' THEN ? ELSE device_id END,
+				    account_match = ?,
+				    last_used_at = ?,
+				    last_usage_at = ?
+				WHERE id = ? AND carpool_id = ? AND member_id = ?
+			`, ver, ver, normOS, normOS, normDeviceID, normDeviceID, status, ts, ts, tokenID, carpoolID, memberID); err != nil {
+				return err
+			}
 		} else {
-			_, _ = s.db.Exec(`
-				UPDATE member_tokens SET agent_version=?, agent_os=?, account_match=?, last_used_at=?
-				WHERE id=? AND carpool_id=? AND member_id=?
-			`, strings.TrimSpace(agentVersion), strings.TrimSpace(agentOS), strings.TrimSpace(matchStatus), ts, tokenID, carpoolID, memberID)
+			if _, err := s.db.Exec(`
+				UPDATE member_tokens
+				SET agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
+				    agent_os = CASE WHEN ? != '' THEN ? ELSE agent_os END,
+				    device_id = CASE WHEN ? != '' THEN ? ELSE device_id END,
+				    account_match = ?,
+				    last_used_at = ?
+				WHERE id = ? AND carpool_id = ? AND member_id = ?
+			`, ver, ver, normOS, normOS, normDeviceID, normDeviceID, status, ts, tokenID, carpoolID, memberID); err != nil {
+				return err
+			}
+		}
+
+		if status == "mismatched" && !hasUsage {
+			protectCutoff := nowUTC.Add(-secondaryHeartbeatProtectWindow).Format(time.RFC3339)
+			var activeMatched int
+			if err := s.db.QueryRow(`
+				SELECT COUNT(1) FROM member_tokens
+				WHERE carpool_id = ? AND member_id = ?
+				  AND id != ?
+				  AND account_match = 'matched'
+				  AND last_used_at != ''
+				  AND last_used_at >= ?
+			`, carpoolID, memberID, tokenID, protectCutoff).Scan(&activeMatched); err != nil {
+				return err
+			}
+			if activeMatched > 0 {
+				return nil
+			}
 		}
 	}
-	return nil
+
+	_, err := s.db.Exec(`
+		UPDATE members
+		SET last_heartbeat_at = ?, agent_version = ?, agent_os = ?, detected_account_mask = ?, account_match_status = ?, filtered_count = ?
+		WHERE carpool_id = ? AND id = ?
+	`, ts, ver, normOS, mask, status, filteredCount, carpoolID, memberID)
+	return err
+}
+
+func (s *ServerStore) UpdateMemberHeartbeat(carpoolID, memberID, tokenID int64, agentVersion, agentOS, detectedMask, matchStatus string, filteredCount int, hasUsage bool, now time.Time) error {
+	return s.RecordTokenHeartbeat(carpoolID, memberID, tokenID, "", agentVersion, agentOS, detectedMask, matchStatus, filteredCount, hasUsage, now)
 }
 
 // --- Usage Events ---
@@ -4695,18 +4997,7 @@ func containsInt64(slice []int64, target int64) bool {
 }
 
 func (s *ServerStore) GetMemberByIDInCarpoolContext(ctx context.Context, carpoolID, memberID int64) (*Member, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	m, err := scanMember(s.db.QueryRowContext(ctx, `
-		SELECT `+memberSelectCols+`
-		FROM members m
-		WHERE m.carpool_id=? AND m.id=?
-	`, carpoolID, memberID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return m, err
+	return s.getMemberByIDInCarpoolAt(ctx, carpoolID, memberID, s.nowUTC())
 }
 
 // CreateTGBindTokenContext 为指定成员生成一次性个人 Telegram 绑定码（仅存 SHA-256 哈希，清理已过期或已使用记录）。

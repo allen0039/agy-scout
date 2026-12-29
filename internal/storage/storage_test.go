@@ -401,8 +401,8 @@ PRAGMA user_version = 2;
 	defer store.Close()
 
 	var userVer int
-	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 11 {
-		t.Fatalf("expected user_version=11, got %d (err=%v)", userVer, err)
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 12 {
+		t.Fatalf("expected user_version=12, got %d (err=%v)", userVer, err)
 	}
 
 	cps, err := store.ListCarpools()
@@ -492,8 +492,8 @@ func TestMigrateV3ToV4BackfillsOrchestratorPricing(t *testing.T) {
 		t.Fatalf("OpenServerStore migrate v3->v7: %v", err)
 	}
 	var userVer int
-	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 11 {
-		t.Fatalf("expected user_version=11, got %d (err=%v)", userVer, err)
+	if err := store2.db.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 12 {
+		t.Fatalf("expected user_version=12, got %d (err=%v)", userVer, err)
 	}
 
 	toMap := func(list []pricing.ModelPrice) map[string]pricing.ModelPrice {
@@ -584,8 +584,8 @@ func TestCarpoolPlanNameMigrationAndUpdate(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
 		t.Fatalf("PRAGMA user_version: %v", err)
 	}
-	if ver != 11 {
-		t.Fatalf("expected user_version=11, got %d", ver)
+	if ver != 12 {
+		t.Fatalf("expected user_version=12, got %d", ver)
 	}
 
 	cp, _, err := store.CreateCarpool("套餐测试车队", 4)
@@ -848,8 +848,8 @@ PRAGMA user_version = 5;
 		t.Fatalf("OpenServerStore clean v5->v6: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
-		t.Fatalf("expected user_version=11 after clean upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 12 {
+		t.Fatalf("expected user_version=12 after clean upgrade, got %d err=%v", verClean, err)
 	}
 	legM, err := stClean.GetMemberByEmail(1, "legacy@example.com")
 	if err != nil || legM == nil || !legM.TGNotifyAlerts || !legM.TGNotifyDigest || !legM.TGNotifyPoolLow || legM.TGMutedUntil != "" {
@@ -1122,8 +1122,8 @@ PRAGMA user_version = 6;
 		t.Fatalf("OpenServerStore clean v6->v7: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
-		t.Fatalf("expected user_version=11 after clean v6 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 12 {
+		t.Fatalf("expected user_version=12 after clean v6 upgrade, got %d err=%v", verClean, err)
 	}
 	adj, err := stClean.CreateUsageAdjustment(1, 1, pricing.PoolGemini, 123.45, time.Now().UTC(), "迁移后补录", time.Now().UTC())
 	if err != nil || adj.ID == 0 {
@@ -1218,8 +1218,8 @@ PRAGMA user_version = 7;
 		t.Fatalf("OpenServerStore clean v7->v8: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
-		t.Fatalf("expected user_version=11 after clean v7 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 12 {
+		t.Fatalf("expected user_version=12 after clean v7 upgrade, got %d err=%v", verClean, err)
 	}
 	cols := map[string]bool{}
 	rows, err := stClean.db.Query(`PRAGMA table_info(carpool_quota_snapshots)`)
@@ -1677,8 +1677,8 @@ PRAGMA user_version = 8;
 		t.Fatalf("OpenServerStore clean v8->v9: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
-		t.Fatalf("expected user_version=11 after clean v8 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 12 {
+		t.Fatalf("expected user_version=12 after clean v8 upgrade, got %d err=%v", verClean, err)
 	}
 	cols := map[string]bool{}
 	rows, err := stClean.db.Query(`PRAGMA table_info(carpool_quota_snapshots)`)
@@ -1955,8 +1955,8 @@ PRAGMA user_version = 9;
 		t.Fatalf("OpenServerStore clean v9->v10: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
-		t.Fatalf("expected user_version=11 after clean v9 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 12 {
+		t.Fatalf("expected user_version=12 after clean v9 upgrade, got %d err=%v", verClean, err)
 	}
 	cols := map[string]bool{}
 	rows, err := stClean.db.Query(`PRAGMA table_info(pool_settings)`)
@@ -2305,8 +2305,8 @@ PRAGMA user_version = 10;
 		t.Fatalf("OpenServerStore clean v10->v11: %v", err)
 	}
 	var verClean int
-	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 11 {
-		t.Fatalf("expected user_version=11 after clean v10 upgrade, got %d err=%v", verClean, err)
+	if err := stClean.db.QueryRow(`PRAGMA user_version`).Scan(&verClean); err != nil || verClean != 12 {
+		t.Fatalf("expected user_version=12 after clean v10 upgrade, got %d err=%v", verClean, err)
 	}
 	psList, err := stClean.ListPoolSettings(1)
 	if err != nil || len(psList) != 2 {

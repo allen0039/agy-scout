@@ -11,7 +11,8 @@ import (
 
 type dashboardMemberDTO struct {
 	guard.MemberEvaluation
-	IsSelf bool `json:"is_self"`
+	IsSelf  bool `json:"is_self"`
+	TGBound bool `json:"tg_bound"`
 }
 
 type dashboardTeamStats struct {
@@ -90,6 +91,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	membersDTO := make([]dashboardMemberDTO, 0, len(rep.Members))
 	for _, me := range rep.Members {
 		dtoEval := me
+		activePoolWindowSpent := dtoEval.TotalSpent
 		if singlePool {
 			memberPoolSpent := me.ClaudeSpent
 			if poolFilter == pricing.PoolGemini {
@@ -98,6 +100,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			} else {
 				dtoEval.ManualAdjustmentUSD = me.ClaudeAdjustmentUSD
 			}
+			activePoolWindowSpent = memberPoolSpent
 			if poolTotalSpent > 0 && memberPoolSpent > 0 {
 				dtoEval.TeamSharePct = round2Dash((memberPoolSpent / poolTotalSpent) * 100.0)
 			} else {
@@ -151,9 +154,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		}
 		if dtoEval.Member.Enabled {
 			teamStats.EnabledMembers++
-		}
-		if dtoEval.Member.DeviceCount > 0 {
-			teamStats.TotalDevices += dtoEval.Member.DeviceCount
+			if dtoEval.Member.DeviceCount > 0 {
+				teamStats.TotalDevices += dtoEval.Member.DeviceCount
+			}
 		}
 		for _, rs := range dtoEval.RuleStatuses {
 			if singlePool && rs.Pool != poolFilter && rs.Pool != pricing.PoolAll {
@@ -167,9 +170,14 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			}
 		}
 
+		if !me.Member.Enabled && activePoolWindowSpent <= 0 {
+			continue
+		}
+
 		membersDTO = append(membersDTO, dashboardMemberDTO{
 			MemberEvaluation: dtoEval,
 			IsSelf:           selfID > 0 && me.Member.ID == selfID,
+			TGBound:          strings.TrimSpace(me.Member.TGUserID) != "",
 		})
 	}
 

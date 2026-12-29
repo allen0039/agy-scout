@@ -1774,3 +1774,190 @@ func TestIngestOfficialResetConditional5hCascadeAndNotificationDedup(t *testing.
 		t.Fatalf("expected alert message to note skipped 5h cascade, got %q", alerts2[0].Message)
 	}
 }
+
+func TestDashboardDisabledMembersReconciliationAndAdminList(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	store.SetNowFunc(func() time.Time { return now })
+
+	boot, err := store.EnsureBootstrap("agys_own_disabled_dash_secret")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	srv := New(store)
+	srv.nowFunc = func() time.Time { return now }
+	srv.engine.SetNowFunc(func() time.Time { return now })
+
+	// Owner login cookie.
+	rLogin := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "agys_own_disabled_dash_secret"}, nil, "")
+	if rLogin.Code != http.StatusOK {
+		t.Fatalf("owner login failed: %d body=%s", rLogin.Code, rLogin.Body.String())
+	}
+	var ownerCookie *http.Cookie
+	for _, c := range rLogin.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
+		}
+	}
+	if ownerCookie == nil {
+		t.Fatalf("missing owner session cookie")
+	}
+
+	mActive, _, err := store.CreateMember(boot.DefaultCarpool.ID, "act@example.com", "Active", "", "123456", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember active: %v", err)
+	}
+	mDisSpend, _, err := store.CreateMember(boot.DefaultCarpool.ID, "dis-spend@example.com", "DisSpend", "", "", storage.RoleMember, 1, 50, 50)
+	if err != nil {
+		t.Fatalf("CreateMember disSpend: %v", err)
+	}
+	mDisZero, _, err := store.CreateMember(boot.DefaultCarpool.ID, "dis-zero@example.com", "DisZero", "", "", storage.RoleMember, 1, 50, 50)
+	if err != nil {
+		t.Fatalf("CreateMember disZero: %v", err)
+	}
+
+	// Spend on active ($10) and disSpend ($20) in claude_gpt pool; disZero has $0 spend.
+	if _, err := store.InsertUsageEvents(boot.DefaultCarpool.ID, mActive.ID, []scanner.UsageRecord{
+		{SessionHash: "dact000000000001", StepIndex: 1, CreatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 500_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents active: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(boot.DefaultCarpool.ID, mDisSpend.ID, []scanner.UsageRecord{
+		{SessionHash: "ddis000000000001", StepIndex: 1, CreatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339), Model: "claude-opus-5-5", OutputTokens: 1_000_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents disSpend: %v", err)
+	}
+
+	// Add a rule that triggers on spend >= 10% of pool cap; disabled members must NOT inflate warn/critical counts.
+	if _, err := store.CreateLimitRule(boot.DefaultCarpool.ID, storage.LimitRule{
+		Name:            "禁用过滤规则",
+		Pool:            "claude_gpt",
+		WindowType:      "rolling",
+		WindowSeconds:   86400,
+		Basis:           "pool",
+		ReferenceWindow: "7d",
+		WarnPct:         25,
+		LimitPct:        35,
+		CooldownMinutes: 30,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatalf("CreateLimitRule: %v", err)
+	}
+
+	// Disable both disSpend and disZero.
+	for _, dm := range []*storage.Member{mDisSpend, mDisZero} {
+		if _, err := store.UpdateMember(boot.DefaultCarpool.ID, dm.ID, storage.MemberUpdateInput{
+			Name:           dm.Name,
+			Role:           dm.Role,
+			ShareWeight:    dm.ShareWeight,
+			ShareGeminiPct: dm.ShareGeminiPct,
+			Share3PPct:     dm.Share3PPct,
+			Enabled:        false,
+		}); err != nil {
+			t.Fatalf("disable member %s: %v", dm.Email, err)
+		}
+	}
+
+	// Dashboard pool=all should include Active + DisSpend (reconciling $30), omit DisZero,
+	// count only Active's device (1) in total_devices, and have 0 warn/critical rules (Active is $10/$50 = 20% < 25%).
+	rDash := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool=all", nil, ownerCookie, "")
+	if rDash.Code != http.StatusOK {
+		t.Fatalf("dashboard expected 200, got %d body=%s", rDash.Code, rDash.Body.String())
+	}
+	var dash struct {
+		TeamStats struct {
+			TotalSpentUSD  float64 `json:"total_spent_usd"`
+			EnabledMembers int     `json:"enabled_members"`
+			TotalDevices   int     `json:"total_devices"`
+			WarnRules      int     `json:"warn_rules"`
+			CriticalRules  int     `json:"critical_rules"`
+		} `json:"team_stats"`
+		Members []struct {
+			Member struct {
+				ID      int64 `json:"id"`
+				Enabled bool  `json:"enabled"`
+			} `json:"member"`
+			TotalSpentUSD float64 `json:"total_spent_usd"`
+			TGBound       bool    `json:"tg_bound"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal(rDash.Body.Bytes(), &dash); err != nil {
+		t.Fatalf("decode dashboard: %v", err)
+	}
+	if dash.TeamStats.EnabledMembers != 1 || dash.TeamStats.TotalDevices != 1 {
+		t.Fatalf("expected enabled_members=1 total_devices=1, got %+v", dash.TeamStats)
+	}
+	if dash.TeamStats.WarnRules != 0 || dash.TeamStats.CriticalRules != 0 {
+		t.Fatalf("disabled members must not pollute warn/critical rules, got %+v", dash.TeamStats)
+	}
+	if len(dash.Members) != 2 {
+		t.Fatalf("expected 2 members (active + historical-spend disabled), got %d: %+v", len(dash.Members), dash.Members)
+	}
+	sumSpent := 0.0
+	sawActive, sawDisSpend := false, false
+	for _, m := range dash.Members {
+		sumSpent += m.TotalSpentUSD
+		if m.Member.ID == mDisZero.ID {
+			t.Fatalf("0-spend disabled member must be omitted from /api/dashboard")
+		}
+		if m.Member.ID == mActive.ID {
+			sawActive = true
+			if !m.TGBound {
+				t.Fatalf("expected tg_bound=true for active member with tg_user_id")
+			}
+		}
+		if m.Member.ID == mDisSpend.ID {
+			sawDisSpend = true
+			if m.TGBound {
+				t.Fatalf("expected tg_bound=false for disSpend member without tg_user_id")
+			}
+		}
+	}
+	if !sawActive || !sawDisSpend {
+		t.Fatalf("expected both active and disSpend in /api/dashboard, got %+v", dash.Members)
+	}
+	if math.Abs(sumSpent-dash.TeamStats.TotalSpentUSD) > 0.01 || math.Abs(dash.TeamStats.TotalSpentUSD-30.0) > 0.01 {
+		t.Fatalf("expected member spend sum ($%.2f) == team total ($%.2f) == $30.00", sumSpent, dash.TeamStats.TotalSpentUSD)
+	}
+
+	// Single-pool view where disSpend also has $0 spend (gemini) should omit both disabled members.
+	rGem := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool=gemini", nil, ownerCookie, "")
+	if rGem.Code != http.StatusOK {
+		t.Fatalf("dashboard gemini expected 200, got %d", rGem.Code)
+	}
+	var dashGem struct {
+		Members []struct {
+			Member struct {
+				ID int64 `json:"id"`
+			} `json:"member"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal(rGem.Body.Bytes(), &dashGem); err != nil {
+		t.Fatalf("decode dashboard gemini: %v", err)
+	}
+	if len(dashGem.Members) != 1 || dashGem.Members[0].Member.ID != mActive.ID {
+		t.Fatalf("expected only active member in gemini pool with 0 disabled spend, got %+v", dashGem.Members)
+	}
+
+	// /api/admin/members must still return all 3 members (including 0-spend disabled member).
+	rAdmin := doJSONReq(srv, http.MethodGet, "/api/admin/members", nil, ownerCookie, "")
+	if rAdmin.Code != http.StatusOK {
+		t.Fatalf("admin members expected 200, got %d", rAdmin.Code)
+	}
+	var adminResp struct {
+		Members []struct {
+			ID int64 `json:"id"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal(rAdmin.Body.Bytes(), &adminResp); err != nil {
+		t.Fatalf("decode admin members: %v", err)
+	}
+	if len(adminResp.Members) != 3 {
+		t.Fatalf("expected /api/admin/members to return all 3 members, got %d", len(adminResp.Members))
+	}
+}

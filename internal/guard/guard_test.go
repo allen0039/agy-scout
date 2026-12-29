@@ -2179,3 +2179,136 @@ func TestNotifyPoolOfficialResetDetailedSkipped5hMessage(t *testing.T) {
 		t.Fatalf("expected skipped 5h notice text, got %q", disp.teamAlerts[0].Message)
 	}
 }
+
+func TestDisabledMemberQuotaSemantics(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	store.SetNowFunc(func() time.Time { return now })
+
+	cp, _, err := store.CreateCarpool("禁用语义测试车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	mActive, _, err := store.CreateMember(cp.ID, "active@example.com", "Active", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember active: %v", err)
+	}
+	mDisabled, _, err := store.CreateMember(cp.ID, "disabled@example.com", "Disabled", "", "", storage.RoleMember, 2, 40, 50)
+	if err != nil {
+		t.Fatalf("CreateMember disabled: %v", err)
+	}
+
+	// Explicit override on disabled member must still be overridden by !Enabled -> 0% / "disabled".
+	if err := store.SetMemberQuotaOverrides(cp.ID, mDisabled.ID, []storage.MemberQuotaOverride{
+		{Pool: pricing.PoolGemini, WindowKey: "7d", QuotaPct: 60},
+		{Pool: pricing.PoolClaudeGPT, WindowKey: "7d", QuotaPct: 60},
+		{Pool: pricing.PoolClaudeGPT, WindowKey: "5h", QuotaPct: 60},
+	}); err != nil {
+		t.Fatalf("SetMemberQuotaOverrides: %v", err)
+	}
+
+	// Historical spend on disabled member (claude-opus-5-5: 1M output = $20, exceeds 5h/7d thresholds on any normal share).
+	if _, err := store.InsertUsageEvents(cp.ID, mDisabled.ID, []scanner.UsageRecord{
+		{
+			SessionHash:  "dis1000000000001",
+			StepIndex:    1,
+			CreatedAt:    now.Add(-10 * time.Minute).Format(time.RFC3339),
+			Model:        "claude-opus-5-5",
+			OutputTokens: 1_000_000,
+		},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents disabled: %v", err)
+	}
+	// Active member spend ($10).
+	if _, err := store.InsertUsageEvents(cp.ID, mActive.ID, []scanner.UsageRecord{
+		{
+			SessionHash:  "act1000000000001",
+			StepIndex:    1,
+			CreatedAt:    now.Add(-10 * time.Minute).Format(time.RFC3339),
+			Model:        "claude-opus-5-5",
+			OutputTokens: 500_000,
+		},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents active: %v", err)
+	}
+
+	// Pool-level rule that would trigger warn/critical on disabled member ($20 / $50 = 40% >= 10% limit).
+	if _, err := store.CreateLimitRule(cp.ID, storage.LimitRule{
+		Name:            "禁用成员测试规则",
+		Pool:            pricing.PoolClaudeGPT,
+		WindowType:      "rolling",
+		WindowSeconds:   86400,
+		Basis:           "pool",
+		ReferenceWindow: "7d",
+		WarnPct:         5,
+		LimitPct:        10,
+		CooldownMinutes: 30,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatalf("CreateLimitRule: %v", err)
+	}
+
+	// Disable the member while preserving overrides, share_pct, and historical usage.
+	if _, err := store.UpdateMember(cp.ID, mDisabled.ID, storage.MemberUpdateInput{
+		Name:           mDisabled.Name,
+		Role:           mDisabled.Role,
+		ShareWeight:    mDisabled.ShareWeight,
+		ShareGeminiPct: 40,
+		Share3PPct:     50,
+		Enabled:        false,
+	}); err != nil {
+		t.Fatalf("UpdateMember disable: %v", err)
+	}
+
+	disp := &captureDispatcher{}
+	eng := New(store, DefaultLocation(), disp)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	rep, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool: %v", err)
+	}
+
+	var evalActive, evalDisabled *MemberEvaluation
+	for i := range rep.Members {
+		switch rep.Members[i].Member.ID {
+		case mActive.ID:
+			evalActive = &rep.Members[i]
+		case mDisabled.ID:
+			evalDisabled = &rep.Members[i]
+		}
+	}
+	if evalActive == nil || evalDisabled == nil {
+		t.Fatalf("expected both active and disabled members in evaluation report")
+	}
+	if evalDisabled.ShareBenchmarkPct != 0 {
+		t.Fatalf("expected disabled ShareBenchmarkPct=0, got %v", evalDisabled.ShareBenchmarkPct)
+	}
+	if evalActive.ShareBenchmarkPct != 100 {
+		t.Fatalf("expected active ShareBenchmarkPct=100, got %v", evalActive.ShareBenchmarkPct)
+	}
+	for _, q := range evalDisabled.Quotas {
+		if q.QuotaPct != 0 || q.QuotaSource != "disabled" || q.CapUSD != 0 || q.Status != "ok" {
+			t.Fatalf("disabled member quota must be 0/disabled/0/ok, got %+v", q)
+		}
+	}
+	for _, rs := range evalDisabled.RuleStatuses {
+		if rs.Status != "ok" {
+			t.Fatalf("disabled member rule status must be ok, got %+v", rs)
+		}
+	}
+
+	// Historical spend must remain included in pool summary and team share reconciliation.
+	claudeSummary := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	if math.Abs(claudeSummary.SpentUSD-30.0) > 0.01 {
+		t.Fatalf("expected claude pool spent=$30 including disabled historical spend, got %.2f", claudeSummary.SpentUSD)
+	}
+	if math.Abs((evalActive.TeamSharePct+evalDisabled.TeamSharePct)-100.0) > 0.05 {
+		t.Fatalf("expected team share sum ~100%%, got %.2f + %.2f", evalActive.TeamSharePct, evalDisabled.TeamSharePct)
+	}
+}

@@ -1193,6 +1193,9 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	}
 
 	resolveMemberQuota := func(m storage.Member, pool, wk string) (pct float64, source string, capUSD float64) {
+		if !m.Enabled {
+			return 0, "disabled", 0
+		}
 		ovWK := wk
 		if ovWK == "today" {
 			ovWK = "7d"
@@ -1325,7 +1328,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				pct, src, capUSD := resolveMemberQuota(m, pool, wk)
 				usedPct := safePct(mSpent, capUSD)
 				status := "ok"
-				if wk != "30d" && wk != "today" {
+				if m.Enabled && wk != "30d" && wk != "today" {
 					if capUSD > 0 && usedPct >= 100 {
 						status = "critical"
 					} else if capUSD > 0 && usedPct >= 80 {
@@ -1425,7 +1428,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 
 			usedPct := safePct(rSpent, baseUSD)
 			status := "ok"
-			if baseUSD > 0 {
+			if m.Enabled && baseUSD > 0 {
 				if r.LimitPct > 0 && usedPct >= r.LimitPct {
 					status = "critical"
 				} else if r.WarnPct > 0 && usedPct >= r.WarnPct {
