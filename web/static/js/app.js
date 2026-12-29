@@ -111,10 +111,14 @@
   function resolveCapTag(capSource) {
     if (capSource === "calibrated") return "实测";
     if (capSource === "estimated") return "推算";
+    if (capSource === "mixed") return "混合";
     return "参考";
   }
 
   function describeCapSource(capSource, capConfidence, samplePct) {
+    if (capSource === "mixed") {
+      return "Gemini 与 Claude/GPT 池校准状态不同，请查看各池独立标记";
+    }
     const pct = Number.isFinite(Number(samplePct)) && Number(samplePct) > 0
       ? ("样本 " + Number(samplePct).toFixed(1) + "%")
       : "";
@@ -129,6 +133,102 @@
       return pct ? ("推算（" + pct + "）") : "推算";
     }
     return "参考容量";
+  }
+
+  function fmtMemberShareVal(v) {
+    const num = Number(v);
+    if (!Number.isFinite(num) || num < 0) return "自动";
+    const rounded = Math.round(num * 100) / 100;
+    return rounded + "%";
+  }
+
+  function computeAllocationPreview(members, overrideMap, pool, wk) {
+    const ovWK = (!wk || wk === "today") ? "7d" : wk;
+    let enabledCount = 0;
+    let fixedCount = 0;
+    let autoCount = 0;
+    let fixedSum = 0;
+    for (const m of (members || [])) {
+      if (!m || !m.enabled) continue;
+      enabledCount++;
+      const k = m.id + "|" + pool + "|" + ovWK;
+      const ovRaw = overrideMap && Object.prototype.hasOwnProperty.call(overrideMap, k) ? Number(overrideMap[k]) : -1;
+      const baseRaw = Number(pool === "claude_gpt" ? m.share_3p_pct : m.share_gemini_pct);
+      if (Number.isFinite(ovRaw) && ovRaw >= 0) {
+        const pct = Math.min(100, ovRaw);
+        fixedCount++;
+        fixedSum += pct;
+      } else if (Number.isFinite(baseRaw) && baseRaw >= 0) {
+        const pct = Math.min(100, baseRaw);
+        fixedCount++;
+        fixedSum += pct;
+      } else {
+        autoCount++;
+      }
+    }
+    const eps = 0.01;
+    const round2 = (x) => Math.round(x * 100) / 100;
+    const remaining = enabledCount === 0 ? 0 : Math.max(0, 100 - fixedSum);
+    let status = "ok";
+    let label = "ok";
+    let cls = "pill ok";
+    if (enabledCount === 0) {
+      status = "no_enabled_members";
+      label = "无启用成员";
+      cls = "pill";
+    } else if (fixedSum > 100 + eps) {
+      status = "over_allocated";
+      label = "超 100%";
+      cls = "pill critical";
+    } else if (autoCount > 0 && fixedSum >= 100 - eps && fixedSum <= 100 + eps) {
+      status = "auto_exhausted";
+      label = "余量归零";
+      cls = "pill warn";
+    } else if (autoCount === 0 && fixedSum < 100 - eps) {
+      status = "under_allocated";
+      label = "未满 100%";
+      cls = "pill warn";
+    }
+    return {
+      pool,
+      windowKey: ovWK,
+      enabledCount,
+      fixedCount,
+      autoCount,
+      fixedSumPct: round2(fixedSum),
+      autoRemainingPct: round2(remaining),
+      status,
+      label,
+      cls,
+    };
+  }
+
+  function formatSharePreviewText(poolLabel, preview) {
+    if (preview.enabledCount === 0) return poolLabel + "：无启用成员";
+    if (preview.status === "over_allocated") {
+      return poolLabel + "：已固定 " + preview.fixedSumPct + "%（超出 100%" + (preview.autoCount > 0 ? "，" + preview.autoCount + " 名自动成员将分得 0%" : "") + "）";
+    }
+    if (preview.status === "auto_exhausted") {
+      return poolLabel + "：已固定 " + preview.fixedSumPct + "% · 余量 0%（" + preview.autoCount + " 名自动成员将分得 0%）";
+    }
+    if (preview.status === "under_allocated") {
+      return poolLabel + "：全员已固定 " + preview.fixedSumPct + "% · 未满 100%（仍有 " + preview.autoRemainingPct + "% 未分配）";
+    }
+    if (preview.autoCount > 0) {
+      return poolLabel + "：已固定 " + preview.fixedSumPct + "% · 余量 " + preview.autoRemainingPct + "% 由 " + preview.autoCount + " 名自动成员按权重均分";
+    }
+    return poolLabel + "：已固定 " + preview.fixedSumPct + "%（ok）";
+  }
+
+  function toastAllocationWarnings(res, fallbackMsg) {
+    const warns = res && Array.isArray(res.allocation_warnings) ? res.allocation_warnings : [];
+    if (warns.length > 0) {
+      const msg = warns.map((w) => w.warning).filter(Boolean).slice(0, 2).join("；");
+      U.toast((fallbackMsg ? fallbackMsg + " · 注意：" : "注意：") + (msg || "存在份额分配异常"));
+      return warns;
+    }
+    if (fallbackMsg) U.toast(fallbackMsg);
+    return [];
   }
 
   /** 仅预警冒泡：保留 warn / critical 规则，隐藏所有 ok 规则。 */
@@ -1833,6 +1933,22 @@
     const mData = await scopedFetch("/api/admin/members", {}, tok);
     if (isStaleToken(tok)) return;
     state.members = mData.members || [];
+    const shareSummaryBox = $("member-share-summary");
+    if (shareSummaryBox) {
+      U.clear(shareSummaryBox);
+      const gemP = computeAllocationPreview(state.members, {}, "gemini", "7d");
+      const claP = computeAllocationPreview(state.members, {}, "claude_gpt", "7d");
+      shareSummaryBox.appendChild(U.el("span", {
+        class: gemP.cls,
+        text: "G 份额：固定 " + gemP.fixedSumPct + "% / 自动 " + gemP.autoCount + " 人" + (gemP.status !== "ok" ? " · " + gemP.label : ""),
+        title: formatSharePreviewText("Gemini", gemP),
+      }));
+      shareSummaryBox.appendChild(U.el("span", {
+        class: claP.cls,
+        text: "C 份额：固定 " + claP.fixedSumPct + "% / 自动 " + claP.autoCount + " 人" + (claP.status !== "ok" ? " · " + claP.label : ""),
+        title: formatSharePreviewText("Claude/GPT", claP),
+      }));
+    }
     const tbody = $("members-tbody");
     U.clear(tbody);
     for (const m of state.members) {
@@ -1853,7 +1969,7 @@
         U.el("td", {}, [U.el("strong", { text: m.name }), U.el("div", { class: "hint", text: m.email })]),
         tgCell,
         U.el("td", { text: m.role }),
-        U.el("td", { text: "w=" + m.share_weight + " | G:" + m.share_gemini_pct + " C:" + m.share_3p_pct }),
+        U.el("td", { text: "w=" + m.share_weight + " | G:" + fmtMemberShareVal(m.share_gemini_pct) + " C:" + fmtMemberShareVal(m.share_3p_pct) }),
         U.el("td", { text: String(m.device_count) }),
         U.el("td", { text: m.enabled ? "启用" : "禁用" }),
         U.el("td", {}, [
@@ -2015,6 +2131,37 @@
     const gp = U.el("input", { type: "number", step: "0.1", value: isEdit ? m.share_gemini_pct : "-1" });
     const p3 = U.el("input", { type: "number", step: "0.1", value: isEdit ? m.share_3p_pct : "-1" });
     const enabled = U.el("input", { type: "checkbox", checked: !isEdit || m.enabled });
+    const sharePreviewBox = U.el("div", { class: "stack", style: "gap:4px;font-size:12px;" });
+    const updateSharePreview = () => {
+      const draftId = isEdit ? m.id : -1;
+      const draftGem = gp.value.trim() === "" ? -1 : Number(gp.value);
+      const draft3p = p3.value.trim() === "" ? -1 : Number(p3.value);
+      const draftMember = {
+        id: draftId,
+        enabled: enabled.checked,
+        share_weight: Number(weight.value || 1),
+        share_gemini_pct: Number.isFinite(draftGem) ? draftGem : -1,
+        share_3p_pct: Number.isFinite(draft3p) ? draft3p : -1,
+      };
+      const nextMembers = isEdit
+        ? (state.members || []).map((it) => (it.id === m.id ? { ...it, ...draftMember } : it))
+        : [...(state.members || []), draftMember];
+      U.clear(sharePreviewBox);
+      for (const [pool, label] of [["gemini", "Gemini"], ["claude_gpt", "Claude/GPT"]]) {
+        const pv = computeAllocationPreview(nextMembers, {}, pool, "7d");
+        const isBad = pv.status === "over_allocated";
+        const isWarn = pv.status === "under_allocated" || pv.status === "auto_exhausted";
+        sharePreviewBox.appendChild(U.el("div", {
+          class: isBad ? "pill critical" : (isWarn ? "pill warn" : "hint"),
+          text: formatSharePreviewText(label, pv),
+        }));
+      }
+    };
+    for (const el of [weight, gp, p3, enabled]) {
+      el.addEventListener("input", updateSharePreview);
+      el.addEventListener("change", updateSharePreview);
+    }
+    updateSharePreview();
     const tok = currentTokens();
     const form = U.el("form", {
       class: "stack",
@@ -2025,16 +2172,17 @@
           share_weight: Number(weight.value || 1), share_gemini_pct: Number(gp.value), share_3p_pct: Number(p3.value), enabled: enabled.checked,
         };
         try {
+          let saveRes = null;
           if (isEdit) {
-            await scopedFetch("/api/admin/members/" + m.id, { method: "PUT", body }, tok);
+            saveRes = await scopedFetch("/api/admin/members/" + m.id, { method: "PUT", body }, tok);
           } else {
             body.email = email.value.trim();
-            await scopedFetch("/api/admin/members", { method: "POST", body }, tok);
+            saveRes = await scopedFetch("/api/admin/members", { method: "POST", body }, tok);
           }
           if (isStaleToken(tok)) return;
           closeModal();
           await loadMembersTab();
-          U.toast("已保存成员");
+          toastAllocationWarnings(saveRes, "已保存成员");
         } catch (err) { if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message); }
       },
     }, [
@@ -2047,6 +2195,7 @@
       U.el("label", { title: "Gemini 池份额百分比" }, ["G 份额% (-1=自动)", gp]),
       U.el("label", { title: "Claude & GPT 池份额百分比" }, ["C 份额% (-1=自动)", p3]),
       U.el("label", { class: "checkbox" }, [enabled, "启用成员"]),
+      sharePreviewBox,
       U.el("button", { type: "submit", class: "btn primary", text: "保存" }),
     ]);
     openModal(isEdit ? "编辑成员" : "添加成员", form);
@@ -2399,16 +2548,62 @@
     for (const o of state.overrides) {
       ovMap[o.member_id + "|" + o.pool + "|" + o.window_key] = o.quota_pct;
     }
+    const matrixWarnBanner = $("matrix-warning-banner");
+    const renderMatrixWarnings = (warns) => {
+      if (!matrixWarnBanner) return;
+      const list = Array.isArray(warns) ? warns.filter((w) => w && w.status !== "ok") : [];
+      if (list.length === 0) {
+        matrixWarnBanner.textContent = "";
+        matrixWarnBanner.classList.add("hidden");
+        return;
+      }
+      matrixWarnBanner.textContent = "非阻塞提醒：" + list.map((w) => w.warning).filter(Boolean).join("；");
+      matrixWarnBanner.classList.remove("hidden");
+    };
+    renderMatrixWarnings(pData.allocation_summaries || []);
+
+    const cols = [["gemini", "5h"], ["gemini", "7d"], ["gemini", "30d"], ["claude_gpt", "5h"], ["claude_gpt", "7d"], ["claude_gpt", "30d"]];
     const mtbody = $("matrix-tbody");
+    const mtfoot = $("matrix-tfoot");
     U.clear(mtbody);
+    const rowInputs = [];
+    const updateMatrixFooter = () => {
+      if (!mtfoot) return;
+      const liveOv = {};
+      for (const row of rowInputs) {
+        cols.forEach(([pool, wk], i) => {
+          const raw = row.inputs[i].value.trim();
+          const num = raw === "" ? -1 : Number(raw);
+          if (Number.isFinite(num) && num >= 0) {
+            liveOv[row.member.id + "|" + pool + "|" + wk] = num;
+          }
+        });
+      }
+      U.clear(mtfoot);
+      const cells = [U.el("td", {}, [U.el("strong", { text: "合计 / 状态" })])];
+      for (const [pool, wk] of cols) {
+        const pv = computeAllocationPreview(state.members, liveOv, pool, wk);
+        const title = formatSharePreviewText((pool === "claude_gpt" ? "Claude/GPT " : "Gemini ") + wk, pv);
+        cells.push(U.el("td", { title }, [
+          U.el("div", { class: "mono", style: "font-size:11px;", text: "固 " + pv.fixedSumPct + "% / 自 " + pv.autoCount }),
+          U.el("span", { class: pv.cls, style: "font-size:10px;", text: pv.label }),
+        ]));
+      }
+      cells.push(U.el("td", { text: "" }));
+      mtfoot.appendChild(U.el("tr", {}, cells));
+    };
+
     for (const m of state.members) {
-      const cols = [["gemini", "5h"], ["gemini", "7d"], ["gemini", "30d"], ["claude_gpt", "5h"], ["claude_gpt", "7d"], ["claude_gpt", "30d"]];
       const inputs = cols.map(([pool, wk]) => {
         const key = m.id + "|" + pool + "|" + wk;
-        return U.el("input", { class: "mini", type: "number", step: "0.1", min: "-1", max: "100", value: ovMap[key] !== undefined ? ovMap[key] : "" });
+        const inp = U.el("input", { class: "mini", type: "number", step: "0.1", min: "-1", max: "100", value: ovMap[key] !== undefined ? ovMap[key] : "" });
+        inp.addEventListener("input", updateMatrixFooter);
+        inp.addEventListener("change", updateMatrixFooter);
+        return inp;
       });
+      rowInputs.push({ member: m, inputs });
       mtbody.appendChild(U.el("tr", {}, [
-        U.el("td", { text: m.name }),
+        U.el("td", { text: m.name + (m.enabled ? "" : " (已停用)") }),
         ...inputs.map((inp) => U.el("td", {}, [inp])),
         U.el("td", {}, [
           U.el("button", { type: "button", class: "btn sm primary", text: "保存", onclick: async () => {
@@ -2416,12 +2611,19 @@
               const raw = inputs[i].value.trim();
               return { pool, window_key: wk, quota_pct: raw === "" ? -1 : Number(raw) };
             });
-            await scopedFetch("/api/admin/members/" + m.id + "/quotas", { method: "PUT", body: { overrides: items } }, tok);
-            U.toast("已保存 " + m.name + " 的百分比覆写");
+            try {
+              const saveRes = await scopedFetch("/api/admin/members/" + m.id + "/quotas", { method: "PUT", body: { overrides: items } }, tok);
+              if (isStaleToken(tok)) return;
+              const warns = toastAllocationWarnings(saveRes, "已保存 " + m.name + " 的百分比覆写");
+              renderMatrixWarnings(warns);
+            } catch (err) {
+              if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message);
+            }
           }}),
         ]),
       ]));
     }
+    updateMatrixFooter();
 
     const rtbody = $("rules-tbody");
     U.clear(rtbody);

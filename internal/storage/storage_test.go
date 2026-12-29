@@ -2632,3 +2632,61 @@ func TestWeeklyAutoResetConditional5hCascade(t *testing.T) {
 		t.Fatalf("manual ForceResetAnchor must cascade low co-temporal 5h, got %+v", s5h)
 	}
 }
+
+func TestMemberShareAndOverrideNaNInfGuards(t *testing.T) {
+	st, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer st.Close()
+
+	cp, _, err := st.CreateCarpool("NaN护栏", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+
+	m, _, err := st.CreateMember(cp.ID, "nan@example.com", "NaNUser", "", "", RoleMember, 1, math.NaN(), math.Inf(1))
+	if err != nil {
+		t.Fatalf("CreateMember NaN/Inf: %v", err)
+	}
+	if m.ShareGeminiPct != -1 || m.Share3PPct != -1 {
+		t.Fatalf("expected CreateMember NaN/Inf to normalize to -1, got G=%v C=%v", m.ShareGeminiPct, m.Share3PPct)
+	}
+
+	mUpd, err := st.UpdateMember(cp.ID, m.ID, MemberUpdateInput{
+		Name:           m.Name,
+		Role:           m.Role,
+		ShareWeight:    1,
+		ShareGeminiPct: math.Inf(-1),
+		Share3PPct:     math.NaN(),
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("UpdateMember NaN/Inf: %v", err)
+	}
+	if mUpd.ShareGeminiPct != -1 || mUpd.Share3PPct != -1 {
+		t.Fatalf("expected UpdateMember NaN/Inf to normalize to -1, got G=%v C=%v", mUpd.ShareGeminiPct, mUpd.Share3PPct)
+	}
+
+	if err := st.SetMemberQuotaOverrides(cp.ID, m.ID, []MemberQuotaOverride{
+		{Pool: pricing.PoolGemini, WindowKey: "5h", QuotaPct: 40},
+		{Pool: pricing.PoolGemini, WindowKey: "7d", QuotaPct: 25},
+		{Pool: pricing.PoolClaudeGPT, WindowKey: "30d", QuotaPct: 10},
+	}); err != nil {
+		t.Fatalf("SetMemberQuotaOverrides seed: %v", err)
+	}
+	if err := st.SetMemberQuotaOverrides(cp.ID, m.ID, []MemberQuotaOverride{
+		{Pool: pricing.PoolGemini, WindowKey: "5h", QuotaPct: math.NaN()},
+		{Pool: pricing.PoolGemini, WindowKey: "7d", QuotaPct: math.Inf(1)},
+		{Pool: pricing.PoolClaudeGPT, WindowKey: "30d", QuotaPct: math.Inf(-1)},
+	}); err != nil {
+		t.Fatalf("SetMemberQuotaOverrides NaN/Inf delete: %v", err)
+	}
+	ovs, err := st.ListMemberQuotaOverrides(cp.ID, m.ID)
+	if err != nil {
+		t.Fatalf("ListMemberQuotaOverrides: %v", err)
+	}
+	if len(ovs) != 0 {
+		t.Fatalf("expected NaN/Inf overrides to be deleted, got %+v", ovs)
+	}
+}

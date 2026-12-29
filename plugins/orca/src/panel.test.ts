@@ -1086,9 +1086,11 @@ test('双池独立展示与校准状态透传（7d + all + remaining 实测场�
 
   // 1. pool_filter='all'
   const normAll = normalizeDashboardDTO(liveFixture, '7d', 'all') as Record<string, any>
-  assert.equal(normAll.team.effective_cap_source, 'calibrated')
+  assert.equal(normAll.team.effective_cap_source, 'mixed')
+  assert.equal(normAll.team.effective_cap_confidence, 'mixed')
   const mAll = normAll.members[0]
-  assert.equal(mAll.effective_cap_source, 'calibrated')
+  assert.equal(mAll.effective_cap_source, 'mixed')
+  assert.equal(mAll.effective_cap_confidence, 'mixed')
   assert.equal(mAll.pool_quotas.gemini.cap_source, 'calibrated')
   assert.ok(Math.abs(mAll.pool_quotas.gemini.remaining_pct - 70.0) < 0.05)
   assert.equal(mAll.pool_quotas.gemini.reference_cap_usd, 2400)
@@ -2735,4 +2737,94 @@ test('today 视图切换为纯自然日账单模式（忽略默认配额告警�
     'today'
   )
   assert.ok(cardCustomRule.includes('card-over'), 'custom calendar_day rule critical must still highlight member card')
+})
+
+test('combineCapSources、quota_source 映射与 mixed 状态展示对齐', async () => {
+  const { combineCapSources, normalizeDashboardDTO } = await import('./api-client.ts')
+  const { describeCapSource, resolveCapTag } = await import('./panel-state.ts')
+
+  assert.equal(combineCapSources([]), 'reference')
+  assert.equal(combineCapSources(['calibrated', 'calibrated']), 'calibrated')
+  assert.equal(combineCapSources(['calibrated', 'reference']), 'mixed')
+  assert.equal(combineCapSources(['estimated', 'reference']), 'mixed')
+
+  assert.equal(resolveCapTag('mixed'), '混合')
+  assert.ok(describeCapSource('mixed').includes('校准状态不同'))
+
+  const memberMixed = resolveMemberEffectiveQuota({
+    ...makeDualMember(),
+    effective_cap_usd: 380,
+    effective_cap_source: 'mixed'
+  })
+  assert.equal(memberMixed.capTag, '混合')
+  assert.equal(memberMixed.isCalibrated, false)
+  assert.equal(memberMixed.isEstimated, false)
+  assert.equal(memberMixed.hasDynamicCap, true)
+
+  const fixture = {
+    window: '7d',
+    pool_filter: 'all',
+    pools: [
+      {
+        pool: 'gemini',
+        window_key: '7d',
+        reference_cap_usd: 200,
+        effective_cap_usd: 300,
+        cap_source: 'calibrated',
+        cap_confidence: 'live',
+        spent_usd: 30,
+        used_pct: 10,
+        remaining_pct: 90,
+        has_official_snapshot: true,
+        official_source: 'manual'
+      },
+      {
+        pool: 'claude_gpt',
+        window_key: '7d',
+        reference_cap_usd: 50,
+        effective_cap_usd: 80,
+        cap_source: 'calibrated',
+        cap_confidence: 'live',
+        spent_usd: 8,
+        used_pct: 10,
+        remaining_pct: 90,
+        has_official_snapshot: true,
+        official_source: 'cli'
+      }
+    ],
+    members: [
+      {
+        member: { id: 1, name: 'Alice', email: 'a@example.com', enabled: true, share_weight: 1 },
+        quotas: [
+          { pool: 'gemini', window_key: '7d', quota_pct: 100, cap_usd: 300, spent_usd: 30, used_pct: 10, status: 'ok' },
+          { pool: 'claude_gpt', window_key: '7d', quota_pct: 100, cap_usd: 80, spent_usd: 8, used_pct: 10, status: 'ok' }
+        ]
+      }
+    ]
+  }
+
+  const normSame = normalizeDashboardDTO(fixture, '7d', 'all') as Record<string, any>
+  assert.equal(normSame.team.effective_cap_source, 'calibrated')
+  assert.equal(normSame.team.effective_cap_confidence, 'live')
+  assert.equal(normSame.pool_quotas.gemini.quota_source, 'manual_official')
+  assert.equal(normSame.pool_quotas.gemini.source, 'manual')
+  assert.equal(normSame.team.pools.gemini.quota_source, 'manual_official')
+  assert.equal(normSame.pool_quotas.claude_gpt.quota_source, 'official_agy_usage')
+  assert.equal(normSame.team.pools.claude_gpt.quota_source, 'official_agy_usage')
+
+  const normDiff = normalizeDashboardDTO(
+    {
+      ...fixture,
+      pools: [
+        { ...fixture.pools[0], has_official_snapshot: false, official_source: '' },
+        { ...fixture.pools[1], cap_source: 'reference', cap_confidence: 'reference' }
+      ]
+    },
+    '7d',
+    'all'
+  ) as Record<string, any>
+  assert.equal(normDiff.team.effective_cap_source, 'mixed')
+  assert.equal(normDiff.team.effective_cap_confidence, 'mixed')
+  assert.equal(normDiff.pool_quotas.gemini.quota_source, 'static_reference')
+  assert.equal(normDiff.team.pools.gemini.quota_source, 'static_reference')
 })

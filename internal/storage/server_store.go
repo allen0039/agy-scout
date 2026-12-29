@@ -2638,10 +2638,10 @@ func (s *ServerStore) CreateMember(carpoolID int64, email, name, note, tgUserID,
 	} else if shareWeight > 1e6 {
 		shareWeight = 1e6
 	}
-	if shareGeminiPct < -1 || shareGeminiPct > 100 {
+	if math.IsNaN(shareGeminiPct) || math.IsInf(shareGeminiPct, 0) || shareGeminiPct < -1 || shareGeminiPct > 100 {
 		shareGeminiPct = -1
 	}
-	if share3PPct < -1 || share3PPct > 100 {
+	if math.IsNaN(share3PPct) || math.IsInf(share3PPct, 0) || share3PPct < -1 || share3PPct > 100 {
 		share3PPct = -1
 	}
 	plain, hash, prefix, err := GenerateSecretToken(deviceTokenPrefix)
@@ -2971,10 +2971,10 @@ func (s *ServerStore) UpdateMember(carpoolID, memberID int64, in MemberUpdateInp
 	} else if in.ShareWeight > 1e6 {
 		in.ShareWeight = 1e6
 	}
-	if in.ShareGeminiPct < -1 || in.ShareGeminiPct > 100 {
+	if math.IsNaN(in.ShareGeminiPct) || math.IsInf(in.ShareGeminiPct, 0) || in.ShareGeminiPct < -1 || in.ShareGeminiPct > 100 {
 		in.ShareGeminiPct = -1
 	}
-	if in.Share3PPct < -1 || in.Share3PPct > 100 {
+	if math.IsNaN(in.Share3PPct) || math.IsInf(in.Share3PPct, 0) || in.Share3PPct < -1 || in.Share3PPct > 100 {
 		in.Share3PPct = -1
 	}
 	enabledInt := 0
@@ -4098,7 +4098,7 @@ func (s *ServerStore) SetMemberQuotaOverrides(carpoolID, memberID int64, items [
 		if wk != "5h" && wk != "7d" && wk != "30d" {
 			return ErrInvalidWindowKey
 		}
-		if it.QuotaPct < 0 {
+		if math.IsNaN(it.QuotaPct) || math.IsInf(it.QuotaPct, 0) || it.QuotaPct < 0 {
 			if _, err = tx.Exec(`
 				DELETE FROM member_quota_overrides WHERE carpool_id=? AND member_id=? AND pool=? AND window_key=?
 			`, carpoolID, memberID, pool, wk); err != nil {

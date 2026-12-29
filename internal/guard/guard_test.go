@@ -2312,3 +2312,280 @@ func TestDisabledMemberQuotaSemantics(t *testing.T) {
 		t.Fatalf("expected team share sum ~100%%, got %.2f + %.2f", evalActive.TeamSharePct, evalDisabled.TeamSharePct)
 	}
 }
+
+func TestTwoPassQuotaAllocation(t *testing.T) {
+	mk := func(id int64, enabled bool, w, gem, cla float64) storage.Member {
+		return storage.Member{
+			ID:             id,
+			Enabled:        enabled,
+			ShareWeight:    w,
+			ShareGeminiPct: gem,
+			Share3PPct:     cla,
+		}
+	}
+
+	cases := []struct {
+		name          string
+		members       []storage.Member
+		overrides     map[string]float64
+		pool          string
+		wk            string
+		wantPct       map[int64]float64
+		wantSrc       map[int64]string
+		wantFixedSum  float64
+		wantAutoRem   float64
+		wantStatus    string
+	}{
+		{
+			name:         "无人固定",
+			members:      []storage.Member{mk(1, true, 1, -1, -1), mk(2, true, 1, -1, -1), mk(3, true, 1, -1, -1), mk(4, true, 1, -1, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 25, 2: 25, 3: 25, 4: 25},
+			wantSrc:      map[int64]string{1: "weight", 2: "weight", 3: "weight", 4: "weight"},
+			wantFixedSum: 0,
+			wantAutoRem:  100,
+			wantStatus:   "ok",
+		},
+		{
+			name:         "部分固定小于100",
+			members:      []storage.Member{mk(1, true, 1, 40, -1), mk(2, true, 1, -1, -1), mk(3, true, 1, -1, -1), mk(4, true, 1, -1, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 40, 2: 20, 3: 20, 4: 20},
+			wantSrc:      map[int64]string{1: "share_pct", 2: "weight", 3: "weight", 4: "weight"},
+			wantFixedSum: 40,
+			wantAutoRem:  60,
+			wantStatus:   "ok",
+		},
+		{
+			name:         "部分固定带权重",
+			members:      []storage.Member{mk(1, true, 1, 40, -1), mk(2, true, 2, -1, -1), mk(3, true, 1, -1, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 40, 2: 40, 3: 20},
+			wantSrc:      map[int64]string{1: "share_pct", 2: "weight", 3: "weight"},
+			wantFixedSum: 40,
+			wantAutoRem:  60,
+			wantStatus:   "ok",
+		},
+		{
+			name:         "部分固定等于100",
+			members:      []storage.Member{mk(1, true, 1, 60, -1), mk(2, true, 1, 40, -1), mk(3, true, 1, -1, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 60, 2: 40, 3: 0},
+			wantSrc:      map[int64]string{1: "share_pct", 2: "share_pct", 3: "weight"},
+			wantFixedSum: 100,
+			wantAutoRem:  0,
+			wantStatus:   "auto_exhausted",
+		},
+		{
+			name:         "部分固定大于100",
+			members:      []storage.Member{mk(1, true, 1, 70, -1), mk(2, true, 1, 50, -1), mk(3, true, 1, -1, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 70, 2: 50, 3: 0},
+			wantSrc:      map[int64]string{1: "share_pct", 2: "share_pct", 3: "weight"},
+			wantFixedSum: 120,
+			wantAutoRem:  0,
+			wantStatus:   "over_allocated",
+		},
+		{
+			name:         "全员固定小于100",
+			members:      []storage.Member{mk(1, true, 1, 30, -1), mk(2, true, 1, 30, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 30, 2: 30},
+			wantSrc:      map[int64]string{1: "share_pct", 2: "share_pct"},
+			wantFixedSum: 60,
+			wantAutoRem:  40,
+			wantStatus:   "under_allocated",
+		},
+		{
+			name:         "全员固定等于100",
+			members:      []storage.Member{mk(1, true, 1, 60, -1), mk(2, true, 1, 40, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 60, 2: 40},
+			wantSrc:      map[int64]string{1: "share_pct", 2: "share_pct"},
+			wantFixedSum: 100,
+			wantAutoRem:  0,
+			wantStatus:   "ok",
+		},
+		{
+			name:         "全员固定大于100",
+			members:      []storage.Member{mk(1, true, 1, 70, -1), mk(2, true, 1, 50, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 70, 2: 50},
+			wantSrc:      map[int64]string{1: "share_pct", 2: "share_pct"},
+			wantFixedSum: 120,
+			wantAutoRem:  0,
+			wantStatus:   "over_allocated",
+		},
+		{
+			name:         "显式0%固定",
+			members:      []storage.Member{mk(1, true, 1, 0, -1), mk(2, true, 1, 40, -1), mk(3, true, 1, -1, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 0, 2: 40, 3: 60},
+			wantSrc:      map[int64]string{1: "share_pct", 2: "share_pct", 3: "weight"},
+			wantFixedSum: 40,
+			wantAutoRem:  60,
+			wantStatus:   "ok",
+		},
+		{
+			name:         "NaN权重混合正常权重",
+			members:      []storage.Member{mk(1, true, math.NaN(), -1, -1), mk(2, true, 1, -1, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 0, 2: 100},
+			wantSrc:      map[int64]string{1: "weight", 2: "weight"},
+			wantFixedSum: 0,
+			wantAutoRem:  100,
+			wantStatus:   "ok",
+		},
+		{
+			name:         "全员NaN和Inf权重兜底等权",
+			members:      []storage.Member{mk(1, true, math.NaN(), -1, -1), mk(2, true, math.Inf(1), -1, -1)},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 50, 2: 50},
+			wantSrc:      map[int64]string{1: "weight", 2: "weight"},
+			wantFixedSum: 0,
+			wantAutoRem:  100,
+			wantStatus:   "ok",
+		},
+		{
+			name:         "无启用成员",
+			members:      []storage.Member{mk(1, false, 1, 50, 50), mk(2, false, 1, -1, -1)},
+			overrides:    map[string]float64{"1|gemini|7d": 40},
+			pool:         pricing.PoolGemini,
+			wk:           "7d",
+			wantPct:      map[int64]float64{1: 0, 2: 0},
+			wantSrc:      map[int64]string{1: "disabled", 2: "disabled"},
+			wantFixedSum: 0,
+			wantAutoRem:  0,
+			wantStatus:   "no_enabled_members",
+		},
+		{
+			name:         "today复用7d覆写且排除禁用成员",
+			members:      []storage.Member{mk(1, true, 1, -1, -1), mk(2, true, 1, -1, -1), mk(3, false, 1, 50, 50)},
+			overrides:    map[string]float64{"1|claude_gpt|7d": 60, "3|claude_gpt|7d": 30},
+			pool:         pricing.PoolClaudeGPT,
+			wk:           "today",
+			wantPct:      map[int64]float64{1: 60, 2: 40, 3: 0},
+			wantSrc:      map[int64]string{1: "override", 2: "weight", 3: "disabled"},
+			wantFixedSum: 60,
+			wantAutoRem:  40,
+			wantStatus:   "ok",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs, sum := ComputePoolWindowAllocations(tc.members, tc.overrides, tc.pool, tc.wk)
+			if sum.Status != tc.wantStatus {
+				t.Fatalf("status=%q want %q (summary=%+v)", sum.Status, tc.wantStatus, sum)
+			}
+			if math.Abs(sum.FixedSumPct-tc.wantFixedSum) > 0.01 {
+				t.Fatalf("fixed_sum_pct=%.2f want %.2f", sum.FixedSumPct, tc.wantFixedSum)
+			}
+			if math.Abs(sum.AutoRemainingPct-tc.wantAutoRem) > 0.01 {
+				t.Fatalf("auto_remaining_pct=%.2f want %.2f", sum.AutoRemainingPct, tc.wantAutoRem)
+			}
+			for id, wp := range tc.wantPct {
+				got := allocs[id]
+				if math.Abs(got.Pct-wp) > 0.01 {
+					t.Fatalf("member %d pct=%.4f want %.4f", id, got.Pct, wp)
+				}
+				if got.Source != tc.wantSrc[id] {
+					t.Fatalf("member %d source=%q want %q", id, got.Source, tc.wantSrc[id])
+				}
+			}
+			if sum.Status != "ok" && sum.Warning == "" {
+				t.Fatalf("expected non-empty warning for status %q", sum.Status)
+			}
+		})
+	}
+
+	// End-to-end Engine verification: disabling fixed member re-allocates 100% across remaining enabled members.
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("两阶段测试", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	mA, _, err := store.CreateMember(cp.ID, "a@example.com", "A", "", "", storage.RoleMember, 1, 40, -1)
+	if err != nil {
+		t.Fatalf("CreateMember A: %v", err)
+	}
+	mB, _, err := store.CreateMember(cp.ID, "b@example.com", "B", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember B: %v", err)
+	}
+	mC, _, err := store.CreateMember(cp.ID, "c@example.com", "C", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember C: %v", err)
+	}
+	if err := store.SetMemberQuotaOverrides(cp.ID, mA.ID, []storage.MemberQuotaOverride{
+		{Pool: pricing.PoolClaudeGPT, WindowKey: "7d", QuotaPct: 20},
+	}); err != nil {
+		t.Fatalf("SetMemberQuotaOverrides: %v", err)
+	}
+
+	eng := New(store, DefaultLocation(), &captureDispatcher{})
+	rep1, err := eng.EvaluateCarpool(cp.ID, "today")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool today: %v", err)
+	}
+	if len(rep1.AllocationSummaries) != 6 {
+		t.Fatalf("expected 6 allocation summaries, got %d", len(rep1.AllocationSummaries))
+	}
+	findQuota := func(rep *EvaluationReport, mid int64, pool, wk string) MemberQuotaSummary {
+		for _, me := range rep.Members {
+			if me.Member.ID == mid {
+				for _, q := range me.Quotas {
+					if q.Pool == pool && q.WindowKey == wk {
+						return q
+					}
+				}
+			}
+		}
+		t.Fatalf("quota not found for member=%d pool=%s wk=%s", mid, pool, wk)
+		return MemberQuotaSummary{}
+	}
+	if q := findQuota(rep1, mA.ID, pricing.PoolGemini, "7d"); math.Abs(q.QuotaPct-40) > 0.01 {
+		t.Fatalf("expected A gemini 7d=40, got %+v", q)
+	}
+	if q := findQuota(rep1, mB.ID, pricing.PoolGemini, "7d"); math.Abs(q.QuotaPct-30) > 0.01 {
+		t.Fatalf("expected B gemini 7d=30, got %+v", q)
+	}
+	if q := findQuota(rep1, mC.ID, pricing.PoolClaudeGPT, "today"); math.Abs(q.QuotaPct-40) > 0.01 {
+		t.Fatalf("expected C claude today=40 (reusing 7d override A=20), got %+v", q)
+	}
+
+	if _, err := store.UpdateMember(cp.ID, mA.ID, storage.MemberUpdateInput{
+		Name: mA.Name, Role: mA.Role, ShareWeight: 1, ShareGeminiPct: 40, Share3PPct: -1, Enabled: false,
+	}); err != nil {
+		t.Fatalf("UpdateMember disable A: %v", err)
+	}
+	rep2, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool after disable: %v", err)
+	}
+	if q := findQuota(rep2, mA.ID, pricing.PoolGemini, "7d"); q.QuotaPct != 0 || q.QuotaSource != "disabled" {
+		t.Fatalf("expected disabled A=0/disabled, got %+v", q)
+	}
+	if q := findQuota(rep2, mB.ID, pricing.PoolGemini, "7d"); math.Abs(q.QuotaPct-50) > 0.01 {
+		t.Fatalf("expected B re-allocated to 50%%, got %+v", q)
+	}
+	if q := findQuota(rep2, mC.ID, pricing.PoolGemini, "7d"); math.Abs(q.QuotaPct-50) > 0.01 {
+		t.Fatalf("expected C re-allocated to 50%%, got %+v", q)
+	}
+}

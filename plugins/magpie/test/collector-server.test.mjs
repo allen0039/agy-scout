@@ -1827,9 +1827,11 @@ test('双池独立展示与校准状态透传（7d + all + remaining 实测场�
 
   // 1. pool_filter='all'
   const normAll = normalizeDashboardDTO(liveFixture, '7d', 'all');
-  assert.equal(normAll.team.effective_cap_source, 'calibrated');
+  assert.equal(normAll.team.effective_cap_source, 'mixed');
+  assert.equal(normAll.team.effective_cap_confidence, 'mixed');
   const mAll = normAll.members[0];
-  assert.equal(mAll.effective_cap_source, 'calibrated');
+  assert.equal(mAll.effective_cap_source, 'mixed');
+  assert.equal(mAll.effective_cap_confidence, 'mixed');
   assert.equal(mAll.pool_quotas.gemini.cap_source, 'calibrated');
   assert.ok(Math.abs(mAll.pool_quotas.gemini.remaining_pct - 70.0) < 0.05);
   assert.equal(mAll.pool_quotas.gemini.reference_cap_usd, 2400);
@@ -2691,4 +2693,90 @@ test('官方重置锚点 DTO 转发与 formatPoolMetaSummary 文案', async () =
     ],
   }, 'used', 'all', 'today');
   assert.ok(cardTodayRule.includes('is-danger'), 'custom calendar_day rule critical must still highlight card');
+});
+
+test('combineCapSources、quota_source 映射与 mixed 展示文案对齐', async () => {
+  const { combineCapSources, normalizeDashboardDTO } = await import('../src/collector.mjs');
+  const appSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page/app.js'),
+    'utf8',
+  );
+  const sandbox = {
+    URL, URLSearchParams, console, setTimeout, clearTimeout, setInterval, clearInterval, Buffer, TextDecoder, globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+
+  assert.equal(combineCapSources([]), 'reference');
+  assert.equal(combineCapSources(['calibrated', 'calibrated']), 'calibrated');
+  assert.equal(combineCapSources(['calibrated', 'reference']), 'mixed');
+  assert.equal(combineCapSources(['calibrated', 'estimated']), 'mixed');
+
+  assert.equal(helpers.resolveCapTag('mixed'), '混合');
+  assert.ok(helpers.describeCapSource('mixed').includes('校准状态不同'));
+
+  const mixedFixture = {
+    window: '7d',
+    pool_filter: 'all',
+    pools: [
+      {
+        pool: 'gemini',
+        window_key: '7d',
+        reference_cap_usd: 200,
+        effective_cap_usd: 300,
+        cap_source: 'calibrated',
+        cap_confidence: 'live',
+        spent_usd: 30,
+        used_pct: 10,
+        remaining_pct: 90,
+        has_official_snapshot: true,
+        official_source: 'manual',
+      },
+      {
+        pool: 'claude_gpt',
+        window_key: '7d',
+        reference_cap_usd: 50,
+        effective_cap_usd: 80,
+        cap_source: 'calibrated',
+        cap_confidence: 'live',
+        spent_usd: 8,
+        used_pct: 10,
+        remaining_pct: 90,
+        has_official_snapshot: true,
+        official_source: 'cli',
+      },
+    ],
+    members: [
+      {
+        member: { id: 1, name: 'Alice', email: 'a@example.com', enabled: true, share_weight: 1 },
+        quotas: [
+          { pool: 'gemini', window_key: '7d', quota_pct: 100, cap_usd: 300, spent_usd: 30, used_pct: 10, status: 'ok' },
+          { pool: 'claude_gpt', window_key: '7d', quota_pct: 100, cap_usd: 80, spent_usd: 8, used_pct: 10, status: 'ok' },
+        ],
+      },
+    ],
+  };
+
+  const normSame = normalizeDashboardDTO(mixedFixture, '7d', 'all');
+  assert.equal(normSame.team.effective_cap_source, 'calibrated');
+  assert.equal(normSame.team.effective_cap_confidence, 'live');
+  assert.equal(normSame.pool_quotas.gemini.quota_source, 'manual_official');
+  assert.equal(normSame.pool_quotas.gemini.source, 'manual');
+  assert.equal(normSame.team.pools.gemini.quota_source, 'manual_official');
+  assert.equal(normSame.pool_quotas.claude_gpt.quota_source, 'official_agy_usage');
+  assert.equal(normSame.team.pools.claude_gpt.quota_source, 'official_agy_usage');
+
+  const noSnapFixture = {
+    ...mixedFixture,
+    pools: [
+      { ...mixedFixture.pools[0], cap_confidence: 'blended', has_official_snapshot: false, official_source: '' },
+      { ...mixedFixture.pools[1], cap_source: 'reference', cap_confidence: 'reference' },
+    ],
+  };
+  const normDiff = normalizeDashboardDTO(noSnapFixture, '7d', 'all');
+  assert.equal(normDiff.team.effective_cap_source, 'mixed');
+  assert.equal(normDiff.team.effective_cap_confidence, 'mixed');
+  assert.equal(normDiff.pool_quotas.gemini.quota_source, 'static_reference');
+  assert.equal(normDiff.team.pools.gemini.quota_source, 'static_reference');
 });

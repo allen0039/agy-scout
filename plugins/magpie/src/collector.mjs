@@ -1372,6 +1372,28 @@ function createHttpError(status, message) {
 
 export { PKG_VERSION };
 
+export function combineCapSources(sources) {
+  const uniq = new Set(
+    (Array.isArray(sources) ? sources : [])
+      .map((s) => String(s ?? 'reference').trim())
+      .filter(Boolean)
+  );
+  if (uniq.size === 0) return 'reference';
+  if (uniq.size === 1) return [...uniq][0];
+  return 'mixed';
+}
+
+function combineCapConfidences(effectiveCapSource, confidences) {
+  if (effectiveCapSource === 'mixed') return 'mixed';
+  const list = (Array.isArray(confidences) ? confidences : [])
+    .map((c) => (c === undefined || c === null ? '' : String(c).trim()))
+    .filter(Boolean);
+  if (list.length === 0) return undefined;
+  const uniq = new Set(list);
+  if (uniq.size === 1) return [...uniq][0];
+  return 'mixed';
+}
+
 export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool = 'all') {
   if (!raw || !Array.isArray(raw.pools)) {
     return raw;
@@ -1395,6 +1417,10 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
     totalCap += effCap;
     totalRefCap += refCap;
     const poolKey = String(p.pool ?? '');
+    const officialSource = String(p.official_source ?? '').trim().toLowerCase();
+    const quotaSource = p.has_official_snapshot
+      ? (officialSource === 'manual' ? 'manual_official' : 'official_agy_usage')
+      : 'static_reference';
     poolQuotas[poolKey] = {
       pool: poolKey,
       window: String(p.window_key ?? fallbackWindow),
@@ -1411,7 +1437,8 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
       has_official_snapshot: Boolean(p.has_official_snapshot),
       reset_time: String(p.reset_time ?? ''),
       observed_at: String(p.official_observed_at ?? ''),
-      source: String(p.official_source ?? ''),
+      source: officialSource,
+      quota_source: quotaSource,
     };
     if (p.has_official_snapshot) {
       officialQuotas.push({
@@ -1546,11 +1573,11 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
         mpqValues.length > 0
           ? mpqValues.reduce((acc, pq) => acc + finiteNum(pq.reference_cap_usd, 0), 0)
           : qCap;
-      effectiveCapSource = mpqValues.some((pq) => pq.cap_source === 'calibrated')
-        ? 'calibrated'
-        : mpqValues.some((pq) => pq.cap_source === 'estimated')
-          ? 'estimated'
-          : 'reference';
+      effectiveCapSource = combineCapSources(mpqValues.map((pq) => pq.cap_source));
+      effectiveCapConfidence = combineCapConfidences(
+        effectiveCapSource,
+        mpqValues.map((pq) => pq.cap_confidence),
+      );
       effectiveUsedPct = quotaPct;
     }
     const serverTeamShare = finiteNum(entry.team_share_pct, NaN);
@@ -1694,6 +1721,10 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
     const hasOfficial = Boolean(p.has_official_snapshot);
     const usedPct = finiteNum(p.used_pct, 0);
     const remPct = finiteNum(p.remaining_pct, Math.max(0, 100 - usedPct));
+    const officialSource = String(p.official_source ?? '').trim().toLowerCase();
+    const quotaSource = hasOfficial
+      ? (officialSource === 'manual' ? 'manual_official' : 'official_agy_usage')
+      : 'static_reference';
     teamPools[poolKey] = {
       pool: poolKey,
       window: String(p.window_key ?? fallbackWindow),
@@ -1717,7 +1748,8 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
       official_reset_time: String(p.reset_time ?? ''),
       official_reset_at: String(p.reset_time ?? ''),
       observed_at: String(p.official_observed_at ?? ''),
-      source: String(p.official_source ?? ''),
+      source: officialSource,
+      quota_source: quotaSource,
       effective_cycle_start: String(p.effective_cycle_start ?? ''),
       cycle_start_is_override: Boolean(p.cycle_start_is_override),
       cycle_reset_at: String(p.cycle_reset_at ?? ''),
@@ -1730,6 +1762,14 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
   }
   const planName = typeof raw.plan_name === 'string' ? raw.plan_name.trim() : '';
   const planSource = typeof raw.plan_source === 'string' ? raw.plan_source.trim() : '';
+  const teamEffectiveCapSource =
+    activePool !== 'all'
+      ? String(poolQuotas[activePool]?.cap_source ?? 'reference')
+      : combineCapSources(pools.map((p) => p.cap_source ?? 'reference'));
+  const teamEffectiveCapConfidence =
+    activePool !== 'all'
+      ? (poolQuotas[activePool]?.cap_confidence !== undefined ? String(poolQuotas[activePool].cap_confidence) : undefined)
+      : combineCapConfidences(teamEffectiveCapSource, pools.map((p) => p.cap_confidence));
   return {
     ...raw,
     window: activeWindow,
@@ -1741,16 +1781,9 @@ export function normalizeDashboardDTO(raw, fallbackWindow = '7d', fallbackPool =
       pool_cap_usd: totalCap,
       effective_pool_cap_usd: totalCap,
       effective_cap_usd: totalCap,
-      effective_cap_source:
-        activePool !== 'all'
-          ? String(poolQuotas[activePool]?.cap_source ?? 'reference')
-          : pools.some((p) => String(p.cap_source ?? 'reference') === 'calibrated')
-            ? 'calibrated'
-            : pools.some((p) => String(p.cap_source ?? 'reference') === 'estimated')
-              ? 'estimated'
-              : 'reference',
-      ...(activePool !== 'all' && poolQuotas[activePool]?.cap_confidence !== undefined
-        ? { effective_cap_confidence: String(poolQuotas[activePool].cap_confidence) }
+      effective_cap_source: teamEffectiveCapSource,
+      ...(teamEffectiveCapConfidence !== undefined
+        ? { effective_cap_confidence: teamEffectiveCapConfidence }
         : {}),
       ...(activePool !== 'all' && poolQuotas[activePool]?.calibrated_sample_pct !== undefined
         ? { calibrated_sample_pct: finiteNum(poolQuotas[activePool].calibrated_sample_pct, 0) }

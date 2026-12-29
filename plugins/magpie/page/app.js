@@ -111,10 +111,14 @@
   function resolveCapTag(capSource) {
     if (capSource === 'calibrated') return '实测';
     if (capSource === 'estimated') return '推算';
+    if (capSource === 'mixed') return '混合';
     return '参考';
   }
 
   function describeCapSource(capSource, capConfidence, samplePct) {
+    if (capSource === 'mixed') {
+      return 'Gemini 与 Claude/GPT 池校准状态不同，请查看各池独立标记';
+    }
     const pct = Number.isFinite(Number(samplePct)) && Number(samplePct) > 0
       ? `样本 ${Number(samplePct).toFixed(1)}%`
       : '';
@@ -961,8 +965,9 @@
         : fallbackCap;
     const isCalibrated = m?.effective_cap_source === 'calibrated' && hasEff;
     const isEstimated = m?.effective_cap_source === 'estimated' && hasEff;
-    const hasDynamicCap = isCalibrated || isEstimated;
-    const capTag = isCalibrated ? '实测' : isEstimated ? '推算' : '参考';
+    const isMixed = m?.effective_cap_source === 'mixed' && hasEff;
+    const hasDynamicCap = isCalibrated || isEstimated || isMixed;
+    const capTag = isCalibrated ? '实测' : isEstimated ? '推算' : isMixed ? '混合' : '参考';
     const costUsd = Number(m?.cost_usd || 0);
     const effectiveUsedPct =
       typeof m?.effective_used_pct === 'number' && Number.isFinite(m.effective_used_pct)
@@ -1518,7 +1523,7 @@
     calBadge.className = (!isLedger && anyOfficial) ? 'badge badge-ok' : 'badge badge-neutral';
 
     const teamEffDynamic =
-      (team.effective_cap_source === 'calibrated' || team.effective_cap_source === 'estimated') &&
+      (team.effective_cap_source === 'calibrated' || team.effective_cap_source === 'estimated' || team.effective_cap_source === 'mixed') &&
       Number(team.effective_pool_cap_usd || 0) > 0;
     const teamCapTag = resolveCapTag(team.effective_cap_source);
     const teamEffCap = teamEffDynamic ? Number(team.effective_pool_cap_usd) : Number(team.pool_cap_usd || 0);
@@ -1539,9 +1544,13 @@
       teamBar.className = 'progress-fill fill-primary';
     } else {
       capSubEl.textContent = teamEffDynamic
-        ? `/ ${teamCapTag} ≈ ${fmtUSD(teamEffCap)}`
+        ? (team.effective_cap_source === 'mixed'
+            ? `/ 混合估算 ≈ ${fmtUSD(teamEffCap)}`
+            : `/ ${teamCapTag} ≈ ${fmtUSD(teamEffCap)}`)
         : `/ 参考 ${fmtUSD(team.pool_cap_usd)}`;
-      capSubEl.title = teamEffDynamic ? `静态参考满池 ${fmtUSD(team.pool_cap_usd)}` : '';
+      capSubEl.title = team.effective_cap_source === 'mixed'
+        ? describeCapSource('mixed')
+        : (teamEffDynamic ? `静态参考满池 ${fmtUSD(team.pool_cap_usd)}` : '');
       byId('team-cap-label').textContent =
         state.pool === 'all' ? '全队已上报消耗（两池独立计额）' : team.cap_label || '总池子容量';
 

@@ -194,9 +194,10 @@ export function resolvePoolDisplayState(
   }
 }
 
-export function resolveCapTag(capSource?: string): '实测' | '推算' | '参考' {
+export function resolveCapTag(capSource?: string): '实测' | '推算' | '混合' | '参考' {
   if (capSource === 'calibrated') return '实测'
   if (capSource === 'estimated') return '推算'
+  if (capSource === 'mixed') return '混合'
   return '参考'
 }
 
@@ -205,6 +206,9 @@ export function describeCapSource(
   capConfidence?: string,
   samplePct?: number
 ): string {
+  if (capSource === 'mixed') {
+    return 'Gemini 与 Claude/GPT 池校准状态不同，请查看各池独立标记'
+  }
   const sample =
     typeof samplePct === 'number' && Number.isFinite(samplePct) && samplePct > 0
       ? `样本 ${samplePct.toFixed(1)}%`
@@ -239,7 +243,7 @@ export interface ResolvedMemberQuota {
   isCalibrated: boolean
   isEstimated: boolean
   hasDynamicCap: boolean
-  capTag: '实测' | '推算' | '参考'
+  capTag: '实测' | '推算' | '混合' | '参考'
   tone: 'ok' | 'warn' | 'over'
   personalLabel: string
   teamSharePct: number
@@ -272,8 +276,9 @@ export function resolveMemberEffectiveQuota(member: MemberCard): ResolvedMemberQ
       : fallbackCap
   const isCalibrated = member.effective_cap_source === 'calibrated' && hasEffectiveCap
   const isEstimated = member.effective_cap_source === 'estimated' && hasEffectiveCap
-  const hasDynamicCap = isCalibrated || isEstimated
-  const capTag: '实测' | '推算' | '参考' = isCalibrated ? '实测' : isEstimated ? '推算' : '参考'
+  const isMixed = member.effective_cap_source === 'mixed' && hasEffectiveCap
+  const hasDynamicCap = isCalibrated || isEstimated || isMixed
+  const capTag: '实测' | '推算' | '混合' | '参考' = isCalibrated ? '实测' : isEstimated ? '推算' : isMixed ? '混合' : '参考'
   const effectiveUsedPct =
     typeof member.effective_used_pct === 'number' && Number.isFinite(member.effective_used_pct)
       ? member.effective_used_pct
@@ -359,7 +364,7 @@ export interface ResolvedPoolQuotaDisplay {
   isCalibrated: boolean
   isEstimated: boolean
   hasDynamicCap: boolean
-  capTag: '实测' | '推算' | '参考'
+  capTag: '实测' | '推算' | '混合' | '参考'
   capNote: string
   isOver: boolean
   overPct: number

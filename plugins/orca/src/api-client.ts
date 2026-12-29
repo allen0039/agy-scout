@@ -344,6 +344,28 @@ export function finiteNum(v: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback
 }
 
+export function combineCapSources(sources: unknown[]): string {
+  const uniq = new Set(
+    (Array.isArray(sources) ? sources : [])
+      .map((s) => String(s ?? 'reference').trim())
+      .filter(Boolean)
+  )
+  if (uniq.size === 0) return 'reference'
+  if (uniq.size === 1) return [...uniq][0]
+  return 'mixed'
+}
+
+function combineCapConfidences(effectiveCapSource: string, confidences: unknown[]): string | undefined {
+  if (effectiveCapSource === 'mixed') return 'mixed'
+  const list = (Array.isArray(confidences) ? confidences : [])
+    .map((c) => (c === undefined || c === null ? '' : String(c).trim()))
+    .filter(Boolean)
+  if (list.length === 0) return undefined
+  const uniq = new Set(list)
+  if (uniq.size === 1) return [...uniq][0]
+  return 'mixed'
+}
+
 export function normalizeDashboardDTO(
   raw: Record<string, unknown>,
   fallbackWindow: DashboardWindow,
@@ -369,6 +391,10 @@ export function normalizeDashboardDTO(
     totalCap = finiteNum(totalCap + effCap, 0)
     totalRefCap = finiteNum(totalRefCap + refCap, 0)
     const poolKey = String(p.pool ?? '')
+    const officialSource = String(p.official_source ?? '').trim().toLowerCase()
+    const quotaSource = p.has_official_snapshot
+      ? (officialSource === 'manual' ? 'manual_official' : 'official_agy_usage')
+      : 'static_reference'
     poolQuotas[poolKey] = {
       pool: poolKey,
       window: String(p.window_key ?? fallbackWindow),
@@ -385,7 +411,8 @@ export function normalizeDashboardDTO(
       has_official_snapshot: Boolean(p.has_official_snapshot),
       reset_time: String(p.reset_time ?? ''),
       observed_at: String(p.official_observed_at ?? ''),
-      source: String(p.official_source ?? '')
+      source: officialSource,
+      quota_source: quotaSource
     }
     if (p.has_official_snapshot) {
       officialQuotas.push({
@@ -536,11 +563,11 @@ export function normalizeDashboardDTO(
         mpqValues.length > 0
           ? mpqValues.reduce((acc, pq) => acc + finiteNum(pq.reference_cap_usd, 0), 0)
           : qCap
-      effectiveCapSource = mpqValues.some((pq) => pq.cap_source === 'calibrated')
-        ? 'calibrated'
-        : mpqValues.some((pq) => pq.cap_source === 'estimated')
-          ? 'estimated'
-          : 'reference'
+      effectiveCapSource = combineCapSources(mpqValues.map((pq) => pq.cap_source))
+      effectiveCapConfidence = combineCapConfidences(
+        effectiveCapSource,
+        mpqValues.map((pq) => pq.cap_confidence)
+      )
       effectiveUsedPct = quotaPct
     }
 
@@ -691,6 +718,10 @@ export function normalizeDashboardDTO(
     const hasOfficial = Boolean(p.has_official_snapshot)
     const usedPct = finiteNum(p.used_pct, 0)
     const remPct = finiteNum(p.remaining_pct, Math.max(0, 100 - usedPct))
+    const officialSource = String(p.official_source ?? '').trim().toLowerCase()
+    const quotaSource = hasOfficial
+      ? (officialSource === 'manual' ? 'manual_official' : 'official_agy_usage')
+      : 'static_reference'
     teamPools[poolKey] = {
       pool: poolKey,
       window: String(p.window_key ?? fallbackWindow),
@@ -714,7 +745,8 @@ export function normalizeDashboardDTO(
       official_reset_time: String(p.reset_time ?? ''),
       official_reset_at: String(p.reset_time ?? ''),
       observed_at: String(p.official_observed_at ?? ''),
-      source: String(p.official_source ?? ''),
+      source: officialSource,
+      quota_source: quotaSource,
       effective_cycle_start: String(p.effective_cycle_start ?? ''),
       cycle_start_is_override: Boolean(p.cycle_start_is_override),
       cycle_reset_at: String(p.cycle_reset_at ?? ''),
@@ -728,6 +760,16 @@ export function normalizeDashboardDTO(
 
   const planName = typeof raw.plan_name === 'string' ? raw.plan_name.trim() : ''
   const planSource = typeof raw.plan_source === 'string' ? raw.plan_source.trim() : ''
+  const teamEffectiveCapSource =
+    activePool !== 'all'
+      ? String((poolQuotas[activePool] as Record<string, unknown> | undefined)?.cap_source ?? 'reference')
+      : combineCapSources(pools.map((p) => p.cap_source ?? 'reference'))
+  const teamEffectiveCapConfidence =
+    activePool !== 'all'
+      ? ((poolQuotas[activePool] as Record<string, unknown> | undefined)?.cap_confidence !== undefined
+          ? String((poolQuotas[activePool] as Record<string, unknown>).cap_confidence)
+          : undefined)
+      : combineCapConfidences(teamEffectiveCapSource, pools.map((p) => p.cap_confidence))
 
   return sanitizeForJsonRpc({
     ...raw,
@@ -740,16 +782,9 @@ export function normalizeDashboardDTO(
       pool_cap_usd: finiteNum(totalCap, 0),
       effective_pool_cap_usd: finiteNum(totalCap, 0),
       effective_cap_usd: finiteNum(totalCap, 0),
-      effective_cap_source:
-        activePool !== 'all'
-          ? String((poolQuotas[activePool] as Record<string, unknown> | undefined)?.cap_source ?? 'reference')
-          : pools.some((p) => String(p.cap_source ?? 'reference') === 'calibrated')
-            ? 'calibrated'
-            : pools.some((p) => String(p.cap_source ?? 'reference') === 'estimated')
-              ? 'estimated'
-              : 'reference',
-      ...(activePool !== 'all' && (poolQuotas[activePool] as Record<string, unknown> | undefined)?.cap_confidence !== undefined
-        ? { effective_cap_confidence: String((poolQuotas[activePool] as Record<string, unknown>).cap_confidence) }
+      effective_cap_source: teamEffectiveCapSource,
+      ...(teamEffectiveCapConfidence !== undefined
+        ? { effective_cap_confidence: teamEffectiveCapConfidence }
         : {}),
       ...(activePool !== 'all' && (poolQuotas[activePool] as Record<string, unknown> | undefined)?.calibrated_sample_pct !== undefined
         ? { calibrated_sample_pct: finiteNum((poolQuotas[activePool] as Record<string, unknown>).calibrated_sample_pct, 0) }

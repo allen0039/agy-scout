@@ -200,18 +200,30 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		pools = filtered
 	}
 
+	allocSummaries := make([]guard.QuotaAllocationSummary, 0, len(rep.AllocationSummaries))
+	for _, item := range rep.AllocationSummaries {
+		if item.WindowKey != quotaWK {
+			continue
+		}
+		if singlePool && item.Pool != poolFilter {
+			continue
+		}
+		allocSummaries = append(allocSummaries, item)
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"role":                auth.Role,
-		"is_owner":            auth.IsOwner,
-		"window":              windowKey,
-		"pool_filter":         poolFilter,
-		"evaluated_at":        rep.EvaluatedAt,
-		"carpool":             rep.Carpool,
-		"plan_name":           rep.ResolvedPlanName,
-		"plan_source":         rep.PlanSource,
-		"pools":               pools,
-		"team_stats":          teamStats,
-		"members":             membersDTO,
-		"unconfigured_models": rep.UnconfiguredModels,
+		"role":                     auth.Role,
+		"is_owner":                 auth.IsOwner,
+		"window":                   windowKey,
+		"pool_filter":              poolFilter,
+		"evaluated_at":             rep.EvaluatedAt,
+		"carpool":                  rep.Carpool,
+		"plan_name":                rep.ResolvedPlanName,
+		"plan_source":              rep.PlanSource,
+		"pools":                    pools,
+		"quota_allocation_summary": allocSummaries,
+		"team_stats":               teamStats,
+		"members":                  membersDTO,
+		"unconfigured_models":      rep.UnconfiguredModels,
 	})
 }

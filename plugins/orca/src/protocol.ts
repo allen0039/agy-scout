@@ -108,8 +108,8 @@ export interface MemberCard {
   share_pct: number
   quota_cap_usd: number
   effective_cap_usd?: number
-  effective_cap_source?: 'calibrated' | 'estimated' | 'reference' | string
-  effective_cap_confidence?: 'live' | 'blended' | 'early' | 'historical' | 'reference' | string
+  effective_cap_source?: 'calibrated' | 'estimated' | 'mixed' | 'reference' | string
+  effective_cap_confidence?: 'live' | 'blended' | 'early' | 'historical' | 'mixed' | 'reference' | string
   calibrated_sample_pct?: number
   effective_used_pct?: number
   reference_cap_usd?: number
@@ -172,8 +172,8 @@ export interface TeamSummary {
   total_cost_usd: number
   pool_cap_usd: number
   effective_pool_cap_usd?: number
-  effective_cap_source?: 'calibrated' | 'estimated' | 'reference' | string
-  effective_cap_confidence?: 'live' | 'blended' | 'early' | 'historical' | 'reference' | string
+  effective_cap_source?: 'calibrated' | 'estimated' | 'mixed' | 'reference' | string
+  effective_cap_confidence?: 'live' | 'blended' | 'early' | 'historical' | 'mixed' | 'reference' | string
   calibrated_sample_pct?: number
   cap_label: string
   usage_pct_of_cap: number

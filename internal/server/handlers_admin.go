@@ -258,6 +258,25 @@ func (s *Server) handleAdminCreateMember(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "member": m, "device_token": tok})
 }
 
+func (s *Server) allocationFeedback(carpoolID int64) ([]guard.QuotaAllocationSummary, []guard.QuotaAllocationSummary) {
+	members, err := s.store.ListMembers(carpoolID)
+	if err != nil {
+		return []guard.QuotaAllocationSummary{}, []guard.QuotaAllocationSummary{}
+	}
+	overrides, err := s.store.ListMemberQuotaOverrides(carpoolID, 0)
+	if err != nil {
+		return []guard.QuotaAllocationSummary{}, []guard.QuotaAllocationSummary{}
+	}
+	summaries := guard.ComputeAllAllocationSummaries(members, overrides)
+	warnings := make([]guard.QuotaAllocationSummary, 0)
+	for _, item := range summaries {
+		if item.Status != "ok" {
+			warnings = append(warnings, item)
+		}
+	}
+	return summaries, warnings
+}
+
 func (s *Server) handleAdminUpdateMember(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
 	id, ok := parsePathInt64(r, "id")
 	if !ok {
@@ -278,7 +297,13 @@ func (s *Server) handleAdminUpdateMember(w http.ResponseWriter, r *http.Request,
 		writeError(w, status, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "member": m})
+	summaries, warnings := s.allocationFeedback(auth.CarpoolID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                   true,
+		"member":               m,
+		"allocation_summaries": summaries,
+		"allocation_warnings":  warnings,
+	})
 }
 
 func (s *Server) handleAdminDeleteMember(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
@@ -385,9 +410,12 @@ func (s *Server) handleAdminListPools(w http.ResponseWriter, r *http.Request, au
 		return
 	}
 	overrides, _ := s.store.ListMemberQuotaOverrides(auth.CarpoolID, 0)
+	members, _ := s.store.ListMembers(auth.CarpoolID)
+	summaries := guard.ComputeAllAllocationSummaries(members, overrides)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pools":     pools,
-		"overrides": overrides,
+		"pools":                pools,
+		"overrides":            overrides,
+		"allocation_summaries": summaries,
 	})
 }
 
@@ -574,7 +602,13 @@ func (s *Server) handleAdminUpdateMemberQuotas(w http.ResponseWriter, r *http.Re
 		return
 	}
 	ovs, _ := s.store.ListMemberQuotaOverrides(auth.CarpoolID, id)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "overrides": ovs})
+	summaries, warnings := s.allocationFeedback(auth.CarpoolID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                   true,
+		"overrides":            ovs,
+		"allocation_summaries": summaries,
+		"allocation_warnings":  warnings,
+	})
 }
 
 // --- Custom Limit Rules ---

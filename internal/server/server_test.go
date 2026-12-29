@@ -1962,3 +1962,147 @@ func TestDashboardDisabledMembersReconciliationAndAdminList(t *testing.T) {
 		t.Fatalf("expected /api/admin/members to return all 3 members, got %d", len(adminResp.Members))
 	}
 }
+
+func TestQuotaAllocationSummaryAndNonBlockingWarnings(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	store.SetNowFunc(func() time.Time { return now })
+	boot, err := store.EnsureBootstrap("agys_own_alloc_warn_secret")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	srv := New(store)
+	srv.nowFunc = func() time.Time { return now }
+	srv.engine.SetNowFunc(func() time.Time { return now })
+
+	rLogin := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "agys_own_alloc_warn_secret"}, nil, "")
+	if rLogin.Code != http.StatusOK {
+		t.Fatalf("owner login failed: %d", rLogin.Code)
+	}
+	var ownerCookie *http.Cookie
+	for _, c := range rLogin.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
+		}
+	}
+	if ownerCookie == nil {
+		t.Fatalf("missing owner cookie")
+	}
+
+	m1, _, err := store.CreateMember(boot.DefaultCarpool.ID, "u1@example.com", "U1", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember u1: %v", err)
+	}
+	m2, _, err := store.CreateMember(boot.DefaultCarpool.ID, "u2@example.com", "U2", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember u2: %v", err)
+	}
+
+	// GET /api/admin/pools returns 6 allocation summaries.
+	rPools := doJSONReq(srv, http.MethodGet, "/api/admin/pools", nil, ownerCookie, "")
+	if rPools.Code != http.StatusOK {
+		t.Fatalf("admin pools expected 200, got %d", rPools.Code)
+	}
+	var poolsResp struct {
+		AllocationSummaries []guard.QuotaAllocationSummary `json:"allocation_summaries"`
+	}
+	if err := json.Unmarshal(rPools.Body.Bytes(), &poolsResp); err != nil {
+		t.Fatalf("decode admin pools: %v", err)
+	}
+	if len(poolsResp.AllocationSummaries) != 6 {
+		t.Fatalf("expected 6 allocation summaries, got %d", len(poolsResp.AllocationSummaries))
+	}
+
+	// PUT /api/admin/members/{id} is non-blocking even when gemini fixed shares sum to 120%.
+	rM1 := doJSONReq(srv, http.MethodPut, "/api/admin/members/"+strconv.FormatInt(m1.ID, 10), map[string]any{
+		"name": m1.Name, "role": m1.Role, "share_weight": 1, "share_gemini_pct": 70, "share_3p_pct": -1, "enabled": true,
+	}, ownerCookie, "")
+	if rM1.Code != http.StatusOK {
+		t.Fatalf("update m1 expected 200, got %d body=%s", rM1.Code, rM1.Body.String())
+	}
+	rM2 := doJSONReq(srv, http.MethodPut, "/api/admin/members/"+strconv.FormatInt(m2.ID, 10), map[string]any{
+		"name": m2.Name, "role": m2.Role, "share_weight": 1, "share_gemini_pct": 50, "share_3p_pct": -1, "enabled": true,
+	}, ownerCookie, "")
+	if rM2.Code != http.StatusOK {
+		t.Fatalf("update m2 expected 200, got %d body=%s", rM2.Code, rM2.Body.String())
+	}
+	var updResp struct {
+		AllocationWarnings []guard.QuotaAllocationSummary `json:"allocation_warnings"`
+	}
+	if err := json.Unmarshal(rM2.Body.Bytes(), &updResp); err != nil {
+		t.Fatalf("decode update m2: %v", err)
+	}
+	sawOver := false
+	for _, w := range updResp.AllocationWarnings {
+		if w.Pool == "gemini" && w.Status == "over_allocated" && w.Warning != "" {
+			sawOver = true
+		}
+	}
+	if !sawOver {
+		t.Fatalf("expected non-blocking gemini over_allocated warning, got %+v", updResp.AllocationWarnings)
+	}
+
+	// PUT /api/admin/members/{id}/quotas is non-blocking and reports under_allocated when all members are fixed < 100%.
+	for _, mid := range []int64{m1.ID, m2.ID} {
+		rQ := doJSONReq(srv, http.MethodPut, "/api/admin/members/"+strconv.FormatInt(mid, 10)+"/quotas", map[string]any{
+			"overrides": []map[string]any{
+				{"pool": "claude_gpt", "window_key": "7d", "quota_pct": 30},
+			},
+		}, ownerCookie, "")
+		if rQ.Code != http.StatusOK {
+			t.Fatalf("update quotas expected 200, got %d body=%s", rQ.Code, rQ.Body.String())
+		}
+		if mid == m2.ID {
+			var qResp struct {
+				AllocationWarnings []guard.QuotaAllocationSummary `json:"allocation_warnings"`
+			}
+			if err := json.Unmarshal(rQ.Body.Bytes(), &qResp); err != nil {
+				t.Fatalf("decode update quotas: %v", err)
+			}
+			sawUnder := false
+			for _, w := range qResp.AllocationWarnings {
+				if w.Pool == "claude_gpt" && w.WindowKey == "7d" && w.Status == "under_allocated" && math.Abs(w.AutoRemainingPct-40) < 0.01 {
+					sawUnder = true
+				}
+			}
+			if !sawUnder {
+				t.Fatalf("expected claude_gpt 7d under_allocated warning, got %+v", qResp.AllocationWarnings)
+			}
+		}
+	}
+
+	// GET /api/dashboard?window=today&pool=gemini filters to gemini + 7d.
+	rDash := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=today&pool=gemini", nil, ownerCookie, "")
+	if rDash.Code != http.StatusOK {
+		t.Fatalf("dashboard expected 200, got %d", rDash.Code)
+	}
+	var dashResp struct {
+		QuotaAllocationSummary []guard.QuotaAllocationSummary `json:"quota_allocation_summary"`
+	}
+	if err := json.Unmarshal(rDash.Body.Bytes(), &dashResp); err != nil {
+		t.Fatalf("decode dashboard: %v", err)
+	}
+	if len(dashResp.QuotaAllocationSummary) != 1 || dashResp.QuotaAllocationSummary[0].Pool != "gemini" || dashResp.QuotaAllocationSummary[0].WindowKey != "7d" || dashResp.QuotaAllocationSummary[0].Status != "over_allocated" {
+		t.Fatalf("unexpected dashboard quota_allocation_summary: %+v", dashResp.QuotaAllocationSummary)
+	}
+
+	// GET /api/dashboard?window=7d&pool=all returns both pools.
+	rDashAll := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool=all", nil, ownerCookie, "")
+	if rDashAll.Code != http.StatusOK {
+		t.Fatalf("dashboard all expected 200, got %d", rDashAll.Code)
+	}
+	var dashAllResp struct {
+		QuotaAllocationSummary []guard.QuotaAllocationSummary `json:"quota_allocation_summary"`
+	}
+	if err := json.Unmarshal(rDashAll.Body.Bytes(), &dashAllResp); err != nil {
+		t.Fatalf("decode dashboard all: %v", err)
+	}
+	if len(dashAllResp.QuotaAllocationSummary) != 2 {
+		t.Fatalf("expected 2 summaries for all/7d, got %+v", dashAllResp.QuotaAllocationSummary)
+	}
+}

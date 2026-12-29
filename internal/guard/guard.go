@@ -183,17 +183,202 @@ type MemberEvaluation struct {
 	TopModels         []ModelBreakdown         `json:"top_models"`
 }
 
+// QuotaAllocationSummary 描述某个配额池在指定窗口下的两阶段份额分配与校验状态。
+type QuotaAllocationSummary struct {
+	Pool             string  `json:"pool"`              // gemini | claude_gpt
+	WindowKey        string  `json:"window_key"`        // 5h | 7d | 30d
+	EnabledCount     int     `json:"enabled_count"`
+	FixedCount       int     `json:"fixed_count"`
+	AutoCount        int     `json:"auto_count"`
+	FixedSumPct      float64 `json:"fixed_sum_pct"`
+	AutoRemainingPct float64 `json:"auto_remaining_pct"`
+	AllocatedSumPct  float64 `json:"allocated_sum_pct"`
+	Status           string  `json:"status"`            // ok | under_allocated | over_allocated | auto_exhausted | no_enabled_members
+	Warning          string  `json:"warning,omitempty"` // 中文可读提示
+}
+
+// MemberAllocation 描述单个成员在某池某窗口下的最终分配百分比与来源。
+type MemberAllocation struct {
+	Pct    float64
+	Source string // disabled | override | share_pct | weight
+}
+
+// sanitizeWeight 将非法/非正权重归零，并将极大权重钳位到 1e6。
+func sanitizeWeight(w float64) float64 {
+	if math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 {
+		return 0
+	}
+	if w > 1e6 {
+		return 1e6
+	}
+	return w
+}
+
+// BuildOverrideMap 将成员百分比覆写记录列表转换为 "memberID|pool|windowKey" 查找表。
+func BuildOverrideMap(overrides []storage.MemberQuotaOverride) map[string]float64 {
+	m := make(map[string]float64, len(overrides))
+	for _, o := range overrides {
+		if math.IsNaN(o.QuotaPct) || math.IsInf(o.QuotaPct, 0) || o.QuotaPct < 0 {
+			continue
+		}
+		pool := strings.ToLower(strings.TrimSpace(o.Pool))
+		wk := strings.ToLower(strings.TrimSpace(o.WindowKey))
+		if pool == "" || wk == "" {
+			continue
+		}
+		k := fmt.Sprintf("%d|%s|%s", o.MemberID, pool, wk)
+		m[k] = o.QuotaPct
+	}
+	return m
+}
+
+// ComputePoolWindowAllocations 按两阶段均摊算法计算指定配额池与窗口下的成员份额与校验摘要。
+// Pass 1: 收集启用成员中的显式固定份额（override / share_pct，含显式 0%），并归一化自动成员权重。
+// Pass 2: 在剩余空间 max(0, 100 - fixedSum) 内按权重分配给自动成员，生成非阻塞状态与中文提示。
+func ComputePoolWindowAllocations(members []storage.Member, overrides map[string]float64, pool, wk string) (map[int64]MemberAllocation, QuotaAllocationSummary) {
+	normPool := strings.ToLower(strings.TrimSpace(pool))
+	ovWK := strings.ToLower(strings.TrimSpace(wk))
+	if ovWK == "today" || ovWK == "" {
+		ovWK = "7d"
+	}
+
+	allocs := make(map[int64]MemberAllocation, len(members))
+	autoMembers := make([]storage.Member, 0, len(members))
+	enabledCount := 0
+	fixedCount := 0
+	fixedSum := 0.0
+
+	for _, m := range members {
+		if !m.Enabled {
+			allocs[m.ID] = MemberAllocation{Pct: 0, Source: "disabled"}
+			continue
+		}
+		enabledCount++
+		k := fmt.Sprintf("%d|%s|%s", m.ID, normPool, ovWK)
+		if ov, ok := overrides[k]; ok && !math.IsNaN(ov) && !math.IsInf(ov, 0) && ov >= 0 {
+			pct := clampPct(ov)
+			allocs[m.ID] = MemberAllocation{Pct: pct, Source: "override"}
+			fixedCount++
+			fixedSum = safeAdd(fixedSum, pct)
+		} else if normPool == pricing.PoolGemini && !math.IsNaN(m.ShareGeminiPct) && !math.IsInf(m.ShareGeminiPct, 0) && m.ShareGeminiPct >= 0 {
+			pct := clampPct(m.ShareGeminiPct)
+			allocs[m.ID] = MemberAllocation{Pct: pct, Source: "share_pct"}
+			fixedCount++
+			fixedSum = safeAdd(fixedSum, pct)
+		} else if normPool == pricing.PoolClaudeGPT && !math.IsNaN(m.Share3PPct) && !math.IsInf(m.Share3PPct, 0) && m.Share3PPct >= 0 {
+			pct := clampPct(m.Share3PPct)
+			allocs[m.ID] = MemberAllocation{Pct: pct, Source: "share_pct"}
+			fixedCount++
+			fixedSum = safeAdd(fixedSum, pct)
+		} else {
+			autoMembers = append(autoMembers, m)
+		}
+	}
+
+	autoMaxWeight := 0.0
+	for _, m := range autoMembers {
+		w := sanitizeWeight(m.ShareWeight)
+		if w > autoMaxWeight {
+			autoMaxWeight = w
+		}
+	}
+	autoTotalNormWeight := 0.0
+	if autoMaxWeight > 0 {
+		for _, m := range autoMembers {
+			autoTotalNormWeight = safeAdd(autoTotalNormWeight, sanitizeWeight(m.ShareWeight)/autoMaxWeight)
+		}
+	}
+
+	const eps = 0.01
+	remaining := 100.0 - fixedSum
+	if remaining < 0 {
+		remaining = 0
+	}
+	autoCount := len(autoMembers)
+	autoSum := 0.0
+	if autoCount > 0 {
+		if fixedSum < 100.0-eps {
+			for _, m := range autoMembers {
+				var pct float64
+				if autoMaxWeight > 0 && autoTotalNormWeight > 0 {
+					pct = remaining * ((sanitizeWeight(m.ShareWeight) / autoMaxWeight) / autoTotalNormWeight)
+				} else {
+					pct = remaining / float64(autoCount)
+				}
+				allocs[m.ID] = MemberAllocation{Pct: pct, Source: "weight"}
+				autoSum = safeAdd(autoSum, pct)
+			}
+		} else {
+			for _, m := range autoMembers {
+				allocs[m.ID] = MemberAllocation{Pct: 0, Source: "weight"}
+			}
+		}
+	}
+
+	allocatedSum := safeAdd(fixedSum, autoSum)
+	poolLabel := "Gemini"
+	if normPool == pricing.PoolClaudeGPT {
+		poolLabel = "Claude/GPT"
+	}
+	status := "ok"
+	warning := ""
+	switch {
+	case enabledCount == 0:
+		remaining = 0
+		status = "no_enabled_members"
+		warning = "无启用成员"
+	case fixedSum > 100.0+eps:
+		status = "over_allocated"
+		warning = fmt.Sprintf("%s %s 固定份额合计 %.2f%%，已超出 100%%", poolLabel, ovWK, round2(fixedSum))
+	case autoCount > 0 && fixedSum >= 100.0-eps && fixedSum <= 100.0+eps:
+		status = "auto_exhausted"
+		warning = fmt.Sprintf("%s %s 固定份额已占满 %.2f%%，%d 名自动成员将分得 0%%", poolLabel, ovWK, round2(fixedSum), autoCount)
+	case autoCount == 0 && fixedSum < 100.0-eps:
+		status = "under_allocated"
+		warning = fmt.Sprintf("%s %s 全员固定份额合计 %.2f%%，仍有 %.2f%% 未分配", poolLabel, ovWK, round2(fixedSum), round2(remaining))
+	}
+
+	return allocs, QuotaAllocationSummary{
+		Pool:             normPool,
+		WindowKey:        ovWK,
+		EnabledCount:     enabledCount,
+		FixedCount:       fixedCount,
+		AutoCount:        autoCount,
+		FixedSumPct:      round2(fixedSum),
+		AutoRemainingPct: round2(remaining),
+		AllocatedSumPct:  round2(allocatedSum),
+		Status:           status,
+		Warning:          warning,
+	}
+}
+
+// ComputeAllAllocationSummaries 返回两个配额池 × 三个标准窗口（5h / 7d / 30d）共 6 项分配校验摘要。
+func ComputeAllAllocationSummaries(members []storage.Member, overrides []storage.MemberQuotaOverride) []QuotaAllocationSummary {
+	ovMap := BuildOverrideMap(overrides)
+	pools := []string{pricing.PoolGemini, pricing.PoolClaudeGPT}
+	windows := []string{"5h", "7d", "30d"}
+	out := make([]QuotaAllocationSummary, 0, len(pools)*len(windows))
+	for _, pool := range pools {
+		for _, wk := range windows {
+			_, sum := ComputePoolWindowAllocations(members, ovMap, pool, wk)
+			out = append(out, sum)
+		}
+	}
+	return out
+}
+
 // EvaluationReport 聚合一个车队在指定时刻的完整风控与额度快照。
 type EvaluationReport struct {
-	Carpool            storage.Carpool                   `json:"carpool"`
-	ResolvedPlanName   string                            `json:"plan_name,omitempty"`
-	PlanSource         string                            `json:"plan_source,omitempty"`
-	EvaluatedAt        string                            `json:"evaluated_at"`
-	WindowKey          string                            `json:"window_key"`
-	Pools              []PoolSummary                     `json:"pools"`
-	AllPoolSummaries   map[string]map[string]PoolSummary `json:"-"`
-	Members            []MemberEvaluation                `json:"members"`
-	UnconfiguredModels []string                          `json:"unconfigured_models"`
+	Carpool             storage.Carpool                   `json:"carpool"`
+	ResolvedPlanName    string                            `json:"plan_name,omitempty"`
+	PlanSource          string                            `json:"plan_source,omitempty"`
+	EvaluatedAt         string                            `json:"evaluated_at"`
+	WindowKey           string                            `json:"window_key"`
+	Pools               []PoolSummary                     `json:"pools"`
+	AllPoolSummaries    map[string]map[string]PoolSummary `json:"-"`
+	AllocationSummaries []QuotaAllocationSummary          `json:"allocation_summaries,omitempty"`
+	Members             []MemberEvaluation                `json:"members"`
+	UnconfiguredModels  []string                          `json:"unconfigured_models"`
 }
 
 // AdjustmentAnchor 描述站长针对某成员某池某窗口执行用量校准时的基准金额与默认生效时间戳。
@@ -802,11 +987,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	if err != nil {
 		return nil, err
 	}
-	overrideMap := make(map[string]float64, len(overrides))
-	for _, o := range overrides {
-		k := fmt.Sprintf("%d|%s|%s", o.MemberID, o.Pool, o.WindowKey)
-		overrideMap[k] = o.QuotaPct
-	}
+	overrideMap := BuildOverrideMap(overrides)
 
 	rules, err := e.store.ListLimitRulesContext(ctx, carpoolID)
 	if err != nil {
@@ -1192,6 +1373,17 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 		}
 	}
 
+	poolWindowAllocs := make(map[string]map[string]map[int64]MemberAllocation, 2)
+	allocationSummaries := make([]QuotaAllocationSummary, 0, 6)
+	for _, pool := range poolList {
+		poolWindowAllocs[pool] = make(map[string]map[int64]MemberAllocation, 3)
+		for _, wk := range []string{"5h", "7d", "30d"} {
+			allocs, sum := ComputePoolWindowAllocations(members, overrideMap, pool, wk)
+			poolWindowAllocs[pool][wk] = allocs
+			allocationSummaries = append(allocationSummaries, sum)
+		}
+	}
+
 	resolveMemberQuota := func(m storage.Member, pool, wk string) (pct float64, source string, capUSD float64) {
 		if !m.Enabled {
 			return 0, "disabled", 0
@@ -1200,25 +1392,10 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 		if ovWK == "today" {
 			ovWK = "7d"
 		}
-		k := fmt.Sprintf("%d|%s|%s", m.ID, pool, ovWK)
-		if ov, ok := overrideMap[k]; ok {
-			pct = ov
-			source = "override"
-		} else if pool == pricing.PoolGemini && m.ShareGeminiPct >= 0 {
-			pct = m.ShareGeminiPct
-			source = "share_pct"
-		} else if pool == pricing.PoolClaudeGPT && m.Share3PPct >= 0 {
-			pct = m.Share3PPct
-			source = "share_pct"
-		} else if totalWeight > 0 && maxWeight > 0 && m.Enabled && m.ShareWeight > 0 && !math.IsNaN(m.ShareWeight) && !math.IsInf(m.ShareWeight, 0) {
-			w := m.ShareWeight
-			if w > 1e6 {
-				w = 1e6
-			}
-			pct = ((w / maxWeight) / totalWeight) * 100.0
-			source = "weight"
-		} else {
-			pct = 0
+		alloc := poolWindowAllocs[pool][ovWK][m.ID]
+		pct = alloc.Pct
+		source = alloc.Source
+		if source == "" {
 			source = "weight"
 		}
 		rawCap := allPoolSummaries[pool][wk].rawEffectiveCapUSD
@@ -1520,15 +1697,16 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	}
 
 	return &EvaluationReport{
-		Carpool:            *cp,
-		ResolvedPlanName:   resolvedPlanName,
-		PlanSource:         planSource,
-		EvaluatedAt:        nowUTC.Format(time.RFC3339),
-		WindowKey:          selectedWK,
-		Pools:              selectedPools,
-		AllPoolSummaries:   allPoolSummaries,
-		Members:            memberEvals,
-		UnconfiguredModels: unconfigured,
+		Carpool:             *cp,
+		ResolvedPlanName:    resolvedPlanName,
+		PlanSource:          planSource,
+		EvaluatedAt:         nowUTC.Format(time.RFC3339),
+		WindowKey:           selectedWK,
+		Pools:               selectedPools,
+		AllPoolSummaries:    allPoolSummaries,
+		AllocationSummaries: allocationSummaries,
+		Members:             memberEvals,
+		UnconfiguredModels:  unconfigured,
 	}, nil
 }
 
