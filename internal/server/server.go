@@ -175,17 +175,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/admin/telegram/digest", s.requireOwner(s.handleAdminSendDigest))
 	s.mux.HandleFunc("GET /api/admin/alerts", s.requireOwner(s.handleAdminListAlerts))
 
-	// 内嵌静态资源
+	// 内嵌静态资源（ICO/PNG 在内存动态生成，避免仓库包含二进制文件被插件市场拦截）
 	s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
-		data, err := web.StaticFiles.ReadFile("static/favicon.ico")
-		if err != nil {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
 		setNoCacheHeaders(w)
 		w.Header().Set("Content-Type", "image/x-icon")
-		_, _ = w.Write(data)
+		_, _ = w.Write(getFaviconICO())
 	})
+	serveAppleTouchIcon := func(w http.ResponseWriter, r *http.Request) {
+		setNoCacheHeaders(w)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(getAppleTouchIconPNG())
+	}
+	s.mux.HandleFunc("GET /static/apple-touch-icon.png", serveAppleTouchIcon)
+	s.mux.HandleFunc("GET /apple-touch-icon.png", serveAppleTouchIcon)
 	fileServer := http.StripPrefix("/static/", http.FileServer(s.staticFS))
 	s.mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
 		setNoCacheHeaders(w)
