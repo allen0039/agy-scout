@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1606,4 +1607,170 @@ func TestManualOfficialQuotaResetCycleSnapshotsGeminiCap(t *testing.T) {
 		t.Fatalf("expected manual reset_cycle to snapshot gemini calibrated cap $2000, got %+v", gemPS)
 	}
 	assertCalibratedZero(findPool(postList, "claude_gpt"))
+}
+
+type ingestResetAlertCapture struct {
+	mu     sync.Mutex
+	alerts []guard.PendingAlert
+	ch     chan guard.PendingAlert
+}
+
+func (c *ingestResetAlertCapture) SendAlert(alert guard.PendingAlert) (bool, bool, error) {
+	if strings.HasPrefix(alert.RuleKey, "pool_official_reset:") {
+		c.mu.Lock()
+		c.alerts = append(c.alerts, alert)
+		c.mu.Unlock()
+		select {
+		case c.ch <- alert:
+		default:
+		}
+	}
+	return true, false, nil
+}
+
+func (c *ingestResetAlertCapture) resetAlerts() []guard.PendingAlert {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]guard.PendingAlert, len(c.alerts))
+	copy(out, c.alerts)
+	return out
+}
+
+func (c *ingestResetAlertCapture) clear() {
+	c.mu.Lock()
+	c.alerts = nil
+	c.mu.Unlock()
+	for {
+		select {
+		case <-c.ch:
+		default:
+			return
+		}
+	}
+}
+
+func TestIngestOfficialResetConditional5hCascadeAndNotificationDedup(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("owner-dedup-secret")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp := boot.DefaultCarpool
+	alice, tokAlice, err := store.CreateMember(cp.ID, "dedup@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "123:TOK",
+		AdminChatID: "77",
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+
+	srv := New(store)
+	capDisp := &ingestResetAlertCapture{ch: make(chan guard.PendingAlert, 16)}
+	srv.engine.SetDispatcher(capDisp)
+	now := time.Now().UTC().Truncate(time.Second)
+	srv.engine.SetNowFunc(func() time.Time { return now })
+
+	resetWeek := now.Add(5 * 24 * time.Hour).Format(time.RFC3339)
+	reset5h := now.Add(3 * time.Hour).Format(time.RFC3339)
+	seedObs := now.Add(-10 * time.Minute).Format(time.RFC3339)
+	batchObs := now.Add(-10 * time.Second).Format(time.RFC3339)
+
+	// Seed prior snapshots for both pools.
+	for _, rec := range []scanner.OfficialQuotaRecord{
+		{BucketID: "gemini-weekly", RemainingFraction: 0.30, ResetTime: resetWeek, ObservedAt: seedObs},
+		{BucketID: "gemini-5h", RemainingFraction: 0.30, ResetTime: reset5h, ObservedAt: seedObs},
+		{BucketID: "3p-weekly", RemainingFraction: 0.30, ResetTime: resetWeek, ObservedAt: seedObs},
+		{BucketID: "3p-5h", RemainingFraction: 0.50, ResetTime: reset5h, ObservedAt: seedObs},
+	} {
+		if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, rec, storage.QuotaSourceCLI, alice.ID); err != nil {
+			t.Fatalf("seed %s: %v", rec.BucketID, err)
+		}
+	}
+
+	getSnap := func(bucket string) *storage.QuotaSnapshot {
+		t.Helper()
+		snaps, sErr := store.ListQuotaSnapshots(cp.ID)
+		if sErr != nil {
+			t.Fatalf("ListQuotaSnapshots: %v", sErr)
+		}
+		for i := range snaps {
+			if snaps[i].BucketID == bucket {
+				return &snaps[i]
+			}
+		}
+		return nil
+	}
+
+	// Batch 1: gemini-weekly (0.30->0.99) + gemini-5h (0.30->0.99) -> both anchored at 0.99, exactly 1 TG alert.
+	r1 := doJSONReq(srv, http.MethodPost, "/api/ingest", map[string]any{
+		"official_quotas": []map[string]any{
+			{"bucket_id": "gemini-weekly", "remaining_fraction": 0.99, "reset_time": resetWeek, "observed_at": batchObs},
+			{"bucket_id": "gemini-5h", "remaining_fraction": 0.99, "reset_time": reset5h, "observed_at": batchObs},
+		},
+	}, nil, tokAlice)
+	if r1.Code != http.StatusOK {
+		t.Fatalf("batch 1 ingest failed: %d body=%s", r1.Code, r1.Body.String())
+	}
+	select {
+	case <-capDisp.ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for gemini-weekly reset alert")
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	gw := getSnap("gemini-weekly")
+	g5 := getSnap("gemini-5h")
+	if gw == nil || gw.DetectedResetAt == "" || gw.ResetReason != storage.QuotaResetReasonOfficialRefill {
+		t.Fatalf("expected gemini-weekly refill anchor, got %+v", gw)
+	}
+	if g5 == nil || g5.DetectedResetAt != gw.DetectedResetAt || math.Abs(g5.DetectedResetRemainingFraction-0.99) > 1e-9 {
+		t.Fatalf("expected gemini-5h anchored with baseline 0.99, got %+v", g5)
+	}
+	alerts1 := capDisp.resetAlerts()
+	if len(alerts1) != 1 || alerts1[0].RuleKey != "pool_official_reset:gemini-weekly" {
+		t.Fatalf("expected exactly 1 deduplicated gemini-weekly reset alert, got %+v", alerts1)
+	}
+
+	// Batch 2: 3p-weekly (0.30->0.99) + 3p-5h (0.50->0.40) -> weekly anchored, 5h NOT anchored, 1 alert mentioning skipped 5h.
+	capDisp.clear()
+	r2 := doJSONReq(srv, http.MethodPost, "/api/ingest", map[string]any{
+		"official_quotas": []map[string]any{
+			{"bucket_id": "3p-weekly", "remaining_fraction": 0.99, "reset_time": resetWeek, "observed_at": batchObs},
+			{"bucket_id": "3p-5h", "remaining_fraction": 0.40, "reset_time": reset5h, "observed_at": batchObs},
+		},
+	}, nil, tokAlice)
+	if r2.Code != http.StatusOK {
+		t.Fatalf("batch 2 ingest failed: %d body=%s", r2.Code, r2.Body.String())
+	}
+	select {
+	case <-capDisp.ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for 3p-weekly reset alert")
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	cw := getSnap("3p-weekly")
+	c5 := getSnap("3p-5h")
+	if cw == nil || cw.DetectedResetAt == "" || cw.ResetReason != storage.QuotaResetReasonOfficialRefill {
+		t.Fatalf("expected 3p-weekly refill anchor, got %+v", cw)
+	}
+	if c5 == nil || c5.DetectedResetAt != "" || c5.ResetReason != "" {
+		t.Fatalf("expected 3p-5h NOT cascaded when low and unrefilled, got %+v", c5)
+	}
+	alerts2 := capDisp.resetAlerts()
+	if len(alerts2) != 1 || alerts2[0].RuleKey != "pool_official_reset:3p-weekly" {
+		t.Fatalf("expected exactly 1 3p-weekly reset alert, got %+v", alerts2)
+	}
+	if !strings.Contains(alerts2[0].Message, "5h 未回满保持原统计") {
+		t.Fatalf("expected alert message to note skipped 5h cascade, got %q", alerts2[0].Message)
+	}
 }

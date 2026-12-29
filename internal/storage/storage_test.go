@@ -2531,3 +2531,104 @@ PRAGMA user_version = 10;
 		t.Fatalf("expected ClearPool30dCycleResetContext to clear fields, got %+v", cleared30d)
 	}
 }
+
+func TestWeeklyAutoResetConditional5hCascade(t *testing.T) {
+	st, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	reset := now.Add(5 * 24 * time.Hour)
+	reset5h := now.Add(3 * time.Hour)
+
+	getSnap := func(cpID int64, bucket string) *QuotaSnapshot {
+		t.Helper()
+		rows, lErr := st.ListQuotaSnapshots(cpID)
+		if lErr != nil {
+			t.Fatalf("ListQuotaSnapshots: %v", lErr)
+		}
+		for i := range rows {
+			if rows[i].BucketID == bucket {
+				return &rows[i]
+			}
+		}
+		return nil
+	}
+
+	// 1. Co-temporal low 5h (0.40) before weekly refill (0.30 -> 0.99) -> Cascade5hSkipped == true, 5h.DetectedResetAt == "".
+	cp1, _, err := st.CreateCarpool("条件级联1", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp1: %v", err)
+	}
+	upsertQuotaForEdgeCase(t, st, cp1.ID, "gemini-weekly", 0.30, reset, now.Add(-30*time.Minute), QuotaSourceCLI)
+	upsertQuotaForEdgeCase(t, st, cp1.ID, "gemini-5h", 0.40, reset5h, now.Add(-10*time.Minute), QuotaSourceCLI)
+	resSkip := upsertQuotaForEdgeCase(t, st, cp1.ID, "gemini-weekly", 0.99, reset, now.Add(-10*time.Minute), QuotaSourceCLI)
+	if !resSkip.AutoResetTriggered || !resSkip.Cascade5hSkipped {
+		t.Fatalf("expected weekly auto-reset with Cascade5hSkipped=true, got %+v", resSkip)
+	}
+	if s5h := getSnap(cp1.ID, "gemini-5h"); s5h == nil || s5h.DetectedResetAt != "" || s5h.ResetReason != "" {
+		t.Fatalf("co-temporal low 5h must not be cascaded, got %+v", s5h)
+	}
+
+	// 2. Reverse order: stale 5h (0.40 at T-30m), weekly refill at T (tentative cascade), then 5h at 0.38 at T+1m -> revert.
+	cp2, _, err := st.CreateCarpool("条件级联2", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp2: %v", err)
+	}
+	tRefill := now.Add(-10 * time.Minute)
+	upsertQuotaForEdgeCase(t, st, cp2.ID, "gemini-weekly", 0.30, reset, now.Add(-40*time.Minute), QuotaSourceCLI)
+	upsertQuotaForEdgeCase(t, st, cp2.ID, "gemini-5h", 0.40, reset5h, now.Add(-40*time.Minute), QuotaSourceCLI)
+	resTentative := upsertQuotaForEdgeCase(t, st, cp2.ID, "gemini-weekly", 0.99, reset, tRefill, QuotaSourceCLI)
+	if !resTentative.AutoResetTriggered || resTentative.Cascade5hSkipped {
+		t.Fatalf("expected tentative cascade on stale 5h, got %+v", resTentative)
+	}
+	if s5h := getSnap(cp2.ID, "gemini-5h"); s5h == nil || s5h.DetectedResetAt == "" {
+		t.Fatalf("expected tentative anchor before reverse 5h arrives, got %+v", s5h)
+	}
+	upsertQuotaForEdgeCase(t, st, cp2.ID, "gemini-5h", 0.38, reset5h, tRefill.Add(time.Minute), QuotaSourceCLI)
+	if s5h := getSnap(cp2.ID, "gemini-5h"); s5h == nil || s5h.DetectedResetAt != "" || s5h.ResetReason != "" || s5h.DetectedResetRemainingFraction != -1.0 {
+		t.Fatalf("expected reverse co-temporal low 5h to revert tentative cascade, got %+v", s5h)
+	}
+
+	// 3. Force5hCascade: true with 5h at 0.91 -> cascades cleanly with baseline 0.91.
+	cp3, _, err := st.CreateCarpool("条件级联3", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp3: %v", err)
+	}
+	upsertQuotaForEdgeCase(t, st, cp3.ID, "3p-weekly", 0.30, reset, now.Add(-30*time.Minute), QuotaSourceCLI)
+	upsertQuotaForEdgeCase(t, st, cp3.ID, "3p-5h", 0.91, reset5h, now.Add(-10*time.Minute), QuotaSourceCLI)
+	resForceCascade, err := st.UpsertQuotaSnapshotDetailedContext(context.Background(), cp3.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.99, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-10 * time.Minute).Format(time.RFC3339),
+	}, QuotaSourceCLI, 0, QuotaSnapshotUpsertOptions{Force5hCascade: true})
+	if err != nil {
+		t.Fatalf("Force5hCascade upsert: %v", err)
+	}
+	if !resForceCascade.AutoResetTriggered || resForceCascade.Cascade5hSkipped {
+		t.Fatalf("expected Force5hCascade to cascade, got %+v", resForceCascade)
+	}
+	if s5h := getSnap(cp3.ID, "3p-5h"); s5h == nil || s5h.DetectedResetAt != resForceCascade.DetectedResetAt || math.Abs(s5h.DetectedResetRemainingFraction-0.91) > 1e-9 {
+		t.Fatalf("expected Force5hCascade to anchor 3p-5h at baseline 0.91, got %+v", s5h)
+	}
+
+	// 4. Manual ForceResetAnchor: true with co-temporal low 5h (0.40) -> still cascades unconditionally.
+	cp4, _, err := st.CreateCarpool("条件级联4", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp4: %v", err)
+	}
+	upsertQuotaForEdgeCase(t, st, cp4.ID, "3p-weekly", 0.30, reset, now.Add(-30*time.Minute), QuotaSourceCLI)
+	upsertQuotaForEdgeCase(t, st, cp4.ID, "3p-5h", 0.40, reset5h, now.Add(-10*time.Minute), QuotaSourceCLI)
+	resManual, err := st.UpsertQuotaSnapshotDetailedContext(context.Background(), cp4.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.98, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-10 * time.Minute).Format(time.RFC3339),
+	}, QuotaSourceManual, 0, QuotaSnapshotUpsertOptions{ForceResetAnchor: true})
+	if err != nil {
+		t.Fatalf("ForceResetAnchor upsert: %v", err)
+	}
+	if resManual.Cascade5hSkipped {
+		t.Fatalf("manual ForceResetAnchor must not skip 5h cascade, got %+v", resManual)
+	}
+	if s5h := getSnap(cp4.ID, "3p-5h"); s5h == nil || s5h.DetectedResetAt != resManual.DetectedResetAt || s5h.ResetReason != QuotaResetReasonManual {
+		t.Fatalf("manual ForceResetAnchor must cascade low co-temporal 5h, got %+v", s5h)
+	}
+}

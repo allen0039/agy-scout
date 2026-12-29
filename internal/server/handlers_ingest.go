@@ -42,6 +42,25 @@ func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, membe
 	})
 }
 
+type pendingOfficialResetNotice struct {
+	bucketID         string
+	prevRemPct       float64
+	newRemPct        float64
+	detectedResetAt  string
+	cascade5hSkipped bool
+}
+
+func fiveHBucketForWeekly(bucketID string) (string, bool) {
+	switch strings.TrimSpace(bucketID) {
+	case "gemini-weekly":
+		return "gemini-5h", true
+	case "3p-weekly":
+		return "3p-5h", true
+	default:
+		return "", false
+	}
+}
+
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool, tokenID int64) {
 	var req struct {
 		AgentVersion         string                        `json:"agent_version"`
@@ -87,16 +106,88 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 	_ = s.store.UpdateMemberHeartbeat(cp.ID, member.ID, tokenID, req.AgentVersion, req.AgentOS, req.MatchedAccountMask, matchStatus, req.FilteredCount, added > 0, now)
 
 	quotasUpdated := 0
+	fiveHQuotas := make([]scanner.OfficialQuotaRecord, 0, len(req.OfficialQuotas))
+	weeklyQuotas := make([]scanner.OfficialQuotaRecord, 0, len(req.OfficialQuotas))
 	for _, q := range req.OfficialQuotas {
-		if !scanner.IsAllowedOfficialBucket(strings.TrimSpace(q.BucketID)) {
+		bid := strings.TrimSpace(q.BucketID)
+		if !scanner.IsAllowedOfficialBucket(bid) {
 			continue
 		}
+		if strings.HasSuffix(bid, "-5h") {
+			fiveHQuotas = append(fiveHQuotas, q)
+		} else {
+			weeklyQuotas = append(weeklyQuotas, q)
+		}
+	}
+
+	fiveHUpdated := make(map[string]bool, len(fiveHQuotas))
+	fiveHRefilled := make(map[string]bool, len(fiveHQuotas))
+	fiveHNotices := make([]pendingOfficialResetNotice, 0, len(fiveHQuotas))
+	for _, q := range fiveHQuotas {
+		bid := strings.TrimSpace(q.BucketID)
 		res, err := s.store.UpsertQuotaSnapshotDetailedContext(r.Context(), cp.ID, q, storage.QuotaSourceCLI, member.ID, storage.QuotaSnapshotUpsertOptions{})
-		if err == nil {
-			quotasUpdated++
-			if res.AutoResetTriggered && s.engine != nil {
-				go s.engine.NotifyPoolOfficialReset(cp.ID, strings.TrimSpace(q.BucketID), res.PrevRemainingFraction*100.0, res.NewRemainingFraction*100.0, res.DetectedResetAt)
+		if err != nil {
+			continue
+		}
+		quotasUpdated++
+		fiveHUpdated[bid] = true
+		refilled := res.AutoResetTriggered ||
+			res.NewRemainingFraction+1e-9 >= storage.AutoResetMinRemainingFraction ||
+			(res.HadPriorSnapshot && (res.NewRemainingFraction-res.PrevRemainingFraction)+1e-9 >= storage.AutoResetMinJumpFraction)
+		if refilled {
+			fiveHRefilled[bid] = true
+		}
+		if res.AutoResetTriggered {
+			fiveHNotices = append(fiveHNotices, pendingOfficialResetNotice{
+				bucketID:        bid,
+				prevRemPct:      res.PrevRemainingFraction * 100.0,
+				newRemPct:       res.NewRemainingFraction * 100.0,
+				detectedResetAt: res.DetectedResetAt,
+			})
+		}
+	}
+
+	weeklyNotices := make([]pendingOfficialResetNotice, 0, len(weeklyQuotas))
+	suppressedFiveH := make(map[string]bool, len(weeklyQuotas))
+	for _, q := range weeklyQuotas {
+		bid := strings.TrimSpace(q.BucketID)
+		fiveH, hasFiveHPair := fiveHBucketForWeekly(bid)
+		opts := storage.QuotaSnapshotUpsertOptions{}
+		if hasFiveHPair && fiveHUpdated[fiveH] {
+			if fiveHRefilled[fiveH] {
+				opts.Force5hCascade = true
+			} else {
+				opts.Skip5hCascade = true
 			}
+		}
+		res, err := s.store.UpsertQuotaSnapshotDetailedContext(r.Context(), cp.ID, q, storage.QuotaSourceCLI, member.ID, opts)
+		if err != nil {
+			continue
+		}
+		quotasUpdated++
+		if res.AutoResetTriggered {
+			weeklyNotices = append(weeklyNotices, pendingOfficialResetNotice{
+				bucketID:         bid,
+				prevRemPct:       res.PrevRemainingFraction * 100.0,
+				newRemPct:        res.NewRemainingFraction * 100.0,
+				detectedResetAt:  res.DetectedResetAt,
+				cascade5hSkipped: res.Cascade5hSkipped,
+			})
+			if hasFiveHPair && !res.Cascade5hSkipped {
+				suppressedFiveH[fiveH] = true
+			}
+		}
+	}
+
+	if s.engine != nil {
+		for _, n := range weeklyNotices {
+			go s.engine.NotifyPoolOfficialResetDetailed(cp.ID, n.bucketID, n.prevRemPct, n.newRemPct, n.detectedResetAt, n.cascade5hSkipped)
+		}
+		for _, n := range fiveHNotices {
+			if suppressedFiveH[n.bucketID] {
+				continue
+			}
+			go s.engine.NotifyPoolOfficialResetDetailed(cp.ID, n.bucketID, n.prevRemPct, n.newRemPct, n.detectedResetAt, false)
 		}
 	}
 

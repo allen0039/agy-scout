@@ -274,6 +274,10 @@ type QuotaSnapshot struct {
 type QuotaSnapshotUpsertOptions struct {
 	// ForceResetAnchor 由站长手动归零触发，强制把周期起点对齐到本次观测时刻。
 	ForceResetAnchor bool
+	// Force5hCascade 在周池自动重置时强制级联同池 5h（例如同批 5h 已有明显回升）。
+	Force5hCascade bool
+	// Skip5hCascade 在周池自动重置时跳过级联同池 5h（例如同批 5h 仍处于低位且未回升）。
+	Skip5hCascade bool
 }
 
 // QuotaSnapshotUpsertResult 返回快照写入后与周期重置锚点相关的诊断信息。
@@ -283,6 +287,8 @@ type QuotaSnapshotUpsertResult struct {
 	ResetReason           string
 	PrevRemainingFraction float64
 	NewRemainingFraction  float64
+	HadPriorSnapshot      bool
+	Cascade5hSkipped      bool
 }
 
 // TelegramConfig 表示车队的 Telegram Bot 通知与告警策略配置。
@@ -3364,14 +3370,22 @@ func fiveHBucketForWeeklyBucket(bucketID string) (string, bool) {
 	}
 }
 
-func cascade5hResetTx(ctx context.Context, tx *sql.Tx, carpoolID int64, fiveHBucket, resetAt, reason, nowStr string) error {
+func cascade5hResetTx(ctx context.Context, tx *sql.Tx, carpoolID int64, fiveHBucket, resetAt, reason, nowStr string, checkCoTemporalLow bool, obsTime time.Time) (bool, error) {
 	var cur5hRF float64
-	err := tx.QueryRowContext(ctx, `SELECT remaining_fraction FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?`, carpoolID, fiveHBucket).Scan(&cur5hRF)
+	var cur5hObs string
+	err := tx.QueryRowContext(ctx, `SELECT remaining_fraction, observed_at FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?`, carpoolID, fiveHBucket).Scan(&cur5hRF, &cur5hObs)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
+	}
+	if checkCoTemporalLow && !obsTime.IsZero() {
+		if fiveHObsT, pErr := parseStrictRFC3339UTC(cur5hObs); pErr == nil &&
+			!fiveHObsT.Before(obsTime.Add(-2*time.Minute)) &&
+			cur5hRF+autoResetFloatEpsilon < AutoResetMinRemainingFraction {
+			return true, nil
+		}
 	}
 	baselineRF := normalizeResetBaselineFraction(cur5hRF)
 	_, err = tx.ExecContext(ctx, `
@@ -3379,7 +3393,7 @@ func cascade5hResetTx(ctx context.Context, tx *sql.Tx, carpoolID int64, fiveHBuc
 		SET detected_reset_at=?, reset_reason=?, detected_reset_remaining_fraction=?, prev_remaining_fraction=-1.0, prev_observed_at='', updated_at=?
 		WHERE carpool_id=? AND bucket_id=?
 	`, strings.TrimSpace(resetAt), strings.TrimSpace(reason), baselineRF, nowStr, carpoolID, fiveHBucket)
-	return err
+	return false, err
 }
 
 func setPool30dResetTx(ctx context.Context, tx *sql.Tx, carpoolID int64, pool, resetAt, reason, nowStr string) error {
@@ -4229,12 +4243,23 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 		autoReset = true
 		res.PrevRemainingFraction = curRF
 		res.NewRemainingFraction = rec.RemainingFraction
-	} else if !opts.ForceResetAnchor && !autoReset && nextDetectedResetAt != "" && nextDetectedResetRF >= 0 && rec.RemainingFraction > nextDetectedResetRF {
-		// 同批上报中若周池先级联重置了 5h，紧随其后的 5h 新快照若更高（2 分钟内），同步提升基线避免低估。
+	} else if !opts.ForceResetAnchor && !autoReset && nextDetectedResetAt != "" && nextDetectedResetRF >= 0 {
+		// 同批上报中若周池先级联重置了 5h，2 分钟内紧随其后的 5h 新快照用于校准基线或撤销误级联。
 		if detT, dErr := parseStrictRFC3339UTC(nextDetectedResetAt); dErr == nil && !obsTime.Before(detT) && !obsTime.After(detT.Add(2*time.Minute)) {
-			nextDetectedResetRF = normalizeResetBaselineFraction(rec.RemainingFraction)
+			fiveHLooksRefilled := rec.RemainingFraction+autoResetFloatEpsilon >= AutoResetMinRemainingFraction ||
+				(rec.RemainingFraction-nextDetectedResetRF)+autoResetFloatEpsilon >= AutoResetMinJumpFraction
+			if src == QuotaSourceCLI && nextResetReason == QuotaResetReasonOfficialRefill &&
+				nextDetectedResetRF+autoResetFloatEpsilon < AutoResetMinRemainingFraction &&
+				!fiveHLooksRefilled {
+				nextDetectedResetAt = ""
+				nextResetReason = ""
+				nextDetectedResetRF = -1.0
+			} else if rec.RemainingFraction > nextDetectedResetRF {
+				nextDetectedResetRF = normalizeResetBaselineFraction(rec.RemainingFraction)
+			}
 		}
 	}
+	res.HadPriorSnapshot = hasExistingRow
 	res.AutoResetTriggered = autoReset
 	res.DetectedResetAt = nextDetectedResetAt
 	res.ResetReason = nextResetReason
@@ -4268,8 +4293,15 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 	}
 	if (opts.ForceResetAnchor || autoReset) && nextDetectedResetAt != "" {
 		if fiveH, ok := fiveHBucketForWeeklyBucket(bucketID); ok {
-			if err := cascade5hResetTx(ctx, tx, carpoolID, fiveH, nextDetectedResetAt, nextResetReason, nowStr); err != nil {
-				return res, err
+			if !opts.ForceResetAnchor && opts.Skip5hCascade {
+				res.Cascade5hSkipped = true
+			} else {
+				checkCoTemporalLow := !opts.ForceResetAnchor && !opts.Force5hCascade
+				skippedLow, err := cascade5hResetTx(ctx, tx, carpoolID, fiveH, nextDetectedResetAt, nextResetReason, nowStr, checkCoTemporalLow, obsTime)
+				if err != nil {
+					return res, err
+				}
+				res.Cascade5hSkipped = skippedLow
 			}
 		}
 	}
@@ -4375,7 +4407,7 @@ func (s *ServerStore) SetQuotaSnapshotCycleResetContext(ctx context.Context, car
 		return nil, err
 	}
 	if fiveH, ok := fiveHBucketForWeeklyBucket(bucketID); ok {
-		if err := cascade5hResetTx(ctx, tx, carpoolID, fiveH, resetAnchorStr, reason, nowStr); err != nil {
+		if _, err := cascade5hResetTx(ctx, tx, carpoolID, fiveH, resetAnchorStr, reason, nowStr, false, time.Time{}); err != nil {
 			return nil, err
 		}
 	}

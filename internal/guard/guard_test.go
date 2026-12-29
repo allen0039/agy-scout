@@ -2070,3 +2070,112 @@ func Test30dLedgerWeeklyTo5hCascadeAndEarlyAlertSuppression(t *testing.T) {
 		t.Fatalf("expected calibrated 7d alert %s, got %+v", want7dKey, dispEarly.teamAlerts)
 	}
 }
+
+func TestShareWeightNonUnitNormalization(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	// Case 1: weights 2 and 6 -> 25% / 75%
+	cp1, _, err := store.CreateCarpool("非1权重2比6", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp1: %v", err)
+	}
+	m1, _, err := store.CreateMember(cp1.ID, "w1@example.com", "W1", "", "", storage.RoleMember, 2, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m1: %v", err)
+	}
+	m2, _, err := store.CreateMember(cp1.ID, "w2@example.com", "W2", "", "", storage.RoleMember, 6, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m2: %v", err)
+	}
+
+	eng := New(store, DefaultLocation(), nil)
+	rep1, err := eng.EvaluateCarpool(cp1.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool cp1: %v", err)
+	}
+	effGem := rep1.AllPoolSummaries[pricing.PoolGemini]["7d"].EffectiveCapUSD
+	checkQuota := func(rep *EvaluationReport, memberID int64, wantPct float64, wantPoolCap float64) {
+		t.Helper()
+		for _, me := range rep.Members {
+			if me.Member.ID != memberID {
+				continue
+			}
+			for _, q := range me.Quotas {
+				if q.Pool == pricing.PoolGemini && q.WindowKey == "7d" {
+					if q.QuotaSource != "weight" {
+						t.Fatalf("member %d expected quota_source=weight, got %q", memberID, q.QuotaSource)
+					}
+					if math.Abs(q.QuotaPct-wantPct) > 0.01 {
+						t.Fatalf("member %d expected quota_pct=%.2f, got %.2f", memberID, wantPct, q.QuotaPct)
+					}
+					wantCap := wantPoolCap * (wantPct / 100.0)
+					if math.Abs(q.CapUSD-wantCap) > 0.05 {
+						t.Fatalf("member %d expected cap_usd=%.2f, got %.2f", memberID, wantCap, q.CapUSD)
+					}
+					return
+				}
+			}
+		}
+		t.Fatalf("member %d gemini 7d quota not found", memberID)
+	}
+	checkQuota(rep1, m1.ID, 25.0, effGem)
+	checkQuota(rep1, m2.ID, 75.0, effGem)
+
+	// Case 2: both weights 2 -> 50% / 50% (previously amplified to 100% / 100%)
+	cp2, _, err := store.CreateCarpool("非1等权2比2", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp2: %v", err)
+	}
+	a1, _, err := store.CreateMember(cp2.ID, "eq1@example.com", "EQ1", "", "", storage.RoleMember, 2, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember a1: %v", err)
+	}
+	a2, _, err := store.CreateMember(cp2.ID, "eq2@example.com", "EQ2", "", "", storage.RoleMember, 2, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember a2: %v", err)
+	}
+	rep2, err := eng.EvaluateCarpool(cp2.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool cp2: %v", err)
+	}
+	effGem2 := rep2.AllPoolSummaries[pricing.PoolGemini]["7d"].EffectiveCapUSD
+	checkQuota(rep2, a1.ID, 50.0, effGem2)
+	checkQuota(rep2, a2.ID, 50.0, effGem2)
+}
+
+func TestNotifyPoolOfficialResetDetailedSkipped5hMessage(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("跳过5h级联通知车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "123:TOK",
+		AdminChatID: "77",
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+
+	now := time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)
+	disp := &personalCaptureDispatcher{}
+	eng := New(store, DefaultLocation(), disp)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	eng.NotifyPoolOfficialResetDetailed(cp.ID, "3p-weekly", 30.0, 99.0, now.Add(-time.Minute).Format(time.RFC3339Nano), true)
+	if len(disp.teamAlerts) != 1 {
+		t.Fatalf("expected 1 team alert, got %d", len(disp.teamAlerts))
+	}
+	if !containsSubstr(disp.teamAlerts[0].Message, "5h 未回满保持原统计") {
+		t.Fatalf("expected skipped 5h notice text, got %q", disp.teamAlerts[0].Message)
+	}
+}

@@ -1207,8 +1207,12 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 		} else if pool == pricing.PoolClaudeGPT && m.Share3PPct >= 0 {
 			pct = m.Share3PPct
 			source = "share_pct"
-		} else if totalWeight > 0 && m.Enabled && m.ShareWeight > 0 {
-			pct = (m.ShareWeight / totalWeight) * 100.0
+		} else if totalWeight > 0 && maxWeight > 0 && m.Enabled && m.ShareWeight > 0 && !math.IsNaN(m.ShareWeight) && !math.IsInf(m.ShareWeight, 0) {
+			w := m.ShareWeight
+			if w > 1e6 {
+				w = 1e6
+			}
+			pct = ((w / maxWeight) / totalWeight) * 100.0
 			source = "weight"
 		} else {
 			pct = 0
@@ -2090,6 +2094,11 @@ func officialResetBucketLabel(bucketID string) string {
 
 // NotifyPoolOfficialReset 在检测到同周期官方配额回升后，向团队频道发送轻量重置提示（仅 Lane A）。
 func (e *Engine) NotifyPoolOfficialReset(carpoolID int64, bucketID string, prevRemPct, newRemPct float64, detectedResetAt string) {
+	e.NotifyPoolOfficialResetDetailed(carpoolID, bucketID, prevRemPct, newRemPct, detectedResetAt, false)
+}
+
+// NotifyPoolOfficialResetDetailed 在检测到同周期官方配额回升后，向团队频道发送轻量重置提示（仅 Lane A），并根据是否跳过 5h 级联调整文案。
+func (e *Engine) NotifyPoolOfficialResetDetailed(carpoolID int64, bucketID string, prevRemPct, newRemPct float64, detectedResetAt string, cascade5hSkipped bool) {
 	if e == nil || carpoolID <= 0 {
 		return
 	}
@@ -2121,8 +2130,13 @@ func (e *Engine) NotifyPoolOfficialReset(carpoolID int64, bucketID string, prevR
 	msg := fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 5h 统计起点对齐至 %s（7d/30d/今日历史账单不受影响）。",
 		prevRemPct, newRemPct, resetDisplay)
 	if strings.HasSuffix(bucketID, "-weekly") {
-		msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 7d 与 5h 统计起点对齐至 %s（30d/今日历史账单完整保留）。",
-			prevRemPct, newRemPct, resetDisplay)
+		if cascade5hSkipped {
+			msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 7d 统计起点对齐至 %s（5h 未回满保持原统计，30d/今日历史账单完整保留）。",
+				prevRemPct, newRemPct, resetDisplay)
+		} else {
+			msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 7d 与 5h 统计起点对齐至 %s（30d/今日历史账单完整保留）。",
+				prevRemPct, newRemPct, resetDisplay)
+		}
 	}
 	e.dispatchWithPolicy(carpoolID, tgCfg, PendingAlert{
 		CarpoolID: carpoolID,
