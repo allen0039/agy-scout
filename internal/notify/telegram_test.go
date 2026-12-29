@@ -1224,7 +1224,7 @@ func Test30dLedgerRenderingInStatusAndPersonalQuota(t *testing.T) {
 		Member: storage.Member{ID: 1, Name: "Alice"},
 		Quotas: quotas,
 	})
-	if !strings.Contains(activeBlock, "🧾 <code>30d\u00a0</code> 累计 <b>$1,200.00</b>") {
+	if !strings.Contains(activeBlock, "🧾 <code>30d\u00a0</code> 累计 <b>$1,200</b>") {
 		t.Fatalf("expected pure 30d ledger row in personal quota block, got:\n%s", activeBlock)
 	}
 	if strings.Contains(activeBlock, "触限") || strings.Contains(activeBlock, "162.0%") {
