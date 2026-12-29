@@ -1193,7 +1193,7 @@
     </div>`;
   }
 
-  function mcDetailLedgerRow(spentUsd, memberTotalUsd, poolKey) {
+  function mcDetailLedgerRow(spentUsd, memberTotalUsd, poolKey, winLabel = '30d') {
     const spent = Math.max(0, safeNum(spentUsd));
     const share = memberTotalUsd > 0 ? Math.min(100, Math.max(0, (spent / memberTotalUsd) * 100)) : 0;
     const idleMuted = spent <= 0.001;
@@ -1201,7 +1201,7 @@
     const fillCls = poolKey === 'claude_gpt' ? 'fill-claude' : 'fill-gemini';
     const poolName = poolKey === 'claude_gpt' ? 'Claude' : 'Gemini';
     const letter = poolKey === 'claude_gpt' ? 'C' : 'G';
-    const title = `${poolName} 30d 累计 ${fmtUSD(spent)}（占本人 ${fmtPct(share)}）`;
+    const title = `${poolName} ${winLabel} 累计 ${fmtUSD(spent)}（占本人 ${fmtPct(share)}）`;
     return `<div class="mc-hrow" title="${escapeHTML(title)}">
       <span class="mc-hrow-label">${escapeHTML(`${letter} 累计`)}</span>
       <div class="progress-track"><div class="progress-fill ${fillCls}" style="width:${share}%"></div></div>
@@ -1211,7 +1211,8 @@
 
   function renderMemberCard(m, displayMode = state.displayMode, poolOverride = state.pool, windowOverride = state.window) {
     const activeWin = windowOverride ?? state.window;
-    const isLedger30d = activeWin === '30d';
+    const isLedger = activeWin === '30d' || activeWin === 'today';
+    const ledgerLabel = activeWin === 'today' ? '今日' : '30d';
     const dm = resolveMemberDisplayMetrics(m, displayMode);
     const activePool = poolOverride ?? state.pool;
     const dualPools =
@@ -1242,7 +1243,7 @@
     let cardTone = 'is-ok';
     const over = Boolean(
       rulesAll.some((r) => r.status === 'critical') ||
-      (!isLedger30d && (
+      (!isLedger && (
         (gDm && gDm.status === 'over') ||
         (cDm && cDm.status === 'over') ||
         (!dualPools && dm.status === 'over') ||
@@ -1252,7 +1253,7 @@
     );
     const warn = Boolean(
       rulesAll.some((r) => r.status === 'warn') ||
-      (!isLedger30d && (
+      (!isLedger && (
         (gDm && gDm.status === 'warn') ||
         (cDm && cDm.status === 'warn') ||
         (!dualPools && dm.status === 'warn') ||
@@ -1297,11 +1298,11 @@
     const selfBadge = m.is_self ? '<span class="badge badge-ok">我</span>' : '';
 
     const rows = [];
-    if (isLedger30d) {
+    if (isLedger) {
       if (dualPools) {
         const mTotal = Math.max(0, safeNum(dualPools.gemini.spent_usd)) + Math.max(0, safeNum(dualPools.claude_gpt.spent_usd));
-        rows.push(mcDetailLedgerRow(dualPools.gemini.spent_usd, mTotal, 'gemini'));
-        rows.push(mcDetailLedgerRow(dualPools.claude_gpt.spent_usd, mTotal, 'claude_gpt'));
+        rows.push(mcDetailLedgerRow(dualPools.gemini.spent_usd, mTotal, 'gemini', ledgerLabel));
+        rows.push(mcDetailLedgerRow(dualPools.claude_gpt.spent_usd, mTotal, 'claude_gpt', ledgerLabel));
       }
     } else if (dualPools) {
       rows.push(mcDetailRow(gDm, 'gemini'));
@@ -1323,8 +1324,8 @@
     }
     rows.push(mcDetailShareRow(m.team_share_pct, hasBench, benchPct));
 
-    const capSummary = isLedger30d
-      ? `<div class="member-cap num">30d 账单 · 占全队 ${fmtPct(m.team_share_pct)}</div>`
+    const capSummary = isLedger
+      ? `<div class="member-cap num">${ledgerLabel} 账单 · 占全队 ${fmtPct(m.team_share_pct)}</div>`
       : dualPools
         ? `<div class="member-cap num" title="${escapeHTML(`Gemini ${gDm.capNote}均摊 ${fmtUSD(dualPools.gemini.cap_usd)} · Claude ${cDm.capNote}均摊 ${fmtUSD(dualPools.claude_gpt.cap_usd)}`)}">G ${gDm.hasDynamicCap ? `${gDm.capTag}≈` : '参'}${fmtUSD(dualPools.gemini.cap_usd)} · C ${cDm.hasDynamicCap ? `${cDm.capTag}≈` : '参'}${fmtUSD(dualPools.claude_gpt.cap_usd)}</div>`
         : dm.hasDynamicCap
@@ -1421,6 +1422,9 @@
     if (is30d && !hasOfficial) {
       return `30d 累计 ${fmtUSD(p.cost_usd)} · 纯账单记录（不触发 Bot 告警）${cycleResetTxt}`;
     }
+    if (isToday && !hasOfficial) {
+      return `今日累计 ${fmtUSD(p.cost_usd)} · 自然日账单（不随周重置清零）${cycleResetTxt}`;
+    }
     const srcTxt = hasOfficial ? (p.quota_source === 'manual_official' ? ' · 手填' : ' · CLI') : '';
     let resetTxt = '';
     if (hasOfficial && p.official_reset_at) {
@@ -1500,22 +1504,18 @@
       cPool.cap_source === 'calibrated' ||
       gPool.cap_source === 'estimated' ||
       cPool.cap_source === 'estimated';
-    const anyTodayDynamic = state.window === 'today' && !anyOfficial && anyDynamic;
-    const anyCalibrated = gPool.cap_source === 'calibrated' || cPool.cap_source === 'calibrated';
-    const isLedger30d = state.window === '30d';
+    const isTodayLedger = state.window === 'today';
+    const is30dLedger = state.window === '30d';
+    const isLedger = is30dLedger || isTodayLedger;
     const calBadge = byId('team-cal-badge');
-    calBadge.textContent = isLedger30d
+    calBadge.textContent = isLedger
       ? '账单统计'
       : anyOfficial
         ? anyManualOnly
           ? '手动填入官方 %'
           : '官方 agy 同步'
-        : anyTodayDynamic
-          ? anyCalibrated
-            ? '实测日均'
-            : '推算日均'
-          : '静态参考池';
-    calBadge.className = (!isLedger30d && (anyOfficial || anyTodayDynamic)) ? 'badge badge-ok' : 'badge badge-neutral';
+        : '静态参考池';
+    calBadge.className = (!isLedger && anyOfficial) ? 'badge badge-ok' : 'badge badge-neutral';
 
     const teamEffDynamic =
       (team.effective_cap_source === 'calibrated' || team.effective_cap_source === 'estimated') &&
@@ -1527,11 +1527,13 @@
 
     byId('team-total-cost').textContent = fmtUSD(team.total_cost_usd);
     const capSubEl = byId('team-cap-sub');
-    if (isLedger30d) {
-      capSubEl.textContent = `参考月均 ${fmtUSD(teamEffCap)}`;
-      capSubEl.title = '仅供参考，不作为告警上限';
-      byId('team-cap-label').textContent = '30d 累计消费（纯账单记录，不触发 Bot 告警）';
-      byId('team-cap-pct').textContent = '仅记录 · 不告警';
+    if (isLedger) {
+      capSubEl.textContent = `${isTodayLedger ? '参考日均' : '参考月均'} ${fmtUSD(teamEffCap)}`;
+      capSubEl.title = '仅供参考，不作为默认告警上限';
+      byId('team-cap-label').textContent = isTodayLedger
+        ? '今日累计消费（自然日账单，不随周重置清零）'
+        : '30d 累计消费（纯账单记录，不触发 Bot 告警）';
+      byId('team-cap-pct').textContent = isTodayLedger ? '自然日账单' : '仅记录 · 不告警';
       const teamBar = byId('team-cap-bar');
       teamBar.style.width = `${Number(team.total_cost_usd || 0) > 0 ? 100 : 0}%`;
       teamBar.className = 'progress-fill fill-primary';
@@ -1566,7 +1568,7 @@
     const bothCost = Math.max(0, safeNum(gPool.cost_usd)) + Math.max(0, safeNum(cPool.cost_usd));
     const renderPoolRow = (poolData, valId, barId, metaId, defaultFillCls) => {
       const barEl = byId(barId);
-      if (isLedger30d) {
+      if (isLedger) {
         const pCost = Math.max(0, safeNum(poolData?.cost_usd));
         const share = bothCost > 0 ? Math.min(100, Math.max(0, (pCost / bothCost) * 100)) : 0;
         byId(valId).textContent = `${fmtUSD(pCost)} (${fmtPct(share)})`;

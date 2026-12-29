@@ -1231,3 +1231,37 @@ func Test30dLedgerRenderingInStatusAndPersonalQuota(t *testing.T) {
 		t.Fatalf("30d row must not mark pool critical or show percentage, got:\n%s", activeBlock)
 	}
 }
+
+func TestTodayLedgerRenderingInPersonalQuota(t *testing.T) {
+	quotas := []guard.MemberQuotaSummary{
+		{Pool: "gemini", WindowKey: "7d", CapUSD: 600, SpentUSD: 87.08, UsedPct: 14.5, Status: "ok"},
+		{Pool: "gemini", WindowKey: "today", CapUSD: 85.71, SpentUSD: 148.08, UsedPct: 162, Status: "critical"},
+	}
+	emoji, label := tgPoolWorstStatusMeta(quotas)
+	if emoji != "🟢" || label != "正常" {
+		t.Fatalf("today status must be ignored in tgPoolWorstStatusMeta, got %s %s", emoji, label)
+	}
+	activeBlock, _, _ := tgRenderMemberQuotaAndRules(&guard.MemberEvaluation{
+		Member: storage.Member{ID: 1, Name: "Alice"},
+		Quotas: quotas,
+	})
+	if !strings.Contains(activeBlock, "🧾 <code>今日</code> 累计 <b>$148.08</b>") {
+		t.Fatalf("expected pure today ledger row in personal quota block, got:\n%s", activeBlock)
+	}
+	if strings.Contains(activeBlock, "触限") || strings.Contains(activeBlock, "162.0%") {
+		t.Fatalf("today row must not mark pool critical or show percentage, got:\n%s", activeBlock)
+	}
+
+	idleActive, _, idleFold := tgRenderMemberQuotaAndRules(&guard.MemberEvaluation{
+		Member: storage.Member{ID: 2, Name: "Bob"},
+		Quotas: []guard.MemberQuotaSummary{
+			{Pool: "gemini", WindowKey: "today", CapUSD: 85.71, SpentUSD: 0, UsedPct: 0, Status: "critical"},
+		},
+	})
+	if idleActive != "" {
+		t.Fatalf("zero-spend critical today quota must not make pool active, got:\n%s", idleActive)
+	}
+	if !strings.Contains(idleFold, "🧾 <code>今日</code> 累计 <b>$0.00</b>") {
+		t.Fatalf("expected pure zero-spend today ledger row in expandable block, got:\n%s", idleFold)
+	}
+}

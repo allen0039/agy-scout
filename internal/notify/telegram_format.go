@@ -338,7 +338,7 @@ func tgPoolRemainHint(remPct float64) string {
 func tgPoolWorstStatusMeta(quotas []guard.MemberQuotaSummary) (emoji, label string) {
 	hasWarn := false
 	for _, q := range quotas {
-		if q.WindowKey == "30d" {
+		if q.WindowKey == "30d" || q.WindowKey == "today" {
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(q.Status)) {
@@ -521,7 +521,7 @@ func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, ale
 		active := false
 		for _, q := range qs {
 			st := strings.ToLower(strings.TrimSpace(q.Status))
-			if q.SpentUSD > 0.0001 || (q.WindowKey != "30d" && (st == "warn" || st == "critical")) {
+			if q.SpentUSD > 0.0001 || (q.WindowKey != "30d" && q.WindowKey != "today" && (st == "warn" || st == "critical")) {
 				active = true
 				break
 			}
@@ -548,7 +548,7 @@ func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, ale
 				if qi > 0 {
 					b.WriteString("\n")
 				}
-				if q.WindowKey == "30d" {
+				if q.WindowKey == "30d" || q.WindowKey == "today" {
 					b.WriteString(fmt.Sprintf("🧾 %s 累计 <b>%s</b>", tgWindowTag(q.WindowKey), tgFormatUSD(q.SpentUSD)))
 					continue
 				}
@@ -602,7 +602,7 @@ func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, ale
 		for _, g := range idleGroups {
 			b.WriteString(fmt.Sprintf("\n%s <b>%s限额</b>", tgPoolIcon(g.key), tgEsc(pricing.PoolDisplayName(g.key))))
 			for _, q := range g.quotas {
-				if q.WindowKey == "30d" {
+				if q.WindowKey == "30d" || q.WindowKey == "today" {
 					b.WriteString(fmt.Sprintf("\n🧾 %s 累计 <b>%s</b>", tgWindowTag(q.WindowKey), tgFormatUSD(q.SpentUSD)))
 					continue
 				}

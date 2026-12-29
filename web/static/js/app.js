@@ -961,43 +961,41 @@
     if (!state.switchingCarpool) poolBox.removeAttribute("inert");
 
     for (const p of pools) {
-      const isLedger30d = p.window_key === "30d";
+      const is30dLedger = p.window_key === "30d";
+      const isTodayLedger = p.window_key === "today";
+      const isLedger = is30dLedger || isTodayLedger;
       const displayPct = Math.max(0, Math.min(100, Number(state.displayMode === "remaining" ? p.remaining_pct : p.used_pct) || 0));
       const usedPct = Math.max(0, Math.min(100, Number(p.used_pct) || 0));
       const poolTone = p.pool === "claude_gpt" ? "claude_gpt" : "gemini";
       const poolSharePct = totalTeamSpend > 0
         ? Math.max(0, Math.min(100, (Number(p.spent_usd || 0) / totalTeamSpend) * 100))
         : 0;
-      const fillTone = isLedger30d ? poolTone : (usedPct >= 90 ? "critical" : (usedPct >= 75 ? "warn" : poolTone));
-      const dotCls = isLedger30d ? poolTone : (usedPct >= 90 ? "critical" : poolTone);
+      const fillTone = isLedger ? poolTone : (usedPct >= 90 ? "critical" : (usedPct >= 75 ? "warn" : poolTone));
+      const dotCls = isLedger ? poolTone : (usedPct >= 90 ? "critical" : poolTone);
       const isCalibrated = p.cap_source === "calibrated";
       const isEstimated = p.cap_source === "estimated";
       const hasDynamicCap = isCalibrated || isEstimated;
-      const isTodayDynamic = p.window_key === "today" && !p.has_official_snapshot && hasDynamicCap;
-      const is30dDynamic = p.window_key === "30d" && !p.has_official_snapshot && hasDynamicCap;
       const capNote = describeCapSource(p.cap_source, p.cap_confidence, p.calibrated_sample_pct);
-      const badgeCls = isLedger30d ? "pill" : ((hasDynamicCap || isTodayDynamic || is30dDynamic) ? "pill ok" : "pill");
-      const badgeText = isLedger30d
+      const badgeCls = isLedger ? "pill" : (hasDynamicCap ? "pill ok" : "pill");
+      const badgeText = isLedger
         ? "账单统计"
-        : isTodayDynamic
-          ? (isCalibrated ? "实测日均" : (p.cap_confidence === "historical" ? "历史日均" : "推算日均"))
-          : isCalibrated
-            ? "官方校准"
-            : isEstimated
-              ? (p.cap_confidence === "historical" ? "沿用基线" : "用量推算")
-              : "参考容量";
-      const filledCells = Math.round((isLedger30d ? poolSharePct : displayPct) / 5);
+        : isCalibrated
+          ? "官方校准"
+          : isEstimated
+            ? (p.cap_confidence === "historical" ? "沿用基线" : "用量推算")
+            : "参考容量";
+      const filledCells = Math.round((isLedger ? poolSharePct : displayPct) / 5);
       const cells = [];
       for (let i = 0; i < 20; i++) {
         cells.push(U.el("div", { class: "seg-cell" + (i < filledCells ? " is-filled " + fillTone : "") }));
       }
-      const subTextBase = isLedger30d
+      const subTextBase = is30dLedger
         ? "纯账单记录 · 不触发 Bot 告警"
-        : p.has_official_snapshot
-          ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照") + (isEstimated ? (" · " + capNote) : ""))
-          : (isTodayDynamic
-              ? ("周池" + resolveCapTag(p.cap_source) + " ÷ 7 推算")
-              : "尚无官方快照");
+        : isTodayLedger
+          ? "自然日账单 · 不随周重置清零"
+          : p.has_official_snapshot
+            ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照") + (isEstimated ? (" · " + capNote) : ""))
+            : "尚无官方快照";
       const cycleResetAbs = p.cycle_reset_at ? U.fmtResetShort(p.cycle_reset_at) : "";
       const cycleResetVerb = p.cycle_reset_reason === "official_refill" ? "跟随官方重置" : "手动归零";
       const subText = (p.cycle_reset_at && cycleResetAbs)
@@ -1069,31 +1067,31 @@
         ]),
         U.el("div", { class: "pool-hero-row" }, [
           U.el("div", { class: "pool-hero-main" }, [
-            U.el("span", { class: "pool-hero-num", text: isLedger30d ? U.fmtUSD(p.spent_usd) : U.fmtPct(displayPct) }),
-            U.el("span", { class: "pool-hero-label", text: isLedger30d ? "30d 累计消费" : (state.displayMode === "remaining" ? "剩余额度" : "已用比例") }),
+            U.el("span", { class: "pool-hero-num", text: isLedger ? U.fmtUSD(p.spent_usd) : U.fmtPct(displayPct) }),
+            U.el("span", { class: "pool-hero-label", text: isTodayLedger ? "今日累计消费" : is30dLedger ? "30d 累计消费" : (state.displayMode === "remaining" ? "剩余额度" : "已用比例") }),
           ]),
           U.el("span", { class: "pool-hero-sub", text: subText }),
         ]),
         U.el("div", {
           class: "seg-meter",
           "aria-hidden": "true",
-          title: isLedger30d
-            ? ("占 30d 全队总消费 " + U.fmtPct(poolSharePct))
+          title: isLedger
+            ? ("占 " + (isTodayLedger ? "今日" : "30d") + " 全队总消费 " + U.fmtPct(poolSharePct))
             : ((state.displayMode === "remaining" ? "剩余 " : "已用 ") + U.fmtPct(displayPct)),
         }, cells),
-        isLedger30d
+        isLedger
           ? U.el("div", { class: "pool-stats-3" }, [
               U.el("div", { class: "pool-stat-item" }, [
                 U.el("span", { class: "pool-stat-label", text: "占总消费" }),
                 U.el("span", { class: "pool-stat-val", text: U.fmtPct(poolSharePct) }),
               ]),
-              U.el("div", { class: "pool-stat-item", title: "仅供参考，不作为告警上限" }, [
-                U.el("span", { class: "pool-stat-label", text: "参考月均" }),
+              U.el("div", { class: "pool-stat-item", title: "仅供参考，不作为默认告警上限" }, [
+                U.el("span", { class: "pool-stat-label", text: isTodayLedger ? "参考日均" : "参考月均" }),
                 U.el("span", { class: "pool-stat-val", text: U.fmtUSD(p.effective_cap_usd) }),
               ]),
               U.el("div", { class: "pool-stat-item" }, [
                 U.el("span", { class: "pool-stat-label", text: "统计起点" }),
-                U.el("span", { class: "pool-stat-val", text: p.window_start ? U.fmtResetShort(p.window_start) : "近 30 天" }),
+                U.el("span", { class: "pool-stat-val", text: p.window_start ? U.fmtResetShort(p.window_start) : (isTodayLedger ? "今日 00:00" : "近 30 天") }),
               ]),
             ])
           : U.el("div", { class: "pool-stats-3" }, [
@@ -1243,7 +1241,8 @@
     const summedSpend = members.reduce((acc, me) => acc + memberSpentForActivePool(me), 0);
     const gemPoolSpent = members.reduce((acc, me) => acc + Number(me.gemini_spent_usd || 0), 0);
     const claPoolSpent = members.reduce((acc, me) => acc + Number(me.claude_spent_usd || 0), 0);
-    const isLedger30d = viewWindowKey === "30d";
+    const isLedger = viewWindowKey === "30d" || viewWindowKey === "today";
+    const ledgerWinLabel = viewWindowKey === "today" ? "今日" : "30d";
     const GEM_SHADES = ["var(--gemini)", "var(--gemini-2)", "#0EA5E9", "#14B8A6"];
     const CLA_SHADES = ["var(--claude)", "var(--claude-2)", "#F97316", "#EAB308"];
 
@@ -1316,7 +1315,7 @@
       const tone = idleMuted ? "muted" : (key === "claude_gpt" ? "claude" : "gemini");
       return U.el("div", {
         class: "mbar-row",
-        title: poolName + " 30d 累计 " + U.fmtUSD(spent) + "（占池 " + U.fmtPct(pct) + "）",
+        title: poolName + " " + ledgerWinLabel + " 累计 " + U.fmtUSD(spent) + "（占池 " + U.fmtPct(pct) + "）",
       }, [
         U.el("span", { class: "mbar-label", text: letter + " 累计" }),
         U.el("div", { class: "mbar-track" }, [
@@ -1375,9 +1374,9 @@
       const rules = me.rule_statuses || [];
       const alertRules = filterAlertRules(rules);
       let cardSeverity = "ok";
-      if (rules.some((r) => r.status === "critical") || (!isLedger30d && quotas.some((q) => q.status === "critical"))) {
+      if (rules.some((r) => r.status === "critical") || (!isLedger && quotas.some((q) => q.status === "critical"))) {
         cardSeverity = "critical";
-      } else if (rules.some((r) => r.status === "warn") || (!isLedger30d && quotas.some((q) => q.status === "warn"))) {
+      } else if (rules.some((r) => r.status === "warn") || (!isLedger && quotas.some((q) => q.status === "warn"))) {
         cardSeverity = "warn";
       }
 
@@ -1440,7 +1439,7 @@
       }
 
       const barRows = [];
-      if (isLedger30d) {
+      if (isLedger) {
         if (viewPoolFilter === "all") {
           barRows.push(buildLedgerPoolRow(me.gemini_spent_usd, gemPoolSpent, "gemini"));
           barRows.push(buildLedgerPoolRow(me.claude_spent_usd, claPoolSpent, "claude_gpt"));

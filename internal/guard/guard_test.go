@@ -509,8 +509,8 @@ func TestTodayDailyQuotaOneSeventhOfWeekly(t *testing.T) {
 			if q.QuotaSource != "override" || math.Abs(q.QuotaPct-50.0) > 0.01 {
 				t.Fatalf("expected today to inherit 7d override 50%%, got %+v", q)
 			}
-			if q.SpentUSD <= 0 || q.CapUSD <= 0 || q.UsedPct <= 0 || q.Status != "critical" {
-				t.Fatalf("expected non-zero critical today quota, got %+v", q)
+			if q.SpentUSD <= 0 || q.CapUSD <= 0 || q.UsedPct <= 0 || q.Status != "ok" {
+				t.Fatalf("expected non-zero neutral ok today quota, got %+v", q)
 			}
 		}
 	}

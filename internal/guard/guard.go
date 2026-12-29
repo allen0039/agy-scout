@@ -1321,7 +1321,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				pct, src, capUSD := resolveMemberQuota(m, pool, wk)
 				usedPct := safePct(mSpent, capUSD)
 				status := "ok"
-				if wk != "30d" {
+				if wk != "30d" && wk != "today" {
 					if capUSD > 0 && usedPct >= 100 {
 						status = "critical"
 					} else if capUSD > 0 && usedPct >= 80 {

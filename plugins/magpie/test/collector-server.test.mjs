@@ -1636,7 +1636,7 @@ test('normalizeDashboardDTO 正确处理真实服务端 DTO（4 窗口 × 3 池�
   const normTodayGem = normalizeDashboardDTO({ ...fixture, window: 'today', pool_filter: 'gemini' }, 'today', 'gemini');
   assert.equal(normTodayGem.members[0].quota_cap_usd, 175); // 500 * 35% exact-pool match only!
 
-  // formatPoolMetaSummary shows 周池实测 ÷ 7 on calibrated today pool without official snapshot
+  // formatPoolMetaSummary renders today without official snapshot as a pure natural-day billing ledger
   const todayCalSummary = helpers.formatPoolMetaSummary({
     window: 'today',
     official_available: false,
@@ -1645,7 +1645,8 @@ test('normalizeDashboardDTO 正确处理真实服务端 DTO（4 窗口 × 3 池�
     reference_cap_usd: 342.86,
     effective_cap_usd: 46.67,
   });
-  assert.ok(todayCalSummary.includes('周池实测 ÷ 7'), `expected 周池实测 ÷ 7 in: ${todayCalSummary}`);
+  assert.ok(todayCalSummary.includes('今日累计'), `expected 今日累计 in: ${todayCalSummary}`);
+  assert.ok(todayCalSummary.includes('自然日账单（不随周重置清零）'), `expected 自然日账单（不随周重置清零） in: ${todayCalSummary}`);
   const todayRefSummary = helpers.formatPoolMetaSummary({
     window: 'today',
     official_available: false,
@@ -1654,7 +1655,8 @@ test('normalizeDashboardDTO 正确处理真实服务端 DTO（4 窗口 × 3 池�
     reference_cap_usd: 7.14,
     effective_cap_usd: 7.14,
   });
-  assert.ok(todayRefSummary.includes('静态参考'), `expected 静态参考 in: ${todayRefSummary}`);
+  assert.ok(todayRefSummary.includes('今日累计'), `expected 今日累计 in: ${todayRefSummary}`);
+  assert.ok(todayRefSummary.includes('自然日账单（不随周重置清零）'), `expected 自然日账单（不随周重置清零） in: ${todayRefSummary}`);
 
   // CSS truncation rules exist inside the specific .badge-plan rule block
   const magpieCss = fs.readFileSync(new URL('../page/style.css', import.meta.url), 'utf8');
@@ -2660,4 +2662,33 @@ test('官方重置锚点 DTO 转发与 formatPoolMetaSummary 文案', async () =
   assert.ok(card30.includes('30d 账单'));
   assert.ok(!card30.includes('is-danger'));
   assert.ok(!card30.includes('is-warn'));
+
+  const todayMember = {
+    id: 1,
+    name: 'Alice',
+    cost_usd: 160.08,
+    share_pct: 25,
+    team_share_pct: 50,
+    quota_status: 'critical',
+    event_count: 10,
+    pool_quotas: {
+      gemini: { pool: 'gemini', window_key: 'today', cap_usd: 85.71, spent_usd: 148.08, used_pct: 172.8, status: 'critical' },
+      claude_gpt: { pool: 'claude_gpt', window_key: 'today', cap_usd: 7.14, spent_usd: 12.0, used_pct: 168.1, status: 'critical' },
+    },
+    rule_statuses: [],
+  };
+  const cardToday = helpers.renderMemberCard(todayMember, 'used', 'all', 'today');
+  assert.ok(cardToday.includes('G 累计'));
+  assert.ok(cardToday.includes('C 累计'));
+  assert.ok(cardToday.includes('今日 账单'));
+  assert.ok(!cardToday.includes('is-danger'));
+  assert.ok(!cardToday.includes('is-warn'));
+
+  const cardTodayRule = helpers.renderMemberCard({
+    ...todayMember,
+    rule_statuses: [
+      { name: 'Claude/GPT 自然日限', pool: 'claude_gpt', window_type: 'calendar_day', status: 'critical', used_pct: 120, limit_pct: 35, spent_usd: 12, base_usd: 10 },
+    ],
+  }, 'used', 'all', 'today');
+  assert.ok(cardTodayRule.includes('is-danger'), 'custom calendar_day rule critical must still highlight card');
 });

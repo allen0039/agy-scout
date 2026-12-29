@@ -1341,19 +1341,20 @@ test('renderTopBar 渲染版本徽标与防挤压双行顶栏结构', async () =
   assert.ok(planHtml.includes(`title="${longPlan} · 车主已配置套餐名称"`))
   assert.ok(planHtml.includes('title="默认拼车车队"'))
 
-  // Claude sub-row daily provenance tooltip on today window (both reference and calibrated)
-  for (const tc of [
-    { cap_source: 'reference', want: '周池参考 ÷ 7' },
-    { cap_source: 'calibrated', want: '周池实测 ÷ 7 推算' }
-  ] as const) {
+  // today window renders pure natural-day billing ledger without official snapshot
+  for (const cap_source of ['reference', 'calibrated'] as const) {
     const heroTodayHtml = renderSharedPoolHero(
       'all',
       { pool: 'gemini', window: 'today', cost_usd: 10, cap_usd: 342.86, effective_cap_usd: 46.67, cap_source: 'calibrated', usage_pct_of_cap: 21.4 } as any,
-      { pool: 'claude_gpt', window: 'today', cost_usd: 1, cap_usd: 7.14, effective_cap_usd: 7.14, cap_source: tc.cap_source, usage_pct_of_cap: 14.0 } as any,
+      { pool: 'claude_gpt', window: 'today', cost_usd: 1, cap_usd: 7.14, effective_cap_usd: 7.14, cap_source, usage_pct_of_cap: 14.0 } as any,
       4,
       'remaining'
     )
-    assert.ok(heroTodayHtml.includes(tc.want), `expected Claude today tooltip ${tc.want} for cap_source=${tc.cap_source}`)
+    assert.ok(heroTodayHtml.includes('账单统计'), `expected 账单统计 for cap_source=${cap_source}`)
+    assert.ok(heroTodayHtml.includes('今日累计消费'), `expected 今日累计消费 for cap_source=${cap_source}`)
+    assert.ok(heroTodayHtml.includes('自然日账单 · 不随周重置清零'), `expected 自然日账单文案 for cap_source=${cap_source}`)
+    assert.ok(heroTodayHtml.includes('今日 累计'), `expected Claude 今日 累计 row for cap_source=${cap_source}`)
+    assert.ok(!heroTodayHtml.includes('上传官方余量'), `expected no 上传官方余量 button on today ledger`)
   }
 
   const unconfHtml = renderTopBar({
@@ -2651,4 +2652,87 @@ test('30d 视图切换为纯账单统计模式（不触发告警、无上传按�
   assert.ok(card.includes('占全队'))
   assert.ok(!card.includes('card-over'))
   assert.ok(!card.includes('card-warn'))
+})
+
+test('today 视图切换为纯自然日账单模式（忽略默认配额告警、保留自定义自然日规则告警）', async () => {
+  const { renderSharedPoolHero, renderSelfFocusStrip, renderMemberCard } = await import('./panel.ts')
+  const gToday = {
+    pool: 'gemini',
+    window: 'today',
+    window_key: 'today',
+    cap_usd: 342.86,
+    reference_cap_usd: 342.86,
+    effective_cap_usd: 342.86,
+    cost_usd: 148.08,
+    spent_usd: 148.08,
+    official_available: false,
+    cap_source: 'reference',
+    used_pct: 43.2,
+    remaining_pct: 56.8,
+  } as any
+  const cToday = {
+    pool: 'claude_gpt',
+    window: 'today',
+    window_key: 'today',
+    cap_usd: 7.14,
+    reference_cap_usd: 7.14,
+    effective_cap_usd: 7.14,
+    cost_usd: 12.0,
+    spent_usd: 12.0,
+    official_available: false,
+    cap_source: 'reference',
+    used_pct: 168.1,
+    remaining_pct: 0,
+  } as any
+  const hero = renderSharedPoolHero('all', gToday, cToday, 4, 'remaining', Date.now())
+  assert.ok(hero.includes('账单统计'))
+  assert.ok(hero.includes('今日累计消费'))
+  assert.ok(hero.includes('自然日账单 · 不随周重置清零'))
+  assert.ok(hero.includes('参考日均'))
+  assert.ok(hero.includes('今日 累计'))
+  assert.ok(!hero.includes('上传官方余量'))
+
+  assert.equal(formatSelfFocusTitle('today'), '我的今日账单')
+
+  const memberToday = {
+    id: 1,
+    name: 'Alice',
+    is_self: true,
+    cost_usd: 160.08,
+    share_pct: 25,
+    team_share_pct: 50,
+    quota_status: 'critical',
+    event_count: 10,
+    pool_quotas: {
+      gemini: { pool: 'gemini', window_key: 'today', cap_usd: 85.71, reference_cap_usd: 85.71, spent_usd: 148.08, used_pct: 172.8, status: 'critical' },
+      claude_gpt: { pool: 'claude_gpt', window_key: 'today', cap_usd: 7.14, reference_cap_usd: 7.14, spent_usd: 12.0, used_pct: 168.1, status: 'critical' },
+    },
+    rule_statuses: [],
+  } as any
+  const focus = renderSelfFocusStrip('today', 'all', [memberToday], 'alice@example.com', 'remaining')
+  assert.ok(focus.includes('我的今日账单'))
+  assert.ok(focus.includes('自然日账单'))
+  assert.ok(focus.includes('G 累计'))
+  assert.ok(focus.includes('C 累计'))
+
+  const cardNeutral = renderMemberCard(memberToday, 'used', 'all', 'today')
+  assert.ok(cardNeutral.includes('G 累计'))
+  assert.ok(cardNeutral.includes('C 累计'))
+  assert.ok(cardNeutral.includes('今日 累计'))
+  assert.ok(cardNeutral.includes('占全队'))
+  assert.ok(!cardNeutral.includes('card-over'))
+  assert.ok(!cardNeutral.includes('card-warn'))
+
+  const cardCustomRule = renderMemberCard(
+    {
+      ...memberToday,
+      rule_statuses: [
+        { name: 'Claude/GPT 自然日限', pool: 'claude_gpt', window_type: 'calendar_day', status: 'critical', used_pct: 120, limit_pct: 35, spent_usd: 12, base_usd: 10 },
+      ],
+    },
+    'used',
+    'all',
+    'today'
+  )
+  assert.ok(cardCustomRule.includes('card-over'), 'custom calendar_day rule critical must still highlight member card')
 })
