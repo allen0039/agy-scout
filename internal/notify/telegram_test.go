@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1263,5 +1264,690 @@ func TestTodayLedgerRenderingInPersonalQuota(t *testing.T) {
 	}
 	if !strings.Contains(idleFold, "🧾 <code>今日</code> 累计 <b>$0.00</b>") {
 		t.Fatalf("expected pure zero-spend today ledger row in expandable block, got:\n%s", idleFold)
+	}
+}
+
+func TestBotCommandsSyncAndUsernameWarmup(t *testing.T) {
+	var mu sync.Mutex
+	var cmdScopes []struct {
+		scopeType string
+		commands  []string
+	}
+	getMeCalls := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/setMyCommands"):
+			var body struct {
+				Scope struct {
+					Type string `json:"type"`
+				} `json:"scope"`
+				Commands []struct {
+					Command string `json:"command"`
+				} `json:"commands"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			names := make([]string, 0, len(body.Commands))
+			for _, c := range body.Commands {
+				names = append(names, c.Command)
+			}
+			mu.Lock()
+			cmdScopes = append(cmdScopes, struct {
+				scopeType string
+				commands  []string
+			}{scopeType: body.Scope.Type, commands: names})
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			mu.Lock()
+			getMeCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"username": "agy_menu_bot"}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": []any{}})
+		}
+	}))
+	defer ts.Close()
+
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, _ := store.CreateCarpool("菜单车队", 0)
+	botTok := "12345:MENUTOKEN"
+	_, _ = store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    botTok,
+		AdminChatID: "100",
+	})
+
+	eng := guard.New(store, guard.DefaultLocation(), nil)
+	n := New(store, eng, guard.DefaultLocation())
+	n.SetAPIBase(ts.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		ready := len(cmdScopes) >= 2 && getMeCalls >= 1
+		mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	scopesCopy := append([]struct {
+		scopeType string
+		commands  []string
+	}(nil), cmdScopes...)
+	gotGetMe := getMeCalls
+	mu.Unlock()
+
+	if len(scopesCopy) != 2 {
+		t.Fatalf("expected 2 setMyCommands calls (private & group), got %d", len(scopesCopy))
+	}
+	var hasPriv, hasGrp bool
+	for _, sc := range scopesCopy {
+		joined := "," + strings.Join(sc.commands, ",") + ","
+		switch sc.scopeType {
+		case "all_private_chats":
+			hasPriv = true
+			for _, want := range []string{",bind,", ",unbind,", ",notify,", ",menu,", ",me,", ",status,", ",official,", ",mute,"} {
+				if !strings.Contains(joined, want) {
+					t.Fatalf("private commands missing %q: %s", want, joined)
+				}
+			}
+		case "all_group_chats":
+			hasGrp = true
+			for _, forbidden := range []string{",bind,", ",unbind,", ",notify,"} {
+				if strings.Contains(joined, forbidden) {
+					t.Fatalf("group commands must hide %q: %s", forbidden, joined)
+				}
+			}
+			for _, want := range []string{",status,", ",menu,", ",help,"} {
+				if !strings.Contains(joined, want) {
+					t.Fatalf("group commands missing %q: %s", want, joined)
+				}
+			}
+		}
+	}
+	if !hasPriv || !hasGrp {
+		t.Fatalf("missing expected scopes: priv=%v grp=%v", hasPriv, hasGrp)
+	}
+	if gotGetMe != 1 {
+		t.Fatalf("expected 1 getMe warmup call, got %d", gotGetMe)
+	}
+	if got := n.cachedBotUsername(botTok); got != "agy_menu_bot" {
+		t.Fatalf("expected cached username agy_menu_bot, got %q", got)
+	}
+}
+
+func TestPrivateReplyKeyboardAndShortcutMapping(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, _ := store.CreateCarpool("键盘车队", 0)
+	_, _, _ = store.CreateMember(cp.ID, "alice@example.com", "Alice", "", "501", storage.RoleAdmin, 1, -1, -1)
+	botTok := "23456:KBTOKEN"
+	_, _ = store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    botTok,
+		AdminChatID: "501",
+		GroupChatID: "-10088",
+	})
+
+	eng := guard.New(store, guard.DefaultLocation(), nil)
+	n := New(store, eng, guard.DefaultLocation())
+	ctx := context.Background()
+
+	// Private /start and /menu return persistent resize ReplyKeyboardMarkup.
+	for _, cmd := range []string{"/start", "/menu"} {
+		txt, markup := n.handleCommandWithMarkup(ctx, botTok, "501", "private", "501", cmd)
+		if !strings.Contains(txt, "<b>") {
+			t.Fatalf("expected HTML reply for private %s, got %q", cmd, txt)
+		}
+		m, ok := markup.(map[string]any)
+		if !ok {
+			t.Fatalf("expected ReplyKeyboardMarkup map for private %s, got %T", cmd, markup)
+		}
+		if m["resize_keyboard"] != true || m["is_persistent"] != true {
+			t.Fatalf("expected resize_keyboard & is_persistent true for private %s, got %#v", cmd, m)
+		}
+		if _, hasKB := m["keyboard"]; !hasKB {
+			t.Fatalf("expected keyboard field for private %s, got %#v", cmd, m)
+		}
+	}
+
+	// Private /menu hide returns remove_keyboard: true.
+	_, hideMarkup := n.handleCommandWithMarkup(ctx, botTok, "501", "private", "501", "/menu hide")
+	hm, ok := hideMarkup.(map[string]any)
+	if !ok || hm["remove_keyboard"] != true {
+		t.Fatalf("expected remove_keyboard:true for /menu hide, got %#v", hideMarkup)
+	}
+
+	// Group /menu NEVER returns ReplyKeyboardMarkup.
+	grpTxt, grpMarkup := n.handleCommandWithMarkup(ctx, botTok, "-10088", "supergroup", "501", "/menu")
+	if !strings.Contains(grpTxt, "群聊快捷导航") {
+		t.Fatalf("unexpected group /menu text: %s", grpTxt)
+	}
+	gm, ok := grpMarkup.(map[string]any)
+	if !ok {
+		t.Fatalf("expected inline markup map for group /menu, got %T", grpMarkup)
+	}
+	if _, hasKB := gm["keyboard"]; hasKB {
+		t.Fatalf("group /menu MUST NOT return ReplyKeyboardMarkup: %#v", gm)
+	}
+	if _, hasInline := gm["inline_keyboard"]; !hasInline {
+		t.Fatalf("group /menu expected inline_keyboard, got %#v", gm)
+	}
+
+	// Shortcut mapping applies ONLY in private chats.
+	if mapped, ok := mapPrivateShortcutText("private", kbLabelMe); !ok || mapped != "/me" {
+		t.Fatalf("expected private shortcut %q -> /me, got %q ok=%v", kbLabelMe, mapped, ok)
+	}
+	if _, ok := mapPrivateShortcutText("group", kbLabelMe); ok {
+		t.Fatalf("group chat must not map reply keyboard shortcut text")
+	}
+	if _, ok := mapPrivateShortcutText("supergroup", kbLabelStatus); ok {
+		t.Fatalf("supergroup chat must not map reply keyboard shortcut text")
+	}
+	meViaShortcut, _ := n.handleCommandWithMarkup(ctx, botTok, "501", "private", "501", kbLabelMe)
+	if !strings.Contains(meViaShortcut, "个人额度") {
+		t.Fatalf("expected /me card via private shortcut label, got:\n%s", meViaShortcut)
+	}
+
+	// Deep-link /start me works in private chat and is denied in group chat.
+	if rep := n.HandleCommandText(ctx, botTok, "-10088", "group", "501", "/start me"); !strings.Contains(rep, "私聊") {
+		t.Fatalf("expected group /start me rejection, got: %s", rep)
+	}
+	if rep := n.HandleCommandText(ctx, botTok, "501", "private", "501", "/start me"); !strings.Contains(rep, "个人额度") {
+		t.Fatalf("expected private /start me to render /me card, got: %s", rep)
+	}
+}
+
+func TestNotificationInlineMarkupsAndPreserveOriginalAlert(t *testing.T) {
+	type apiCall struct {
+		path string
+		body map[string]any
+	}
+	var mu sync.Mutex
+	var calls []apiCall
+	getMeCalls := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			getMeCalls++
+		}
+		calls = append(calls, apiCall{path: r.URL.Path, body: body})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"username": "agy_alert_bot"}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{}})
+	}))
+	defer ts.Close()
+
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, _ := store.CreateCarpool("告警按钮车队", 0)
+	mAlice, _, _ := store.CreateMember(cp.ID, "alice@example.com", "Alice", "", "601", storage.RoleAdmin, 1, -1, -1)
+	mBob, _, _ := store.CreateMember(cp.ID, "bob@example.com", "Bob", "", "602", storage.RoleMember, 1, -1, -1)
+	botTok := "34567:ALERTTOK"
+	_, _ = store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:          true,
+		BotToken:         botTok,
+		AdminChatID:      "601",
+		GroupChatID:      "-10077",
+		NotifyWarnTarget: "both",
+	})
+
+	eng := guard.New(store, guard.DefaultLocation(), nil)
+	n := New(store, eng, guard.DefaultLocation())
+	n.SetAPIBase(ts.URL)
+	ctx := context.Background()
+
+	// Pre-warm username cache once; subsequent SendAlertWithReceipts MUST NOT call getMe again.
+	if u, err := n.GetBotUsername(ctx, cp.ID); err != nil || u != "agy_alert_bot" {
+		t.Fatalf("GetBotUsername warmup failed: u=%q err=%v", u, err)
+	}
+	mu.Lock()
+	calls = nil
+	getMeBefore := getMeCalls
+	mu.Unlock()
+
+	sentChats, skipped, err := n.SendAlertWithReceipts(guard.PendingAlert{
+		CarpoolID: cp.ID,
+		RuleKey:   "pool_low_watermark:gemini-weekly:20",
+		Severity:  "warn",
+		Title:     "[告警按钮车队] Gemini 低水位",
+		Message:   "剩余 18%",
+	})
+	if err != nil || skipped || len(sentChats) != 2 {
+		t.Fatalf("SendAlertWithReceipts: sent=%v skipped=%v err=%v", sentChats, skipped, err)
+	}
+	mu.Lock()
+	if getMeCalls != getMeBefore {
+		mu.Unlock()
+		t.Fatalf("SendAlertWithReceipts must not call getMe (before=%d after=%d)", getMeBefore, getMeCalls)
+	}
+	var adminJSON, groupJSON string
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/sendMessage") {
+			raw, _ := json.Marshal(c.body["reply_markup"])
+			if c.body["chat_id"] == "601" {
+				adminJSON = string(raw)
+			} else if c.body["chat_id"] == "-10077" {
+				groupJSON = string(raw)
+			}
+		}
+	}
+	mu.Unlock()
+	cpIDStr := strconv.FormatInt(cp.ID, 10)
+	if !strings.Contains(adminJSON, "cb_ma:"+cpIDStr+":2h") {
+		t.Fatalf("admin alert missing quick mute callback cb_ma, got: %s", adminJSON)
+	}
+	if !strings.Contains(groupJSON, "https://t.me/agy_alert_bot?start=me") {
+		t.Fatalf("group alert missing deep-link URL to private /me, got: %s", groupJSON)
+	}
+	if strings.Contains(groupJSON, "cb_ma:") {
+		t.Fatalf("group alert must not include admin mute button directly, got: %s", groupJSON)
+	}
+
+	// cb_q sends a NEW message (sendMessage) without editing the original alert.
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	cbQuery := &tgCallbackQuery{ID: "q1", Data: "cb_q:" + cpIDStr + ":status", Message: &tgMessage{MessageID: 88}}
+	cbQuery.From.ID = 601
+	cbQuery.Message.Chat.ID = 601
+	cbQuery.Message.Chat.Type = "private"
+	n.HandleCallbackQuery(ctx, botTok, cbQuery)
+	mu.Lock()
+	var sawSend, sawEdit bool
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/sendMessage") {
+			sawSend = true
+		}
+		if strings.HasSuffix(c.path, "/editMessageText") {
+			sawEdit = true
+		}
+	}
+	mu.Unlock()
+	if !sawSend || sawEdit {
+		t.Fatalf("cb_q must send new message without editing original alert: send=%v edit=%v", sawSend, sawEdit)
+	}
+
+	// cb_ma rejects non-admin member in group chat, succeeds for admin via editMessageReplyMarkup only.
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	cbNonAdmin := &tgCallbackQuery{ID: "ma1", Data: "cb_ma:" + cpIDStr + ":2h", Message: &tgMessage{MessageID: 89}}
+	cbNonAdmin.From.ID = 602
+	cbNonAdmin.Message.Chat.ID = -10077
+	cbNonAdmin.Message.Chat.Type = "supergroup"
+	n.HandleCallbackQuery(ctx, botTok, cbNonAdmin)
+	cfgAfterDenied, _ := store.GetTelegramConfigRaw(cp.ID)
+	if cfgAfterDenied.MutedUntil != "" {
+		t.Fatalf("non-admin cb_ma must not mute team alerts, got muted_until=%q", cfgAfterDenied.MutedUntil)
+	}
+
+	cbAdmin := &tgCallbackQuery{ID: "ma2", Data: "cb_ma:" + cpIDStr + ":2h", Message: &tgMessage{MessageID: 90}}
+	cbAdmin.From.ID = 601
+	cbAdmin.Message.Chat.ID = 601
+	cbAdmin.Message.Chat.Type = "private"
+	n.HandleCallbackQuery(ctx, botTok, cbAdmin)
+	cfgAfterMute, _ := store.GetTelegramConfigRaw(cp.ID)
+	if cfgAfterMute.MutedUntil == "" {
+		t.Fatalf("admin cb_ma should set muted_until")
+	}
+	mu.Lock()
+	var sawEditMarkup, sawEditText bool
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/editMessageReplyMarkup") {
+			sawEditMarkup = true
+		}
+		if strings.HasSuffix(c.path, "/editMessageText") {
+			sawEditText = true
+		}
+	}
+	mu.Unlock()
+	if !sawEditMarkup || sawEditText {
+		t.Fatalf("cb_ma must call editMessageReplyMarkup only: editMarkup=%v editText=%v", sawEditMarkup, sawEditText)
+	}
+
+	// SendPersonalAlert includes cb_pm markup, and cb_pm rejects spoofed fromID and works for bound member.
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	if sent, sk, err := n.SendPersonalAlert(*mAlice, guard.PendingAlert{
+		CarpoolID: cp.ID,
+		MemberID:  mAlice.ID,
+		RuleKey:   "member_window_quota:1:gemini:5h:warn",
+		Severity:  "warn",
+		Title:     "[告警按钮车队] 个人预警",
+		Message:   "已用 85%",
+	}); err != nil || sk || !sent {
+		t.Fatalf("SendPersonalAlert: sent=%v sk=%v err=%v", sent, sk, err)
+	}
+	mu.Lock()
+	var personalMarkup string
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/sendMessage") {
+			raw, _ := json.Marshal(c.body["reply_markup"])
+			personalMarkup = string(raw)
+		}
+	}
+	mu.Unlock()
+	if !strings.Contains(personalMarkup, "cb_pm:"+cpIDStr+":2h") {
+		t.Fatalf("personal alert missing cb_pm button, got: %s", personalMarkup)
+	}
+
+	cbPMSpoof := &tgCallbackQuery{ID: "pm1", Data: "cb_pm:" + cpIDStr + ":2h", Message: &tgMessage{MessageID: 91}}
+	cbPMSpoof.From.ID = 602
+	cbPMSpoof.Message.Chat.ID = 601
+	cbPMSpoof.Message.Chat.Type = "private"
+	n.HandleCallbackQuery(ctx, botTok, cbPMSpoof)
+	mAliceCheck, _ := store.GetMemberByIDInCarpoolContext(ctx, cp.ID, mAlice.ID)
+	if mAliceCheck.TGMutedUntil != "" {
+		t.Fatalf("spoofed cb_pm must not mute Alice")
+	}
+
+	cbPMValid := &tgCallbackQuery{ID: "pm2", Data: "cb_pm:" + cpIDStr + ":2h", Message: &tgMessage{MessageID: 92}}
+	cbPMValid.From.ID = 601
+	cbPMValid.Message.Chat.ID = 601
+	cbPMValid.Message.Chat.Type = "private"
+	n.HandleCallbackQuery(ctx, botTok, cbPMValid)
+	mAliceMuted, _ := store.GetMemberByIDInCarpoolContext(ctx, cp.ID, mAlice.ID)
+	if mAliceMuted.TGMutedUntil == "" {
+		t.Fatalf("valid cb_pm should mute Alice personal notifications")
+	}
+
+	// SendPersonalDigests also attaches cb_pm markup.
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	n.SendPersonalDigests(ctx, cp.ID, time.Now().UTC())
+	mu.Lock()
+	var bobDigestMarkup string
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/sendMessage") && c.body["chat_id"] == "602" {
+			raw, _ := json.Marshal(c.body["reply_markup"])
+			bobDigestMarkup = string(raw)
+		}
+	}
+	mu.Unlock()
+	if !strings.Contains(bobDigestMarkup, "cb_pm:"+cpIDStr+":2h") {
+		t.Fatalf("personal digest missing cb_pm button, got: %s", bobDigestMarkup)
+	}
+	_ = mBob
+}
+
+func TestInteractiveCardNavigationMultiCarpoolAndOfficialWizard(t *testing.T) {
+	type apiCall struct {
+		path string
+		body map[string]any
+	}
+	var mu sync.Mutex
+	var calls []apiCall
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		calls = append(calls, apiCall{path: r.URL.Path, body: body})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{}})
+	}))
+	defer ts.Close()
+
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp1, _, _ := store.CreateCarpool("家庭<A>&1", 0)
+	cp2, _, _ := store.CreateCarpool("工作<b>B</b>", 0)
+	_, _, _ = store.CreateMember(cp1.ID, "alice@example.com", "Alice", "", "701", storage.RoleAdmin, 1, -1, -1)
+	_, _, _ = store.CreateMember(cp2.ID, "alice@example.com", "AliceWork", "", "701", storage.RoleMember, 1, -1, -1)
+	botTok := "45678:WIZTOK"
+	_, _ = store.UpdateTelegramConfig(cp1.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    botTok,
+		AdminChatID: "701",
+		GroupChatID: "-10011",
+	})
+	_, _ = store.UpdateTelegramConfig(cp2.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    botTok,
+		AdminChatID: "999",
+		GroupChatID: "-10022",
+	})
+
+	eng := guard.New(store, guard.DefaultLocation(), nil)
+	n := New(store, eng, guard.DefaultLocation())
+	n.SetAPIBase(ts.URL)
+	ctx := context.Background()
+
+	cp1ID := strconv.FormatInt(cp1.ID, 10)
+	cp2ID := strconv.FormatInt(cp2.ID, 10)
+
+	// 1. Multi-carpool /status returns escaped plain text (no <b>) + carpool picker buttons.
+	pickerTxt, pickerMarkup := n.handleCommandWithMarkup(ctx, botTok, "701", "private", "701", "/status")
+	if strings.Contains(pickerTxt, "<b>") || !strings.Contains(pickerTxt, "&lt;b&gt;B&lt;/b&gt;") {
+		t.Fatalf("multi-carpool picker must escape HTML without <b> tag, got: %s", pickerTxt)
+	}
+	pmBytes, _ := json.Marshal(pickerMarkup)
+	if !strings.Contains(string(pmBytes), "cb_v:"+cp1ID+":status") || !strings.Contains(string(pmBytes), "cb_v:"+cp2ID+":status") {
+		t.Fatalf("picker markup missing carpool buttons: %s", string(pmBytes))
+	}
+
+	// 2. cb_v in-place edit with timestamp + debounce on identical repeat within 1s.
+	cbStatus := &tgCallbackQuery{ID: "v1", Data: "cb_v:" + cp1ID + ":status", Message: &tgMessage{MessageID: 1}}
+	cbStatus.From.ID = 701
+	cbStatus.Message.Chat.ID = 701
+	cbStatus.Message.Chat.Type = "private"
+	n.HandleCallbackQuery(ctx, botTok, cbStatus)
+
+	mu.Lock()
+	var editedText string
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/editMessageText") {
+			editedText, _ = c.body["text"].(string)
+		}
+	}
+	calls = nil
+	mu.Unlock()
+	if !strings.Contains(editedText, "更新于 ") || !strings.Contains(editedText, "实时水位") {
+		t.Fatalf("expected updated timestamp in cb_v status edit, got:\n%s", editedText)
+	}
+
+	// Immediate repeat of exact same button is debounced (answers toast, no editMessageText).
+	cbStatusRepeat := &tgCallbackQuery{ID: "v2", Data: "cb_v:" + cp1ID + ":status", Message: &tgMessage{MessageID: 1}}
+	cbStatusRepeat.From.ID = 701
+	cbStatusRepeat.Message.Chat.ID = 701
+	cbStatusRepeat.Message.Chat.Type = "private"
+	n.HandleCallbackQuery(ctx, botTok, cbStatusRepeat)
+	mu.Lock()
+	var repeatEdited bool
+	var repeatToast string
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/editMessageText") {
+			repeatEdited = true
+		}
+		if strings.HasSuffix(c.path, "/answerCallbackQuery") {
+			repeatToast, _ = c.body["text"].(string)
+		}
+	}
+	calls = nil
+	mu.Unlock()
+	if repeatEdited || !strings.Contains(repeatToast, "过快") {
+		t.Fatalf("expected repeat click debounced, edited=%v toast=%q", repeatEdited, repeatToast)
+	}
+
+	// 3. Cross-group cb_v / cb_q / cb_o denied; group cb_v:*:me & notify denied.
+	for _, tc := range []struct {
+		name string
+		data string
+		cid  int64
+		ct   string
+	}{
+		{"cross-group status", "cb_v:" + cp1ID + ":status", -10022, "supergroup"},
+		{"cross-group query", "cb_q:" + cp1ID + ":digest", -10022, "supergroup"},
+		{"cross-group official", "cb_o:" + cp1ID + ":g5h:80", -10022, "supergroup"},
+		{"group me denied", "cb_v:" + cp1ID + ":me", -10011, "supergroup"},
+		{"group notify denied", "cb_v:" + cp1ID + ":notify", -10011, "supergroup"},
+	} {
+		mu.Lock()
+		calls = nil
+		mu.Unlock()
+		cb := &tgCallbackQuery{ID: "sec-" + tc.name, Data: tc.data, Message: &tgMessage{MessageID: 2}}
+		cb.From.ID = 701
+		cb.Message.Chat.ID = tc.cid
+		cb.Message.Chat.Type = tc.ct
+		n.HandleCallbackQuery(ctx, botTok, cb)
+		mu.Lock()
+		var mutated bool
+		for _, c := range calls {
+			if strings.HasSuffix(c.path, "/editMessageText") || strings.HasSuffix(c.path, "/sendMessage") {
+				mutated = true
+			}
+		}
+		mu.Unlock()
+		if mutated {
+			t.Fatalf("security case %q must not edit or send message", tc.name)
+		}
+	}
+
+	// 4. cb_p picker switches carpools cleanly without <b>.
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	cbPick := &tgCallbackQuery{ID: "p1", Data: "cb_p:status", Message: &tgMessage{MessageID: 3}}
+	cbPick.From.ID = 701
+	cbPick.Message.Chat.ID = 701
+	cbPick.Message.Chat.Type = "private"
+	n.HandleCallbackQuery(ctx, botTok, cbPick)
+	mu.Lock()
+	var pickText string
+	var pickMarkup string
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/editMessageText") {
+			pickText, _ = c.body["text"].(string)
+			b, _ := json.Marshal(c.body["reply_markup"])
+			pickMarkup = string(b)
+		}
+	}
+	mu.Unlock()
+	if strings.Contains(pickText, "<b>") || !strings.Contains(pickMarkup, "cb_v:"+cp2ID+":status") {
+		t.Fatalf("cb_p picker unexpected output: text=%q markup=%s", pickText, pickMarkup)
+	}
+
+	// 5. No-arg /mute shows preset panel for admin, denies non-admin, and cb_m applies mute.
+	muteTxt, muteMarkup := n.handleCommandWithMarkup(ctx, botTok, "-10011", "supergroup", "701", "/mute")
+	mmBytes, _ := json.Marshal(muteMarkup)
+	if !strings.Contains(muteTxt, "车队告警静音控制") || !strings.Contains(string(mmBytes), "cb_m:"+cp1ID+":30m") {
+		t.Fatalf("expected no-arg admin /mute panel, got text=%s markup=%s", muteTxt, string(mmBytes))
+	}
+	if deniedTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "-10022", "supergroup", "701", "/mute"); !strings.Contains(deniedTxt, "管理员") {
+		t.Fatalf("expected non-admin /mute denied, got: %s", deniedTxt)
+	}
+	cbMute := &tgCallbackQuery{ID: "m1", Data: "cb_m:" + cp1ID + ":30m", Message: &tgMessage{MessageID: 4}}
+	cbMute.From.ID = 701
+	cbMute.Message.Chat.ID = -10011
+	cbMute.Message.Chat.Type = "supergroup"
+	n.HandleCallbackQuery(ctx, botTok, cbMute)
+	cfgMuted, _ := store.GetTelegramConfigRaw(cp1.ID)
+	if cfgMuted.MutedUntil == "" {
+		t.Fatalf("expected cb_m 30m to set muted_until")
+	}
+
+	// 6. No-arg /official + 2-step cb_o wizard writes QuotaSourceTG snapshot.
+	offMenuTxt, offMenuMarkup := n.handleCommandWithMarkup(ctx, botTok, "-10011", "supergroup", "701", "/official")
+	omBytes, _ := json.Marshal(offMenuMarkup)
+	if !strings.Contains(offMenuTxt, "录入官方余量") || !strings.Contains(string(omBytes), "cb_o:"+cp1ID+":g5h") {
+		t.Fatalf("expected /official menu panel, got text=%s markup=%s", offMenuTxt, string(omBytes))
+	}
+	cbBucket := &tgCallbackQuery{ID: "o1", Data: "cb_o:" + cp1ID + ":g5h", Message: &tgMessage{MessageID: 5}}
+	cbBucket.From.ID = 701
+	cbBucket.Message.Chat.ID = -10011
+	cbBucket.Message.Chat.Type = "supergroup"
+	n.HandleCallbackQuery(ctx, botTok, cbBucket)
+
+	cbPct := &tgCallbackQuery{ID: "o2", Data: "cb_o:" + cp1ID + ":g5h:60", Message: &tgMessage{MessageID: 5}}
+	cbPct.From.ID = 701
+	cbPct.Message.Chat.ID = -10011
+	cbPct.Message.Chat.Type = "supergroup"
+	n.HandleCallbackQuery(ctx, botTok, cbPct)
+
+	snaps, err := store.ListQuotaSnapshotsContext(ctx, cp1.ID)
+	if err != nil {
+		t.Fatalf("ListQuotaSnapshotsContext: %v", err)
+	}
+	var foundSnap bool
+	for _, s := range snaps {
+		if s.BucketID == "gemini-5h" && s.Source == storage.QuotaSourceTG && math.Abs(s.RemainingFraction-0.60) < 1e-6 {
+			foundSnap = true
+		}
+	}
+	if !foundSnap {
+		t.Fatalf("expected gemini-5h snapshot 0.60 from tg wizard, got %+v", snaps)
+	}
+
+	// 7. cb_kb:show/hide works only in private chat.
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	cbKBGrp := &tgCallbackQuery{ID: "kb1", Data: "cb_kb:show", Message: &tgMessage{MessageID: 6}}
+	cbKBGrp.From.ID = 701
+	cbKBGrp.Message.Chat.ID = -10011
+	cbKBGrp.Message.Chat.Type = "supergroup"
+	n.HandleCallbackQuery(ctx, botTok, cbKBGrp)
+	mu.Lock()
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/sendMessage") {
+			mu.Unlock()
+			t.Fatalf("group cb_kb:show must not send ReplyKeyboardMarkup")
+		}
+	}
+	calls = nil
+	mu.Unlock()
+
+	cbKBHide := &tgCallbackQuery{ID: "kb2", Data: "cb_kb:hide", Message: &tgMessage{MessageID: 7}}
+	cbKBHide.From.ID = 701
+	cbKBHide.Message.Chat.ID = 701
+	cbKBHide.Message.Chat.Type = "private"
+	n.HandleCallbackQuery(ctx, botTok, cbKBHide)
+	mu.Lock()
+	var sawRemove bool
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/sendMessage") {
+			raw, _ := json.Marshal(c.body["reply_markup"])
+			if strings.Contains(string(raw), `"remove_keyboard":true`) {
+				sawRemove = true
+			}
+		}
+	}
+	mu.Unlock()
+	if !sawRemove {
+		t.Fatalf("private cb_kb:hide expected remove_keyboard:true")
 	}
 }

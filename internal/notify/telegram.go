@@ -73,6 +73,7 @@ type Notifier struct {
 	rootCtx      context.Context
 	botUserCache map[string]botUsernameEntry
 	bindFails    map[string]*bindFailEntry
+	cbCooldowns  map[string]time.Time
 }
 
 // New 创建 Telegram 通知器。
@@ -89,6 +90,7 @@ func New(store *storage.ServerStore, engine *guard.Engine, loc *time.Location) *
 		pollers:      make(map[string]*pollerHandle),
 		botUserCache: make(map[string]botUsernameEntry),
 		bindFails:    make(map[string]*bindFailEntry),
+		cbCooldowns:  make(map[string]time.Time),
 	}
 }
 
@@ -233,14 +235,19 @@ func (n *Notifier) SendAlertWithReceipts(alert guard.PendingAlert) (sentChats []
 		return nil, false, ctx.Err()
 	}
 
-	text := formatAlertHTML(alert, time.Now().In(n.loc))
+	nowUTC := time.Now().UTC()
+	text := formatAlertHTML(alert, nowUTC.In(n.loc))
+	isMuted := isTimestampFuture(cfg.MutedUntil, nowUTC)
+	adminChat := strings.TrimSpace(cfg.AdminChatID)
 	var lastErr error
 	for _, cid := range chats {
 		if ctx.Err() != nil {
 			lastErr = ctx.Err()
 			break
 		}
-		if sendErr := n.SendMessageContext(ctx, tok, cid, text); sendErr != nil {
+		isAdminChat := adminChat != "" && cid == adminChat
+		markup := n.buildTeamAlertMarkup(tok, alert.CarpoolID, isAdminChat, isMuted)
+		if sendErr := n.SendMessageWithMarkupContext(ctx, tok, cid, text, markup); sendErr != nil {
 			lastErr = sendErr
 		} else {
 			sentChats = append(sentChats, cid)
@@ -278,8 +285,10 @@ func (n *Notifier) SendPersonalAlert(member storage.Member, alert guard.PendingA
 	if ctx.Err() != nil {
 		return false, false, ctx.Err()
 	}
-	text := formatPersonalAlertHTML(alert, time.Now().In(n.loc))
-	if sendErr := n.SendMessageContext(ctx, tok, uid, text); sendErr != nil {
+	nowUTC := time.Now().UTC()
+	text := formatPersonalAlertHTML(alert, nowUTC.In(n.loc))
+	markup := buildPersonalPushMarkup(alert.CarpoolID, isTimestampFuture(member.TGMutedUntil, nowUTC))
+	if sendErr := n.SendMessageWithMarkupContext(ctx, tok, uid, text, markup); sendErr != nil {
 		return false, false, sendErr
 	}
 	return true, false, nil
@@ -295,6 +304,17 @@ func (n *Notifier) GetBotUsername(ctx context.Context, carpoolID int64) (string,
 		return "", err
 	}
 	tok := resolveEffectiveToken(cfg)
+	if tok == "" {
+		return "", nil
+	}
+	return n.fetchBotUsernameByToken(ctx, tok)
+}
+
+func (n *Notifier) fetchBotUsernameByToken(ctx context.Context, tok string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tok = strings.TrimSpace(tok)
 	if tok == "" {
 		return "", nil
 	}
@@ -379,6 +399,7 @@ func (n *Notifier) SendTestMessage(ctx context.Context, carpoolID int64) error {
 		tgEsc(ver),
 		tgEsc(time.Now().In(n.loc).Format("2006-01-02 15:04:05")),
 	)
+	testMarkup := buildTestMessageMarkup(carpoolID)
 	var lastErr error
 	sent := 0
 	for _, cid := range chats {
@@ -386,7 +407,7 @@ func (n *Notifier) SendTestMessage(ctx context.Context, carpoolID int64) error {
 			lastErr = err
 			break
 		}
-		if err := n.SendMessageContext(ctx, tok, cid, msg); err != nil {
+		if err := n.SendMessageWithMarkupContext(ctx, tok, cid, msg, testMarkup); err != nil {
 			lastErr = err
 		} else {
 			sent++
@@ -459,13 +480,16 @@ func (n *Notifier) SendDigest(ctx context.Context, carpoolID int64, manual bool)
 	}
 
 	sentChats := make([]string, 0, len(chats))
+	adminChat := strings.TrimSpace(cfg.AdminChatID)
 	var lastErr error
 	for _, cid := range chats {
 		if err := ctx.Err(); err != nil {
 			lastErr = err
 			break
 		}
-		if err := n.SendMessageContext(ctx, tok, cid, text); err != nil {
+		isAdminChat := adminChat != "" && cid == adminChat
+		markup := n.buildTeamDigestPushMarkup(tok, carpoolID, isAdminChat)
+		if err := n.SendMessageWithMarkupContext(ctx, tok, cid, text, markup); err != nil {
 			lastErr = err
 		} else {
 			sentChats = append(sentChats, cid)
@@ -694,7 +718,7 @@ func (n *Notifier) SendPersonalDigests(ctx context.Context, carpoolID int64, now
 		if cErr != nil || !claimed {
 			continue
 		}
-		if sErr := n.SendMessageContext(ctx, tok, uid, text); sErr != nil {
+		if sErr := n.SendMessageWithMarkupContext(ctx, tok, uid, text, buildPersonalPushMarkup(carpoolID, false)); sErr != nil {
 			relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = n.store.ReleaseAlertClaimContext(relCtx, carpoolID, claimID)
 			relCancel()
@@ -919,6 +943,8 @@ func (n *Notifier) runPoller(ctx context.Context, botToken string, done chan str
 		n.Reload()
 	}()
 
+	go n.initPollerBotMeta(ctx, botToken)
+
 	var offset int64
 	for {
 		select {
@@ -942,8 +968,11 @@ func (n *Notifier) runPoller(ctx context.Context, botToken string, done chan str
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
 			}
-			if u.Message != nil && strings.HasPrefix(strings.TrimSpace(u.Message.Text), "/") {
-				n.handleCommand(ctx, botToken, u.Message)
+			if u.Message != nil {
+				txt := strings.TrimSpace(u.Message.Text)
+				if _, mapped := mapPrivateShortcutText(u.Message.Chat.Type, txt); strings.HasPrefix(txt, "/") || mapped {
+					n.handleCommand(ctx, botToken, u.Message)
+				}
 			} else if u.CallbackQuery != nil {
 				n.HandleCallbackQuery(ctx, botToken, u.CallbackQuery)
 			}
@@ -972,34 +1001,23 @@ func (n *Notifier) getUpdates(ctx context.Context, botToken string, offset int64
 	return parsed.Result, nil
 }
 
-// resolveAuthorizedCarpool 严格按 Chat.Type 限制回复受众并隔离跨车队权限：
-// 1. 仅保留 enabled=true 且有效 bot_token 匹配当前接收 Bot 的车队；
-// 2. 非私聊（group/supergroup/channel）严格仅允许 chatID == GroupChatID 或 chatID == AdminChatID，绝不按 fromID 跨群回复；
-// 3. 私聊（chatType == "private"）才允许按 fromID 匹配已启用成员进行路由；
-// 4. 先授权再应用 nameHint 过滤；0 命中或 >1 歧义命中一律拒绝。
-func (n *Notifier) resolveAuthorizedCarpool(ctx context.Context, botToken, chatID, chatType, fromID, nameHint string) (*storage.Carpool, *storage.TelegramConfig, *storage.Member, string) {
+func (n *Notifier) listAuthorizedCarpools(ctx context.Context, botToken, chatID, chatType, fromID string) ([]authorizedCarpool, string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, nil, "请求已取消。"
+		return nil, "请求已取消。"
 	}
 	if strings.TrimSpace(botToken) == "" {
-		return nil, nil, nil, "无效的 Bot 凭据。"
+		return nil, "无效的 Bot 凭据。"
 	}
 	cps, err := n.store.ListCarpoolsContext(ctx)
 	if err != nil || len(cps) == 0 {
-		return nil, nil, nil, "当前无可用车队。"
+		return nil, "当前无可用车队。"
 	}
 
 	isPrivate := strings.EqualFold(strings.TrimSpace(chatType), "private")
-
-	type candidate struct {
-		cp     storage.Carpool
-		cfg    *storage.TelegramConfig
-		member *storage.Member
-	}
-	var authorized []candidate
+	var authorized []authorizedCarpool
 	for _, cp := range cps {
 		cfg, err := n.store.GetTelegramConfigRawContext(ctx, cp.ID)
 		if err != nil || !cfg.Enabled {
@@ -1017,23 +1035,31 @@ func (n *Notifier) resolveAuthorizedCarpool(ctx context.Context, botToken, chatI
 		}
 		if isPrivate {
 			if chatMatched || boundMember != nil {
-				authorized = append(authorized, candidate{cp: cp, cfg: cfg, member: boundMember})
+				authorized = append(authorized, authorizedCarpool{cp: cp, cfg: cfg, member: boundMember})
 			}
 		} else {
 			// 非私聊（group/supergroup/channel）：必须当前群组本身已绑定该车队，严禁凭发送者私权跨群泄露数据
 			if chatMatched {
-				authorized = append(authorized, candidate{cp: cp, cfg: cfg, member: boundMember})
+				authorized = append(authorized, authorizedCarpool{cp: cp, cfg: cfg, member: boundMember})
 			}
 		}
 	}
-
 	if len(authorized) == 0 {
-		return nil, nil, nil, "无权访问：当前群组或 Telegram 账号未绑定到该 Bot 下的任何已启用车队。"
+		return nil, "无权访问：当前群组或 Telegram 账号未绑定到该 Bot 下的任何已启用车队。"
+	}
+	return authorized, ""
+}
+
+// resolveAuthorizedCarpool 严格按 Chat.Type 限制回复受众并隔离跨车队权限（返回的错误消息为纯文本，输出需由调用方 tgEsc）。
+func (n *Notifier) resolveAuthorizedCarpool(ctx context.Context, botToken, chatID, chatType, fromID, nameHint string) (*storage.Carpool, *storage.TelegramConfig, *storage.Member, string) {
+	authorized, errMsg := n.listAuthorizedCarpools(ctx, botToken, chatID, chatType, fromID)
+	if errMsg != "" {
+		return nil, nil, nil, errMsg
 	}
 
 	hint := strings.TrimSpace(nameHint)
 	if hint != "" {
-		var filtered []candidate
+		var filtered []authorizedCarpool
 		for _, c := range authorized {
 			if strings.EqualFold(c.cp.Name, hint) {
 				filtered = append(filtered, c)
@@ -1055,6 +1081,43 @@ func (n *Notifier) resolveAuthorizedCarpool(ctx context.Context, botToken, chatI
 
 	sel := authorized[0]
 	return &sel.cp, sel.cfg, sel.member, ""
+}
+
+// resolveAuthorizedCarpoolWithPicker 解析授权车队；多车队未指定车队名时返回已转义纯文本提示（不含 <b>）与内联车队选择器。
+func (n *Notifier) resolveAuthorizedCarpoolWithPicker(ctx context.Context, botToken, chatID, chatType, fromID, nameHint, pickerView string) (*storage.Carpool, *storage.TelegramConfig, *storage.Member, bool, string, any) {
+	authorized, errMsg := n.listAuthorizedCarpools(ctx, botToken, chatID, chatType, fromID)
+	if errMsg != "" {
+		return nil, nil, nil, false, tgEsc(errMsg), nil
+	}
+	multiCarpool := len(authorized) > 1
+	candidates := authorized
+
+	hint := strings.TrimSpace(nameHint)
+	if hint != "" {
+		var filtered []authorizedCarpool
+		for _, c := range authorized {
+			if strings.EqualFold(c.cp.Name, hint) {
+				filtered = append(filtered, c)
+			}
+		}
+		if len(filtered) == 0 {
+			return nil, nil, nil, multiCarpool, tgEsc("未在你已授权的车队中找到名为「" + hint + "」的车队。"), nil
+		}
+		candidates = filtered
+	}
+
+	if len(candidates) > 1 {
+		names := make([]string, 0, len(candidates))
+		for _, c := range candidates {
+			names = append(names, c.cp.Name)
+		}
+		return nil, nil, nil, true,
+			tgEsc("你已授权多个车队，请点击下方按钮选择，或在指令后指定车队名：" + strings.Join(names, " / ")),
+			buildCarpoolPickerMarkup(candidates, pickerView)
+	}
+
+	sel := candidates[0]
+	return &sel.cp, sel.cfg, sel.member, multiCarpool, "", nil
 }
 
 func (n *Notifier) checkBindRateLimit(fromID string) bool {
@@ -1127,6 +1190,10 @@ func tgSwitchLabel(on bool) string {
 }
 
 func (n *Notifier) formatNotifyPanel(cp *storage.Carpool, m *storage.Member, nowUTC time.Time) (string, map[string]any) {
+	return n.formatNotifyPanelWithNav(cp, m, nowUTC, false)
+}
+
+func (n *Notifier) formatNotifyPanelWithNav(cp *storage.Carpool, m *storage.Member, nowUTC time.Time, multiCarpool bool) (string, map[string]any) {
 	muteText := "未静音"
 	if strings.TrimSpace(m.TGMutedUntil) != "" {
 		if until, err := time.Parse(time.RFC3339, strings.TrimSpace(m.TGMutedUntil)); err == nil && until.After(nowUTC) {
@@ -1134,7 +1201,7 @@ func (n *Notifier) formatNotifyPanel(cp *storage.Carpool, m *storage.Member, now
 		}
 	}
 	text := strings.Join([]string{
-		fmt.Sprintf("🔔 <b>个人 Telegram 推送设置</b>"),
+		"🔔 <b>个人 Telegram 推送设置</b>",
 		fmt.Sprintf("车队：<code>%s</code> · 成员：<b>%s</b>", tgEsc(cp.Name), tgEsc(m.Name)),
 		"<blockquote>",
 		fmt.Sprintf("• 个人告警（配额/规则/离线）：%s", tgSwitchLabel(m.TGNotifyAlerts)),
@@ -1157,25 +1224,58 @@ func (n *Notifier) formatNotifyPanel(cp *storage.Carpool, m *storage.Member, now
 	if m.TGNotifyPoolLow {
 		poolBtn = "池低水位: 开"
 	}
-	markup := map[string]any{
-		"inline_keyboard": [][]map[string]string{
-			{
-				{"text": alertsBtn, "callback_data": fmt.Sprintf("cb_n:%d:alerts", cp.ID)},
-				{"text": digestBtn, "callback_data": fmt.Sprintf("cb_n:%d:digest", cp.ID)},
-			},
-			{
-				{"text": poolBtn, "callback_data": fmt.Sprintf("cb_n:%d:pool", cp.ID)},
-				{"text": "静音 2h", "callback_data": fmt.Sprintf("cb_n:%d:mute2h", cp.ID)},
-				{"text": "解除静音", "callback_data": fmt.Sprintf("cb_n:%d:unmute", cp.ID)},
-			},
+	rows := [][]tgInlineButton{
+		{
+			{Text: alertsBtn, CallbackData: fmt.Sprintf("cb_n:%d:alerts", cp.ID)},
+			{Text: digestBtn, CallbackData: fmt.Sprintf("cb_n:%d:digest", cp.ID)},
+		},
+		{
+			{Text: poolBtn, CallbackData: fmt.Sprintf("cb_n:%d:pool", cp.ID)},
+			{Text: "静音 2h", CallbackData: fmt.Sprintf("cb_n:%d:mute2h", cp.ID)},
+			{Text: "解除静音", CallbackData: fmt.Sprintf("cb_n:%d:unmute", cp.ID)},
+		},
+		{
+			{Text: "👤 我的额度", CallbackData: fmt.Sprintf("cb_v:%d:me", cp.ID)},
+			{Text: "🌊 实时水位", CallbackData: fmt.Sprintf("cb_v:%d:status", cp.ID)},
 		},
 	}
-	return text, markup
+	if multiCarpool {
+		rows = append(rows, []tgInlineButton{
+			{Text: "🔀 切换车队", CallbackData: "cb_p:notify"},
+		})
+	}
+	return text, map[string]any{"inline_keyboard": rows}
+}
+
+func formatHelpText(isPrivate bool) string {
+	lines := []string{
+		"📖 <b>AGY Scout · 指令手册</b>",
+		"<blockquote>",
+		"• <code>/bind &lt;绑定码&gt;</code> — 私聊使用客户端生成的一次性绑定码绑定/换绑",
+		"• <code>/bind &lt;拼车码&gt; &lt;邮箱&gt;</code> — 私聊首次自助绑定个人推送",
+		"• <code>/unbind [车队名]</code> — 私聊解绑个人推送",
+		"• <code>/notify [alerts|digest|pool on|off | mute 30m|2h|24h|off] [车队名]</code> — 管理个人推送开关",
+		"• <code>/status [车队名]</code> — 双池 5h/7d 水位、30d 累计账单与规则状态",
+		"• <code>/me [车队名]</code> — 查看个人绑定额度与规则进度",
+		"• <code>/members [车队名]</code> — 查看成员在线状态与设备数",
+		"• <code>/official &lt;g|c&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code> — 录入官方剩余%（无参可点选）",
+		"• <code>/digest [车队名]</code> — 获取今日汇总简报",
+		"• <code>/mute &lt;30m|2h|24h|off&gt; [车队名]</code> — 管理员静音控制（无参可点选）",
+		"• <code>/menu [hide]</code> — 显示/收起私聊快捷键盘（群聊打开导航面板）",
+		"</blockquote>",
+	}
+	if isPrivate {
+		lines = append(lines, "<i>💡 发送 /menu 可唤出底部快捷键盘，发送 /menu hide 可随时收起</i>")
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (n *Notifier) handleCommandWithMarkup(ctx context.Context, botToken, chatID, chatType, fromID, rawText string) (string, any) {
 	if ctx == nil || ctx.Err() != nil {
 		return "", nil
+	}
+	if mapped, ok := mapPrivateShortcutText(chatType, rawText); ok {
+		rawText = mapped
 	}
 	fields := strings.Fields(strings.TrimSpace(rawText))
 	if len(fields) == 0 {
@@ -1188,32 +1288,52 @@ func (n *Notifier) handleCommandWithMarkup(ctx context.Context, botToken, chatID
 	args := fields[1:]
 	isPrivate := strings.EqualFold(strings.TrimSpace(chatType), "private")
 
-	// Deep-link /start bind_<token>
-	if cmd == "/start" && len(args) == 1 && strings.HasPrefix(args[0], "bind_") {
-		tok := strings.TrimSpace(strings.TrimPrefix(args[0], "bind_"))
-		if !isPrivate {
-			return "出于隐私保护，请在私聊中使用绑定指令。", nil
+	// Deep-link /start bind_<token> 与 /start me
+	if cmd == "/start" && len(args) == 1 {
+		if strings.HasPrefix(args[0], "bind_") {
+			tok := strings.TrimSpace(strings.TrimPrefix(args[0], "bind_"))
+			if !isPrivate {
+				return "出于隐私保护，请在私聊中使用绑定指令。", nil
+			}
+			return n.handleBindToken(ctx, botToken, fromID, tok)
 		}
-		return n.handleBindToken(ctx, botToken, fromID, tok)
+		if strings.EqualFold(args[0], "me") {
+			if !isPrivate {
+				return "出于隐私保护，请在私聊中查看个人额度。", nil
+			}
+			cp, cfg, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, "", "me")
+			if errMsg != "" {
+				return errMsg, picker
+			}
+			return n.renderMeCard(ctx, botToken, cp, cfg, member, chatID, fromID, isPrivate, multi, time.Time{})
+		}
 	}
 
 	switch cmd {
-	case "/help", "/start":
-		return strings.Join([]string{
-			"📖 <b>AGY Scout · 指令手册</b>",
-			"<blockquote>",
-			"• <code>/bind &lt;绑定码&gt;</code> — 私聊使用客户端生成的一次性绑定码绑定/换绑",
-			"• <code>/bind &lt;拼车码&gt; &lt;邮箱&gt;</code> — 私聊首次自助绑定个人推送",
-			"• <code>/unbind [车队名]</code> — 私聊解绑个人推送",
-			"• <code>/notify [alerts|digest|pool on|off | mute 30m|2h|24h|off] [车队名]</code> — 管理个人推送开关",
-			"• <code>/status [车队名]</code> — 双池 5h/7d 水位、30d 累计账单与规则状态",
-			"• <code>/me [车队名]</code> — 查看个人绑定额度与规则进度",
-			"• <code>/members [车队名]</code> — 查看成员在线状态与设备数",
-			"• <code>/official &lt;g|c&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code> — 录入官方剩余%",
-			"• <code>/digest [车队名]</code> — 获取今日汇总简报",
-			"• <code>/mute &lt;30m|2h|24h|off&gt; [车队名]</code> — 管理员静音控制",
-			"</blockquote>",
-		}, "\n"), nil
+	case "/start":
+		if isPrivate {
+			return formatHelpText(true), privateQuickReplyKeyboard()
+		}
+		authorized, _ := n.listAuthorizedCarpools(ctx, botToken, chatID, chatType, fromID)
+		return formatHelpText(false), n.buildHelpMarkup(botToken, authorized, chatID, fromID, false)
+
+	case "/help":
+		authorized, _ := n.listAuthorizedCarpools(ctx, botToken, chatID, chatType, fromID)
+		return formatHelpText(isPrivate), n.buildHelpMarkup(botToken, authorized, chatID, fromID, isPrivate)
+
+	case "/menu":
+		if isPrivate {
+			if len(args) >= 1 && (strings.EqualFold(args[0], "hide") || strings.EqualFold(args[0], "off")) {
+				return "已收起底部快捷键盘。发送 /menu 可随时重新显示。", removeReplyKeyboard()
+			}
+			return "⌨️ <b>已开启私聊快捷交互栏</b>\n<blockquote>点击输入框下方按钮即可快速查询额度、水位、简报与推送设置。\n发送 <code>/menu hide</code> 可随时收起键盘。</blockquote>", privateQuickReplyKeyboard()
+		}
+		cp, cfg, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "), "status")
+		if errMsg != "" {
+			return errMsg, picker
+		}
+		text := fmt.Sprintf("🧭 <b>AGY Scout · 群聊快捷导航</b>\n车队：<code>%s</code>\n<blockquote>点击下方按钮快速查看水位、简报或成员状态（个人额度请点击私聊跳转）。</blockquote>", tgEsc(cp.Name))
+		return text, n.buildGroupMenuMarkup(botToken, cp.ID, isAdminCaller(cfg, member, chatID, fromID), multi)
 
 	case "/bind":
 		if !isPrivate {
@@ -1268,9 +1388,9 @@ func (n *Notifier) handleCommandWithMarkup(ctx context.Context, botToken, chatID
 			val := strings.ToLower(args[1])
 			nameHint := strings.Join(args[2:], " ")
 			if sub == "alerts" || sub == "digest" || sub == "pool" || sub == "mute" {
-				cp, _, member, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, nameHint)
+				cp, _, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, nameHint, "notify")
 				if errMsg != "" {
-					return tgEsc(errMsg), nil
+					return errMsg, picker
 				}
 				if member == nil {
 					return "你的 Telegram 账号尚未绑定该车队的已启用成员，请先发送 /bind 绑定。", nil
@@ -1316,20 +1436,20 @@ func (n *Notifier) handleCommandWithMarkup(ctx context.Context, botToken, chatID
 				if err != nil {
 					return "更新偏好失败: " + tgEsc(err.Error()), nil
 				}
-				return n.formatNotifyPanel(cp, updated, time.Now().UTC())
+				return n.formatNotifyPanelWithNav(cp, updated, time.Now().UTC(), multi)
 			}
 		}
-		cp, _, member, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "))
+		cp, _, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "), "notify")
 		if errMsg != "" {
-			return tgEsc(errMsg), nil
+			return errMsg, picker
 		}
 		if member == nil {
 			return "你的 Telegram 账号尚未绑定该车队的已启用成员，请先发送 /bind 绑定。", nil
 		}
-		return n.formatNotifyPanel(cp, member, time.Now().UTC())
+		return n.formatNotifyPanelWithNav(cp, member, time.Now().UTC(), multi)
 
 	default:
-		return n.handleLegacyCommandText(ctx, botToken, chatID, chatType, fromID, cmd, args, isPrivate), nil
+		return n.handleLegacyCommandWithMarkup(ctx, botToken, chatID, chatType, fromID, cmd, args, isPrivate)
 	}
 }
 
@@ -1348,244 +1468,55 @@ func (n *Notifier) handleBindToken(ctx context.Context, botToken, fromID, rawTok
 	return "✅ <b>绑定成功</b>\n" + panelText, markup
 }
 
-// HandleCallbackQuery 处理 /notify 内联按钮回调（严格校验私聊、fromID==chatID、Bot 归属与成员绑定）。
-func (n *Notifier) HandleCallbackQuery(ctx context.Context, botToken string, cb *tgCallbackQuery) {
-	if ctx == nil || ctx.Err() != nil || cb == nil || cb.Message == nil {
-		return
-	}
-	chatID := strconv.FormatInt(cb.Message.Chat.ID, 10)
-	fromID := strconv.FormatInt(cb.From.ID, 10)
-	if !strings.EqualFold(strings.TrimSpace(cb.Message.Chat.Type), "private") || chatID == "" || chatID != fromID {
-		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "无权操作")
-		return
-	}
-	parts := strings.Split(strings.TrimSpace(cb.Data), ":")
-	if len(parts) != 3 || parts[0] != "cb_n" {
-		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "无效操作")
-		return
-	}
-	cpID, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || cpID <= 0 {
-		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "无效车队")
-		return
-	}
-	action := parts[2]
-	if action != "alerts" && action != "digest" && action != "pool" && action != "mute2h" && action != "unmute" {
-		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "不支持的开关")
-		return
-	}
-	cfg, err := n.store.GetTelegramConfigRawContext(ctx, cpID)
-	if err != nil || !cfg.Enabled || resolveEffectiveToken(cfg) != botToken {
-		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "无权访问该车队")
-		return
-	}
-	cp, err := n.store.GetCarpoolByIDContext(ctx, cpID)
-	if err != nil || cp == nil {
-		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "车队不存在")
-		return
-	}
-	member, err := n.store.FindMemberByTGUserIDContext(ctx, cpID, fromID)
-	if err != nil || member == nil || !member.Enabled {
-		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "账号未绑定或已禁用")
-		return
-	}
-	a, d, p := member.TGNotifyAlerts, member.TGNotifyDigest, member.TGNotifyPoolLow
-	var mutePtr *string
-	toastMsg := "已更新"
-	switch action {
-	case "alerts":
-		a = !a
-		toastMsg = "个人告警已" + map[bool]string{true: "开启", false: "关闭"}[a]
-	case "digest":
-		d = !d
-		toastMsg = "个人日报已" + map[bool]string{true: "开启", false: "关闭"}[d]
-	case "pool":
-		p = !p
-		toastMsg = "池低水位预警已" + map[bool]string{true: "开启", false: "关闭"}[p]
-	case "mute2h":
-		s := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
-		mutePtr = &s
-		toastMsg = "已静音 2 小时"
-	case "unmute":
-		empty := ""
-		mutePtr = &empty
-		toastMsg = "已解除个人静音"
-	}
-	updated, err := n.store.UpdateMemberTGPrefsContext(ctx, cpID, member.ID, a, d, p, mutePtr)
-	if err != nil {
-		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "保存失败")
-		return
-	}
-	panelText, markup := n.formatNotifyPanel(cp, updated, time.Now().UTC())
-	_ = n.answerCallbackQuery(ctx, botToken, cb.ID, toastMsg)
-	_ = n.editMessageText(ctx, botToken, chatID, cb.Message.MessageID, panelText, markup)
-}
-
 // HandleCommandText 处理单条 Telegram 指令（带上下文与 chatType）。
 func (n *Notifier) HandleCommandText(ctx context.Context, botToken, chatID, chatType, fromID, rawText string) string {
 	txt, _ := n.handleCommandWithMarkup(ctx, botToken, chatID, chatType, fromID, rawText)
 	return txt
 }
 
-func (n *Notifier) handleLegacyCommandText(ctx context.Context, botToken, chatID, chatType, fromID, cmd string, args []string, isPrivate bool) string {
+func (n *Notifier) handleLegacyCommandWithMarkup(ctx context.Context, botToken, chatID, chatType, fromID, cmd string, args []string, isPrivate bool) (string, any) {
 	switch cmd {
 
 	case "/status":
-		cp, _, _, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "))
+		cp, cfg, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "), "status")
 		if errMsg != "" {
-			return tgEsc(errMsg)
+			return errMsg, picker
 		}
-		rep, err := n.engine.EvaluateCarpoolContext(ctx, cp.ID, "7d")
-		if err != nil {
-			return "获取状态失败: " + tgEsc(err.Error())
-		}
-		nowUTC := time.Now().UTC()
-		var b strings.Builder
-		planSuffix := ""
-		if strings.TrimSpace(rep.ResolvedPlanName) != "" {
-			planSuffix = fmt.Sprintf(" · ✦ <i>%s</i>", tgEsc(strings.TrimSpace(rep.ResolvedPlanName)))
-		}
-		b.WriteString(fmt.Sprintf("📈 <b>AGY Scout · 实时水位</b>\n车队 <b>%s</b>%s\n\n", tgEsc(cp.Name), planSuffix))
-		b.WriteString("🌊 <b>双池实时水位</b>\n" + tgRenderStatusPoolsCard(rep.AllPoolSummaries, nowUTC, n.loc))
-
-		onlineCount := 0
-		total7d := 0.0
-		totalRules := 0
-		type abnormalRule struct {
-			memberName string
-			rs         guard.RuleStatus
-		}
-		var abnormalRules []abnormalRule
-		for _, m := range rep.Members {
-			if m.Online {
-				onlineCount++
-			}
-			total7d += m.TotalSpent
-			for _, rs := range m.RuleStatuses {
-				totalRules++
-				switch strings.ToLower(strings.TrimSpace(rs.Status)) {
-				case "warn", "critical":
-					abnormalRules = append(abnormalRules, abnormalRule{memberName: m.Member.Name, rs: rs})
-				}
-			}
-		}
-		b.WriteString(fmt.Sprintf("\n\n👥 <b>成员状态</b> · %d/%d 在线 · 7d 合计 <b>%s</b>",
-			onlineCount, len(rep.Members), tgFormatUSD(total7d)))
-
-		if len(abnormalRules) > 0 {
-			b.WriteString("\n🛡️ <b>风控预警</b>\n<blockquote>")
-			for i, a := range abnormalRules {
-				if i > 0 {
-					b.WriteString("\n")
-				}
-				rIcon, rLabel := tgRuleStatusMeta(a.rs.Status)
-				b.WriteString(fmt.Sprintf("%s <b>%s</b> · %s <b>%.1f%%</b>（%s）",
-					rIcon, tgEsc(a.memberName), tgEsc(a.rs.Name), a.rs.UsedPct, rLabel))
-			}
-			b.WriteString("</blockquote>")
-		}
-
-		switch {
-		case len(rep.Members) == 0:
-			b.WriteString("\n<blockquote>• 暂无成员记录</blockquote>")
-		case len(rep.Members) <= 2 && totalRules == 0:
-			b.WriteString("\n<blockquote>")
-			for _, m := range rep.Members {
-				b.WriteString(fmt.Sprintf("\n• <b>%s</b> (%s) · <b>%s</b>",
-					tgEsc(m.Member.Name), tgOnlineBadge(m.Member.LastHeartbeatAt, nowUTC), tgFormatUSD(m.TotalSpent)))
-			}
-			b.WriteString("\n</blockquote>")
-		default:
-			b.WriteString("\n📎 <b>成员消耗与规则明细</b> <i>（点击展开）</i>\n<blockquote expandable>")
-			if len(abnormalRules) == 0 {
-				b.WriteString(fmt.Sprintf("\n风控状态：✅ 全部正常 · 点击查看 %d 位成员详情", len(rep.Members)))
-			} else {
-				b.WriteString(fmt.Sprintf("\n存在 %d 项风控预警 · 点击查看 %d 位成员详情", len(abnormalRules), len(rep.Members)))
-			}
-			b.WriteString("\n" + tgDivider)
-			for _, m := range rep.Members {
-				b.WriteString(fmt.Sprintf("\n• <b>%s</b> (%s) · <b>%s</b>",
-					tgEsc(m.Member.Name), tgOnlineBadge(m.Member.LastHeartbeatAt, nowUTC), tgFormatUSD(m.TotalSpent)))
-				for _, rs := range m.RuleStatuses {
-					switch strings.ToLower(strings.TrimSpace(rs.Status)) {
-					case "warn", "critical":
-						// 已在顶部 🛡️ 风控预警 区块展示，避免折叠区重复。
-						continue
-					}
-					rIcon, rLabel := tgRuleStatusMeta(rs.Status)
-					b.WriteString(fmt.Sprintf("\n   %s %s · %.1f%%（%s）", rIcon, tgEsc(rs.Name), rs.UsedPct, rLabel))
-				}
-			}
-			b.WriteString("</blockquote>")
-		}
-		b.WriteString("\n<i>💡 发送 /me 查看个人额度 · /digest 获取今日简报</i>")
-		return b.String()
+		return n.renderStatusCard(ctx, botToken, cp, cfg, member, chatID, fromID, isPrivate, multi, time.Time{})
 
 	case "/me":
-		cp, _, member, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "))
+		cp, cfg, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "), "me")
 		if errMsg != "" {
-			return tgEsc(errMsg)
+			return errMsg, picker
 		}
-		if member == nil {
-			return "你的 Telegram ID (" + tgEsc(fromID) + ") 尚未绑定到该车队的已启用成员。"
-		}
-		rep, err := n.engine.EvaluateCarpoolContext(ctx, cp.ID, "7d")
-		if err != nil {
-			return "评估失败: " + tgEsc(err.Error())
-		}
-		nowUTC := time.Now().UTC()
-		for i := range rep.Members {
-			me := &rep.Members[i]
-			if me.Member.ID != member.ID {
-				continue
-			}
-			sections := make([]string, 0, 5)
-			sections = append(sections, fmt.Sprintf("👤 <b>AGY Scout · 个人额度</b>\n成员 <b>%s</b> · 车队 <b>%s</b> · %s",
-				tgEsc(member.Name), tgEsc(cp.Name), tgOnlineBadge(member.LastHeartbeatAt, nowUTC)))
-			sections = append(sections, tgRenderSpendCard("近 7 日消费", me.TotalSpent, me.GeminiSpent, me.ClaudeSpent, me.TopModels))
-			activeBlock, alertRulesBlock, expandableBlock := tgRenderMemberQuotaAndRules(me)
-			if activeBlock != "" {
-				sections = append(sections, activeBlock)
-			}
-			if alertRulesBlock != "" {
-				sections = append(sections, alertRulesBlock)
-			}
-			if expandableBlock != "" {
-				sections = append(sections, expandableBlock)
-			}
-			sections = append(sections, "<i>💡 发送 /status 查看共享池水位 · /notify 管理个人推送</i>")
-			return strings.Join(sections, "\n\n")
-		}
-		return "未找到成员统计数据。"
+		return n.renderMeCard(ctx, botToken, cp, cfg, member, chatID, fromID, isPrivate, multi, time.Time{})
 
 	case "/members":
-		cp, _, _, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "))
+		cp, cfg, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "), "members")
 		if errMsg != "" {
-			return tgEsc(errMsg)
+			return errMsg, picker
 		}
-		members, err := n.store.ListMembersContext(ctx, cp.ID)
-		if err != nil {
-			return "读取成员失败: " + tgEsc(err.Error())
-		}
-		nowUTC := time.Now().UTC()
-		var b strings.Builder
-		b.WriteString(fmt.Sprintf("👥 <b>%s · 成员列表 (%d)</b>\n<blockquote>", tgEsc(cp.Name), len(members)))
-		for _, m := range members {
-			b.WriteString(fmt.Sprintf("• <b>%s</b> (<code>%s</code>)\n   %s · 设备 %d · 匹配 %s\n",
-				tgEsc(m.Name), tgEsc(m.Email), tgOnlineBadge(m.LastHeartbeatAt, nowUTC), m.DeviceCount, tgEsc(m.AccountMatchStatus)))
-		}
-		b.WriteString("</blockquote>")
-		return b.String()
+		return n.renderMembersCard(ctx, botToken, cp, cfg, member, chatID, fromID, isPrivate, multi, time.Time{})
 
 	case "/official":
+		if len(args) == 0 {
+			cp, cfg, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, "", "official")
+			if errMsg != "" {
+				return errMsg, picker
+			}
+			if !isAuthorizedOfficialWriter(cfg, member, chatID, isPrivate) {
+				return "无权录入该车队官方余量。", nil
+			}
+			return renderOfficialMenuCard(cp, multi)
+		}
 		if len(args) < 3 {
-			return "用法: <code>/official &lt;g|c&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code>"
+			return "用法: <code>/official &lt;g|c&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code>", nil
 		}
 		poolArg := strings.ToLower(args[0])
 		winArg := strings.ToLower(args[1])
 		pct, err := strconv.ParseFloat(args[2], 64)
 		if err != nil || pct < 0 || pct > 100 {
-			return "剩余百分比需为 0–100 之间的数字。"
+			return "剩余百分比需为 0–100 之间的数字。", nil
 		}
 		var bucket string
 		switch {
@@ -1598,19 +1529,17 @@ func (n *Notifier) handleLegacyCommandText(ctx context.Context, botToken, chatID
 		case (poolArg == "c" || poolArg == "3p" || poolArg == "claude" || poolArg == "claude_gpt") && winArg == "7d":
 			bucket = "3p-weekly"
 		default:
-			return "参数无效，池子支持 g/c（兼容 gemini/claude/3p），窗口支持 5h/7d。"
+			return "参数无效，池子支持 g/c（兼容 gemini/claude/3p），窗口支持 5h/7d。", nil
 		}
-		cp, cfg, member, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args[3:], " "))
+		cp, cfg, member, _, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, strings.Join(args[3:], " "), "official")
 		if errMsg != "" {
-			return tgEsc(errMsg)
+			return errMsg, picker
 		}
-		authorizedWriter := (chatID != "" && (chatID == strings.TrimSpace(cfg.AdminChatID) || chatID == strings.TrimSpace(cfg.GroupChatID))) ||
-			(isPrivate && member != nil && member.Enabled)
-		if !authorizedWriter {
-			return "无权录入该车队官方余量。"
+		if !isAuthorizedOfficialWriter(cfg, member, chatID, isPrivate) {
+			return "无权录入该车队官方余量。", nil
 		}
 		if ctx.Err() != nil {
-			return ""
+			return "", nil
 		}
 		var reporterID int64
 		if member != nil {
@@ -1621,50 +1550,50 @@ func (n *Notifier) handleLegacyCommandText(ctx context.Context, botToken, chatID
 			RemainingFraction: pct / 100.0,
 			ObservedAt:        time.Now().UTC().Format(time.RFC3339Nano),
 		}, storage.QuotaSourceTG, reporterID); err != nil {
-			return "写入快照失败: " + tgEsc(err.Error())
+			return "写入快照失败: " + tgEsc(err.Error()), nil
 		}
 		if n.engine != nil {
 			n.engine.TriggerAsyncCheck(cp.ID)
 		}
-		return fmt.Sprintf("✅ <b>已录入官方余量</b>\n车队：<code>%s</code>\n<blockquote>桶位：<code>%s</code>\n官方剩余：<b>%.1f%%</b> <code>%s</code>\n来源：<code>tg</code> · 已触发额度评估</blockquote>",
-			tgEsc(cp.Name), tgEsc(bucket), pct, tgProgressBar(pct, 10))
+		return fmt.Sprintf("✅ <b>已录入官方余量</b>\n车队：<code>%s</code>\n<blockquote>桶位：<code>%s</code>\n官方剩余：<b>%.1f%%</b> %s\n来源：<code>tg</code> · 已触发额度评估</blockquote>",
+			tgEsc(cp.Name), tgEsc(bucket), pct, tgProgressBar(pct, 10)), buildOfficialSuccessMarkup(cp.ID)
 
 	case "/digest":
-		cp, _, _, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "))
+		cp, cfg, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "), "digest")
 		if errMsg != "" {
-			return tgEsc(errMsg)
+			return errMsg, picker
 		}
-		txt, err := n.FormatDigestTextContext(ctx, cp.ID)
-		if err != nil {
-			return "生成日报失败: " + tgEsc(err.Error())
-		}
-		return txt
+		return n.renderDigestCard(ctx, botToken, cp, cfg, member, chatID, fromID, isPrivate, multi, time.Time{})
 
 	case "/mute":
 		if len(args) < 1 {
-			return "用法: <code>/mute &lt;30m|2h|24h|off&gt; [车队名]</code>"
+			cp, cfg, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, "", "mute")
+			if errMsg != "" {
+				return errMsg, picker
+			}
+			if !isAdminCaller(cfg, member, chatID, fromID) {
+				return "仅已启用的车队管理员可执行静音指令。", nil
+			}
+			return n.renderTeamMuteCard(cp, cfg, time.Now().UTC(), multi)
 		}
-		cp, cfg, member, errMsg := n.resolveAuthorizedCarpool(ctx, botToken, chatID, chatType, fromID, strings.Join(args[1:], " "))
+		cp, cfg, member, _, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, strings.Join(args[1:], " "), "mute")
 		if errMsg != "" {
-			return tgEsc(errMsg)
+			return errMsg, picker
 		}
-		isAdmin := (chatID != "" && chatID == strings.TrimSpace(cfg.AdminChatID)) ||
-			(fromID != "" && fromID == strings.TrimSpace(cfg.AdminChatID)) ||
-			(member != nil && member.Enabled && member.Role == storage.RoleAdmin)
-		if !isAdmin {
-			return "仅已启用的车队管理员可执行静音指令。"
+		if !isAdminCaller(cfg, member, chatID, fromID) {
+			return "仅已启用的车队管理员可执行静音指令。", nil
 		}
 		durStr := strings.ToLower(strings.TrimSpace(args[0]))
 		var d time.Duration
 		switch durStr {
 		case "off":
 			if ctx.Err() != nil {
-				return ""
+				return "", nil
 			}
 			if err := n.store.UpdateTelegramMutedUntilContext(ctx, cp.ID, ""); err != nil {
-				return "解除静音失败: " + tgEsc(err.Error())
+				return "解除静音失败: " + tgEsc(err.Error()), nil
 			}
-			return fmt.Sprintf("🔔 <b>已解除告警静音</b>\n车队：<code>%s</code>", tgEsc(cp.Name))
+			return fmt.Sprintf("🔔 <b>已解除告警静音</b>\n车队：<code>%s</code>", tgEsc(cp.Name)), buildMuteResultMarkup(cp.ID)
 		case "30m":
 			d = 30 * time.Minute
 		case "2h":
@@ -1672,20 +1601,20 @@ func (n *Notifier) handleLegacyCommandText(ctx context.Context, botToken, chatID
 		case "24h":
 			d = 24 * time.Hour
 		default:
-			return "无效时长，仅支持预设值：30m / 2h / 24h / off。"
+			return "无效时长，仅支持预设值：30m / 2h / 24h / off。", nil
 		}
 		if ctx.Err() != nil {
-			return ""
+			return "", nil
 		}
 		until := time.Now().UTC().Add(d)
 		if err := n.store.UpdateTelegramMutedUntilContext(ctx, cp.ID, until.Format(time.RFC3339)); err != nil {
-			return "保存静音配置失败: " + tgEsc(err.Error())
+			return "保存静音配置失败: " + tgEsc(err.Error()), nil
 		}
 		return fmt.Sprintf("🔇 <b>已静音告警 %s</b>\n车队：<code>%s</code> · 至 <code>%s</code>",
-			tgEsc(durStr), tgEsc(cp.Name), tgEsc(until.In(n.loc).Format("01-02 15:04")))
+			tgEsc(durStr), tgEsc(cp.Name), tgEsc(until.In(n.loc).Format("01-02 15:04"))), buildMuteResultMarkup(cp.ID)
 
 	default:
-		return "未知指令，发送 /help 查看可用命令。"
+		return "未知指令，发送 /help 查看可用命令。", nil
 	}
 }
 
