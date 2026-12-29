@@ -1562,8 +1562,8 @@ func (s *ServerStore) migrateV9ToV10() error {
 	return tx.Commit()
 }
 
-// migrateV10ToV11 为 pool_settings 幂等添加 30d 统计起点重置锚点列，并在旧库具备周池重置锚点列时自动回填，
-// 仅在事务内 ALTER/回填并校验外键完整性通过后推进 PRAGMA user_version = 11。
+// migrateV10ToV11 为 pool_settings 幂等添加 30d 统计起点重置锚点列（默认留空，不自动回填周池锚点，
+// 仅用于站长手动 30d 归零/撤销），校验外键完整性通过后推进 PRAGMA user_version = 11。
 func (s *ServerStore) migrateV10ToV11() error {
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
@@ -1612,69 +1612,6 @@ func (s *ServerStore) migrateV10ToV11() error {
 			if _, err := tx.ExecContext(ctx, a.stmt); err != nil {
 				return err
 			}
-		}
-	}
-
-	// 旧版测试库（如 v9）可能不存在 carpool_quota_snapshots.detected_reset_at/reset_reason，先探测列存在性再回填。
-	snapCols := map[string]bool{}
-	snapRows, err := tx.QueryContext(ctx, `PRAGMA table_info(carpool_quota_snapshots)`)
-	if err != nil {
-		return err
-	}
-	for snapRows.Next() {
-		var cid int
-		var name, colType string
-		var notNull, pk int
-		var dflt sql.NullString
-		if err := snapRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
-			_ = snapRows.Close()
-			return err
-		}
-		snapCols[name] = true
-	}
-	snapErr := snapRows.Err()
-	_ = snapRows.Close()
-	if snapErr != nil {
-		return snapErr
-	}
-	if snapCols["detected_reset_at"] && snapCols["reset_reason"] {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE pool_settings
-			SET reset_30d_at = (
-					SELECT qs.detected_reset_at
-					FROM carpool_quota_snapshots qs
-					WHERE qs.carpool_id = pool_settings.carpool_id
-					  AND qs.bucket_id = CASE pool_settings.pool
-						  WHEN 'gemini' THEN 'gemini-weekly'
-						  WHEN 'claude_gpt' THEN '3p-weekly'
-						  ELSE ''
-					  END
-					  AND qs.detected_reset_at <> ''
-				),
-				reset_30d_reason = (
-					SELECT qs.reset_reason
-					FROM carpool_quota_snapshots qs
-					WHERE qs.carpool_id = pool_settings.carpool_id
-					  AND qs.bucket_id = CASE pool_settings.pool
-						  WHEN 'gemini' THEN 'gemini-weekly'
-						  WHEN 'claude_gpt' THEN '3p-weekly'
-						  ELSE ''
-					  END
-					  AND qs.detected_reset_at <> ''
-				)
-			WHERE reset_30d_at = ''
-			  AND EXISTS (
-				  SELECT 1 FROM carpool_quota_snapshots qs
-				  WHERE qs.carpool_id = pool_settings.carpool_id
-					AND qs.bucket_id = CASE pool_settings.pool
-						WHEN 'gemini' THEN 'gemini-weekly'
-						WHEN 'claude_gpt' THEN '3p-weekly'
-						ELSE ''
-					END
-					AND qs.detected_reset_at <> ''
-			  )
-		`); err != nil {
-			return err
 		}
 	}
 
@@ -3416,15 +3353,33 @@ func scanPoolSetting(row interface{ Scan(dest ...any) error }) (*PoolSetting, er
 	return &ps, nil
 }
 
-func poolForWeeklyBucket(bucketID string) (string, bool) {
+func fiveHBucketForWeeklyBucket(bucketID string) (string, bool) {
 	switch strings.TrimSpace(bucketID) {
 	case "gemini-weekly":
-		return pricing.PoolGemini, true
+		return "gemini-5h", true
 	case "3p-weekly":
-		return pricing.PoolClaudeGPT, true
+		return "3p-5h", true
 	default:
 		return "", false
 	}
+}
+
+func cascade5hResetTx(ctx context.Context, tx *sql.Tx, carpoolID int64, fiveHBucket, resetAt, reason, nowStr string) error {
+	var cur5hRF float64
+	err := tx.QueryRowContext(ctx, `SELECT remaining_fraction FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?`, carpoolID, fiveHBucket).Scan(&cur5hRF)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	baselineRF := normalizeResetBaselineFraction(cur5hRF)
+	_, err = tx.ExecContext(ctx, `
+		UPDATE carpool_quota_snapshots
+		SET detected_reset_at=?, reset_reason=?, detected_reset_remaining_fraction=?, prev_remaining_fraction=-1.0, prev_observed_at='', updated_at=?
+		WHERE carpool_id=? AND bucket_id=?
+	`, strings.TrimSpace(resetAt), strings.TrimSpace(reason), baselineRF, nowStr, carpoolID, fiveHBucket)
+	return err
 }
 
 func setPool30dResetTx(ctx context.Context, tx *sql.Tx, carpoolID int64, pool, resetAt, reason, nowStr string) error {
@@ -4274,6 +4229,11 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 		autoReset = true
 		res.PrevRemainingFraction = curRF
 		res.NewRemainingFraction = rec.RemainingFraction
+	} else if !opts.ForceResetAnchor && !autoReset && nextDetectedResetAt != "" && nextDetectedResetRF >= 0 && rec.RemainingFraction > nextDetectedResetRF {
+		// 同批上报中若周池先级联重置了 5h，紧随其后的 5h 新快照若更高（2 分钟内），同步提升基线避免低估。
+		if detT, dErr := parseStrictRFC3339UTC(nextDetectedResetAt); dErr == nil && !obsTime.Before(detT) && !obsTime.After(detT.Add(2*time.Minute)) {
+			nextDetectedResetRF = normalizeResetBaselineFraction(rec.RemainingFraction)
+		}
 	}
 	res.AutoResetTriggered = autoReset
 	res.DetectedResetAt = nextDetectedResetAt
@@ -4307,8 +4267,8 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 		return res, err
 	}
 	if (opts.ForceResetAnchor || autoReset) && nextDetectedResetAt != "" {
-		if pool, ok := poolForWeeklyBucket(bucketID); ok {
-			if err := setPool30dResetTx(ctx, tx, carpoolID, pool, nextDetectedResetAt, nextResetReason, nowStr); err != nil {
+		if fiveH, ok := fiveHBucketForWeeklyBucket(bucketID); ok {
+			if err := cascade5hResetTx(ctx, tx, carpoolID, fiveH, nextDetectedResetAt, nextResetReason, nowStr); err != nil {
 				return res, err
 			}
 		}
@@ -4414,8 +4374,8 @@ func (s *ServerStore) SetQuotaSnapshotCycleResetContext(ctx context.Context, car
 	`, resetAnchorStr, reason, baselineRF, nowStr, carpoolID, bucketID); err != nil {
 		return nil, err
 	}
-	if pool, ok := poolForWeeklyBucket(bucketID); ok {
-		if err := setPool30dResetTx(ctx, tx, carpoolID, pool, resetAnchorStr, reason, nowStr); err != nil {
+	if fiveH, ok := fiveHBucketForWeeklyBucket(bucketID); ok {
+		if err := cascade5hResetTx(ctx, tx, carpoolID, fiveH, resetAnchorStr, reason, nowStr); err != nil {
 			return nil, err
 		}
 	}
@@ -4467,12 +4427,12 @@ func (s *ServerStore) ClearQuotaSnapshotCycleResetContext(ctx context.Context, c
 	`, nowStr, carpoolID, bucketID); err != nil {
 		return nil, err
 	}
-	if pool, ok := poolForWeeklyBucket(bucketID); ok && strings.TrimSpace(prevDetectedResetAt) != "" {
+	if fiveH, ok := fiveHBucketForWeeklyBucket(bucketID); ok && strings.TrimSpace(prevDetectedResetAt) != "" {
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE pool_settings
-			SET reset_30d_at='', reset_30d_reason='', updated_at=?
-			WHERE carpool_id=? AND pool=? AND reset_30d_at=?
-		`, nowStr, carpoolID, pool, strings.TrimSpace(prevDetectedResetAt)); err != nil {
+			UPDATE carpool_quota_snapshots
+			SET detected_reset_at='', reset_reason='', detected_reset_remaining_fraction=-1.0, updated_at=?
+			WHERE carpool_id=? AND bucket_id=? AND detected_reset_at=?
+		`, nowStr, carpoolID, fiveH, strings.TrimSpace(prevDetectedResetAt)); err != nil {
 			return nil, err
 		}
 	}

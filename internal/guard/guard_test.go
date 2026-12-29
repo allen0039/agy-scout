@@ -1246,14 +1246,18 @@ func TestOfficialResetAnchorZeroesCycleAndCalibratesOnlyPostReset(t *testing.T) 
 	if claude7d.CapSource != "reference" {
 		t.Fatalf("expected reference cap while <5%% used post-reset, got %s", claude7d.CapSource)
 	}
-	if math.Abs(claude30d.SpentUSD-10) > 0.01 {
-		t.Fatalf("expected 30d spend to follow weekly reset at $10, got %.2f", claude30d.SpentUSD)
+	if math.Abs(claude30d.SpentUSD-30) > 0.01 {
+		t.Fatalf("expected 30d spend preserved at $30 after weekly reset, got %.2f", claude30d.SpentUSD)
 	}
-	if claude30d.CycleResetAt == "" || claude30d.CycleResetReason != storage.QuotaResetReasonOfficialRefill {
-		t.Fatalf("expected 30d cycle reset fields synced from weekly refill, got %+v", claude30d)
+	if claude30d.CycleResetAt != "" {
+		t.Fatalf("expected 30d CycleResetAt empty on weekly refill, got %+v", claude30d)
 	}
 	if claude30d.HasOfficialSnapshot {
 		t.Fatalf("30d must not falsely claim HasOfficialSnapshot, got %+v", claude30d)
+	}
+	claude5h := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["5h"]
+	if math.Abs(claude5h.SpentUSD-10) > 0.01 || claude5h.CycleResetAt == "" || claude5h.CycleResetReason != storage.QuotaResetReasonOfficialRefill {
+		t.Fatalf("expected 5h fallback to follow 3p-weekly refill at $10, got %+v", claude5h)
 	}
 	// today 窗口不受周期锚点影响：按本地日界统计两笔事件的实际基线。
 	loc := DefaultLocation()
@@ -1877,18 +1881,18 @@ func TestDynamicCapacityEstimatorBlendingCouplingAndSnapshotBeforeReset(t *testi
 	}
 }
 
-func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *testing.T) {
+func Test30dLedgerWeeklyTo5hCascadeAndEarlyAlertSuppression(t *testing.T) {
 	store, err := storage.OpenServerStore(":memory:")
 	if err != nil {
 		t.Fatalf("OpenServerStore: %v", err)
 	}
 	defer store.Close()
 
-	cp, _, err := store.CreateCarpool("30d跟随重置与Early抑制", 4)
+	cp, _, err := store.CreateCarpool("30d纯账单与7d级联5h", 4)
 	if err != nil {
 		t.Fatalf("CreateCarpool: %v", err)
 	}
-	m, _, err := store.CreateMember(cp.ID, "follow30d@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	m, _, err := store.CreateMember(cp.ID, "ledger30d@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
 	if err != nil {
 		t.Fatalf("CreateMember: %v", err)
 	}
@@ -1908,13 +1912,13 @@ func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *te
 	now := time.Now().UTC().Truncate(time.Second)
 	reset := now.Add(5 * 24 * time.Hour)
 
-	// 1. Pre-reset spend $100 exceeds default member cap ($50 for 7d, $200 for 30d? add another $150 -> $250).
+	// 1. Pre-reset spend $250 exceeds default 30d ref cap ($200) and 7d cap ($50).
 	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
 		{SessionHash: "f30pre0000000001", StepIndex: 1, CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339), Model: "claude-test-100", OutputTokens: 2_500_000},
 	}, now); err != nil {
 		t.Fatalf("InsertUsageEvents pre: %v", err)
 	}
-	// Weekly official_refill resets both 7d and 30d to now-1h.
+	// Weekly official_refill (without any 5h snapshot row) cascades to 5h via guard fallback while keeping 30d intact.
 	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
 		BucketID: "3p-weekly", RemainingFraction: 0.25, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-90 * time.Minute).Format(time.RFC3339),
 	}, storage.QuotaSourceCLI, m.ID); err != nil {
@@ -1936,77 +1940,70 @@ func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *te
 		t.Fatalf("EvaluateCarpool 30d: %v", err)
 	}
 	p30 := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"]
-	if math.Abs(p30.SpentUSD) > 0.01 || p30.CycleResetAt == "" || p30.HasOfficialSnapshot {
-		t.Fatalf("expected 30d spend zeroed with CycleResetAt and HasOfficialSnapshot=false, got %+v", p30)
+	p5h := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["5h"]
+	if math.Abs(p30.SpentUSD-250) > 0.01 || p30.CycleResetAt != "" || p30.HasOfficialSnapshot {
+		t.Fatalf("expected 30d full spend $250 preserved without reset, got %+v", p30)
+	}
+	if math.Abs(p5h.SpentUSD) > 0.01 || p5h.CycleResetAt == "" || p5h.HasOfficialSnapshot {
+		t.Fatalf("expected 5h fallback zeroed on weekly refill without fake snapshot, got %+v", p5h)
+	}
+	for _, q := range rep.Members[0].Quotas {
+		if q.WindowKey == "30d" && q.Status != "ok" {
+			t.Fatalf("30d member quota status must always be ok, got %+v", q)
+		}
 	}
 	if _, err := eng.CheckAndAlert(cp.ID); err != nil {
 		t.Fatalf("CheckAndAlert after reset: %v", err)
 	}
 	for _, a := range disp.teamAlerts {
 		if containsSubstr(a.RuleKey, "member_window_quota:") && containsSubstr(a.RuleKey, ":30d:") {
-			t.Fatalf("must not emit 30d quota alert for pre-reset spend, got %+v", a)
+			t.Fatalf("must never emit 30d quota alert, got %+v", a)
 		}
 	}
 
-	// 2. 5h reset does NOT zero 30d spend (on gemini pool).
+	// 2. When a 5h snapshot row exists, weekly refill cascades at storage level and zeroes 5h.
 	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
 		{SessionHash: "f30gem0000000001", StepIndex: 1, CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339), Model: "gemini-4-carbon", OutputTokens: 1_000_000},
 	}, now); err != nil {
 		t.Fatalf("InsertUsageEvents gemini: %v", err)
 	}
 	_ = store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
-		BucketID: "gemini-5h", RemainingFraction: 0.25, ResetTime: now.Add(3 * time.Hour).Format(time.RFC3339), ObservedAt: now.Add(-90 * time.Minute).Format(time.RFC3339),
+		BucketID: "gemini-5h", RemainingFraction: 0.85, ResetTime: now.Add(3 * time.Hour).Format(time.RFC3339), ObservedAt: now.Add(-90 * time.Minute).Format(time.RFC3339),
 	}, storage.QuotaSourceCLI, m.ID)
-	res5h, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
-		BucketID: "gemini-5h", RemainingFraction: 0.99, ResetTime: now.Add(3 * time.Hour).Format(time.RFC3339), ObservedAt: now.Add(-60 * time.Minute).Format(time.RFC3339),
+	_ = store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.25, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-90 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID)
+	_, err = store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.99, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-60 * time.Minute).Format(time.RFC3339),
 	}, storage.QuotaSourceCLI, m.ID, storage.QuotaSnapshotUpsertOptions{})
-	if err != nil || !res5h.AutoResetTriggered {
-		t.Fatalf("expected gemini-5h refill, res=%+v err=%v", res5h, err)
+	if err != nil {
+		t.Fatalf("gemini-weekly refill: %v", err)
 	}
 	repGem, _ := eng.EvaluateCarpool(cp.ID, "30d")
 	gem30 := repGem.AllPoolSummaries[pricing.PoolGemini]["30d"]
+	gem5h := repGem.AllPoolSummaries[pricing.PoolGemini]["5h"]
 	if math.Abs(gem30.SpentUSD-60) > 0.01 || gem30.CycleResetAt != "" {
-		t.Fatalf("5h refill must not reset gemini 30d spend ($60), got %+v", gem30)
+		t.Fatalf("weekly refill must not reset gemini 30d spend ($60), got %+v", gem30)
+	}
+	if math.Abs(gem5h.SpentUSD) > 0.01 || gem5h.CycleResetAt == "" {
+		t.Fatalf("weekly refill must cascade to existing gemini-5h row, got %+v", gem5h)
 	}
 
-	// 3. Natural 7d rollover clears 7d anchor while 30d retains anchor and excludes pre-reset spend; after 31 days 30d drops anchor.
-	cpRoll, _, _ := store.CreateCarpool("自然轮转30d测试", 4)
-	mRoll, _, _ := store.CreateMember(cpRoll.ID, "roll30d@example.com", "Bob", "", "", storage.RoleMember, 1, -1, -1)
-	_, _ = store.UpsertPricing(cpRoll.ID, pricing.ModelPrice{
-		ModelPattern: "claude-roll-100", MatchType: "exact", Pool: pricing.PoolClaudeGPT, OutputPrice: 100, Enabled: true,
-	})
-	_, _ = store.InsertUsageEvents(cpRoll.ID, mRoll.ID, []scanner.UsageRecord{
-		{SessionHash: "roll30pre0000001", StepIndex: 1, CreatedAt: now.Add(-3 * time.Hour).Format(time.RFC3339), Model: "claude-roll-100", OutputTokens: 500_000},
-		{SessionHash: "roll30post000001", StepIndex: 1, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339), Model: "claude-roll-100", OutputTokens: 200_000},
-	}, now)
-	oldReset := now.Add(-10 * time.Minute)
-	_ = store.UpsertQuotaSnapshotContext(context.Background(), cpRoll.ID, scanner.OfficialQuotaRecord{
-		BucketID: "3p-weekly", RemainingFraction: 0.40, ResetTime: oldReset.Format(time.RFC3339), ObservedAt: now.Add(-2 * time.Hour).Format(time.RFC3339),
-	}, storage.QuotaSourceCLI, mRoll.ID)
-	if _, err := store.SetQuotaSnapshotCycleResetContext(context.Background(), cpRoll.ID, "3p-weekly", now.Add(-90*time.Minute), storage.QuotaResetReasonManual); err != nil {
-		t.Fatalf("SetQuotaSnapshotCycleResetContext roll: %v", err)
+	// 3. Manual SetPool30dCycleResetContext truncates 30d spend and expires after 30 days.
+	if _, err := store.SetPool30dCycleResetContext(context.Background(), cp.ID, pricing.PoolGemini, now.Add(-10*time.Minute), storage.QuotaResetReasonManual); err != nil {
+		t.Fatalf("SetPool30dCycleResetContext: %v", err)
 	}
-	_ = store.UpsertQuotaSnapshotContext(context.Background(), cpRoll.ID, scanner.OfficialQuotaRecord{
-		BucketID: "3p-weekly", RemainingFraction: 0.99, ResetTime: oldReset.Add(7 * 24 * time.Hour).Format(time.RFC3339), ObservedAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
-	}, storage.QuotaSourceCLI, mRoll.ID)
-
-	engRoll := New(store, DefaultLocation(), nil)
-	engRoll.SetNowFunc(func() time.Time { return now })
-	repRoll, _ := engRoll.EvaluateCarpool(cpRoll.ID, "30d")
-	if repRoll.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"].CycleResetAt != "" {
-		t.Fatalf("expected 7d CycleResetAt cleared on rollover, got %+v", repRoll.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"])
+	repMan, _ := eng.EvaluateCarpool(cp.ID, "30d")
+	if m30 := repMan.AllPoolSummaries[pricing.PoolGemini]["30d"]; m30.CycleResetAt == "" || math.Abs(m30.SpentUSD) > 0.01 {
+		t.Fatalf("expected manual 30d reset to zero gemini 30d spend, got %+v", m30)
 	}
-	r30 := repRoll.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"]
-	if r30.CycleResetAt == "" || math.Abs(r30.SpentUSD-20) > 0.01 {
-		t.Fatalf("expected 30d to retain anchor and post-reset spend $20, got %+v", r30)
-	}
-	engRoll.SetNowFunc(func() time.Time { return now.Add(31 * 24 * time.Hour) })
-	repExpired, _ := engRoll.EvaluateCarpool(cpRoll.ID, "30d")
-	if repExpired.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"].CycleResetAt != "" {
-		t.Fatalf("expected 30d anchor expired after 31d, got %+v", repExpired.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"])
+	eng.SetNowFunc(func() time.Time { return now.Add(31 * 24 * time.Hour) })
+	repExp, _ := eng.EvaluateCarpool(cp.ID, "30d")
+	if repExp.AllPoolSummaries[pricing.PoolGemini]["30d"].CycleResetAt != "" {
+		t.Fatalf("expected manual 30d anchor expired after 31d, got %+v", repExp.AllPoolSummaries[pricing.PoolGemini]["30d"])
 	}
 
-	// 4. Cold-start early confidence (1%-5%) suppresses member_window_quota alerts; >=5% calibrated fires normally.
+	// 4. Cold-start early confidence (1%-5%) suppresses 7d alerts; >=5% calibrated fires 7d critical alert while NEVER emitting 30d alert.
 	cpEarly, _, _ := store.CreateCarpool("Early告警抑制车队", 4)
 	mEarly, _, _ := store.CreateMember(cpEarly.ID, "early@example.com", "Eve", "", "", storage.RoleMember, 1, -1, -1)
 	if _, err := store.UpdateTelegramConfig(cpEarly.ID, storage.TelegramConfig{
@@ -2036,11 +2033,8 @@ func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *te
 	engEarly := New(store, DefaultLocation(), dispEarly)
 	engEarly.SetNowFunc(func() time.Time { return now })
 	repEarly, _ := engEarly.EvaluateCarpool(cpEarly.ID, "7d")
-	if repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"].CapConfidence != "early" ||
-		repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"].CapConfidence != "early" {
-		t.Fatalf("expected early confidence on 7d/30d, got 7d=%+v 30d=%+v",
-			repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"],
-			repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"])
+	if repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"].CapConfidence != "early" {
+		t.Fatalf("expected early confidence on 7d, got %+v", repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"])
 	}
 	if _, err := engEarly.CheckAndAlert(cpEarly.ID); err != nil {
 		t.Fatalf("CheckAndAlert early: %v", err)
@@ -2052,7 +2046,7 @@ func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *te
 		}
 	}
 
-	// Cross 5% threshold -> live calibrated cap ($60 / 0.06 = $1000) -> alerts fire normally.
+	// Cross 5% threshold -> live calibrated cap ($60 / 0.06 = $1000) -> 7d alert fires, 30d alert NEVER fires.
 	_, _ = store.InsertUsageEvents(cpEarly.ID, mEarly.ID, []scanner.UsageRecord{
 		{SessionHash: "early00000000002", StepIndex: 1, CreatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339), Model: "claude-early-100", OutputTokens: 280_000}, // +$28 = $60
 	}, now)
@@ -2063,17 +2057,16 @@ func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *te
 		t.Fatalf("CheckAndAlert calibrated: %v", err)
 	}
 	want7dKey := fmt.Sprintf("member_window_quota:%d:claude_gpt:7d:critical", mEarly.ID)
-	want30dKey := fmt.Sprintf("member_window_quota:%d:claude_gpt:30d:critical", mEarly.ID)
-	saw7d, saw30d := false, false
+	saw7d := false
 	for _, a := range dispEarly.teamAlerts {
 		if a.RuleKey == want7dKey {
 			saw7d = true
 		}
-		if a.RuleKey == want30dKey {
-			saw30d = true
+		if containsSubstr(a.RuleKey, "member_window_quota:") && containsSubstr(a.RuleKey, ":30d:") {
+			t.Fatalf("must never emit 30d quota alert even after calibration, got %+v", a)
 		}
 	}
-	if !saw7d || !saw30d {
-		t.Fatalf("expected calibrated alerts %s and %s, got %+v", want7dKey, want30dKey, dispEarly.teamAlerts)
+	if !saw7d {
+		t.Fatalf("expected calibrated 7d alert %s, got %+v", want7dKey, dispEarly.teamAlerts)
 	}
 }

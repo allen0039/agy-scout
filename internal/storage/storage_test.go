@@ -2288,7 +2288,7 @@ VALUES(1, '3p-5h', 0.95, '` + nowStr + `', '` + nowStr + `', '` + fiveHAnchor + 
 PRAGMA user_version = 10;
 `
 
-	// 1. Clean v10 -> v11 upgrade backfills gemini-weekly only and ignores 5h buckets.
+	// 1. Clean v10 -> v11 upgrade adds empty reset_30d_* columns and does NOT auto-backfill from gemini-weekly.
 	cleanPath := filepath.Join(dir, "legacy_v10_clean.db")
 	rawClean, err := sql.Open("sqlite", cleanPath)
 	if err != nil {
@@ -2312,19 +2312,10 @@ PRAGMA user_version = 10;
 	if err != nil || len(psList) != 2 {
 		t.Fatalf("expected 2 pool_settings after v10->v11, got %+v err=%v", psList, err)
 	}
-	var gotGem, gotCla PoolSetting
 	for _, ps := range psList {
-		if ps.Pool == pricing.PoolGemini {
-			gotGem = ps
-		} else if ps.Pool == pricing.PoolClaudeGPT {
-			gotCla = ps
+		if ps.Reset30dAt != "" || ps.Reset30dReason != "" {
+			t.Fatalf("v10->v11 must not auto-backfill reset_30d_* from weekly snapshots, got %+v", ps)
 		}
-	}
-	if gotGem.Reset30dAt != gemAnchor || gotGem.Reset30dReason != QuotaResetReasonOfficialRefill {
-		t.Fatalf("expected gemini 30d backfilled from gemini-weekly, got %+v", gotGem)
-	}
-	if gotCla.Reset30dAt != "" || gotCla.Reset30dReason != "" {
-		t.Fatalf("expected claude_gpt 30d unaffected by 3p-5h, got %+v", gotCla)
 	}
 	if err := stClean.migrateV10ToV11(); err != nil {
 		t.Fatalf("idempotent migrateV10ToV11 failed: %v", err)
@@ -2373,13 +2364,13 @@ PRAGMA user_version = 10;
 		t.Fatalf("reset_30d_* columns must NOT exist after dirty v10 rollback, got %+v", dCols)
 	}
 
-	// 3. Full 30d reset sync lifecycle.
+	// 3. Weekly -> 5h cascade lifecycle & independent manual 30d reset.
 	st, err := OpenServerStore(":memory:")
 	if err != nil {
 		t.Fatalf("OpenServerStore memory: %v", err)
 	}
 	defer st.Close()
-	cp, _, err := st.CreateCarpool("30d同步重置车队", 4)
+	cp, _, err := st.CreateCarpool("7d级联5h与独立30d", 4)
 	if err != nil {
 		t.Fatalf("CreateCarpool: %v", err)
 	}
@@ -2397,20 +2388,57 @@ PRAGMA user_version = 10;
 		t.Fatalf("pool %s not found", pool)
 		return PoolSetting{}
 	}
+	getSnap := func(bucket string) *QuotaSnapshot {
+		t.Helper()
+		rows, lErr := st.ListQuotaSnapshots(cp.ID)
+		if lErr != nil {
+			t.Fatalf("ListQuotaSnapshots: %v", lErr)
+		}
+		for i := range rows {
+			if rows[i].BucketID == bucket {
+				return &rows[i]
+			}
+		}
+		return nil
+	}
 
 	reset := now.Add(5 * 24 * time.Hour)
-	// Weekly official_refill sets Reset30dAt.
+	// Seed both gemini-weekly and gemini-5h snapshots.
 	upsertQuotaForEdgeCase(t, st, cp.ID, "gemini-weekly", 0.30, reset, now.Add(-30*time.Minute), QuotaSourceCLI)
+	upsertQuotaForEdgeCase(t, st, cp.ID, "gemini-5h", 0.90, now.Add(3*time.Hour), now.Add(-30*time.Minute), QuotaSourceCLI)
+
+	// Weekly official_refill cascades to gemini-5h and leaves gemini 30d untouched.
 	resGem := upsertQuotaForEdgeCase(t, st, cp.ID, "gemini-weekly", 0.99, reset, now.Add(-20*time.Minute), QuotaSourceCLI)
 	if !resGem.AutoResetTriggered || resGem.DetectedResetAt == "" {
 		t.Fatalf("expected gemini-weekly refill, got %+v", resGem)
 	}
-	gemPS := getPS(pricing.PoolGemini)
-	if gemPS.Reset30dAt != resGem.DetectedResetAt || gemPS.Reset30dReason != QuotaResetReasonOfficialRefill {
-		t.Fatalf("expected gemini Reset30dAt synced to weekly refill, got %+v", gemPS)
+	if gemPS := getPS(pricing.PoolGemini); gemPS.Reset30dAt != "" || gemPS.Reset30dReason != "" {
+		t.Fatalf("weekly refill must not touch 30d reset, got %+v", gemPS)
+	}
+	g5h := getSnap("gemini-5h")
+	if g5h == nil || g5h.DetectedResetAt != resGem.DetectedResetAt || g5h.ResetReason != QuotaResetReasonOfficialRefill ||
+		math.Abs(g5h.DetectedResetRemainingFraction-0.90) > 1e-9 || g5h.PrevRemainingFraction != -1.0 || g5h.PrevObservedAt != "" {
+		t.Fatalf("expected gemini-5h cascaded from gemini-weekly refill, got %+v", g5h)
 	}
 
-	// ForceResetAnchor on weekly bucket updates Reset30dAt.
+	// Same-batch ingest order 1: weekly arrives before 5h (5h jump 0.90->0.98 < 15pt, within 2m) -> baseline lifts to 0.98.
+	upsertQuotaForEdgeCase(t, st, cp.ID, "gemini-5h", 0.98, now.Add(3*time.Hour), now.Add(-19*time.Minute), QuotaSourceCLI)
+	g5h = getSnap("gemini-5h")
+	if g5h == nil || math.Abs(g5h.DetectedResetRemainingFraction-0.98) > 1e-9 || g5h.DetectedResetAt != resGem.DetectedResetAt {
+		t.Fatalf("expected same-batch 5h snapshot after weekly cascade to lift baseline to 0.98, got %+v", g5h)
+	}
+
+	// Same-batch ingest order 2: 5h arrives before weekly -> cascade picks up 0.98 immediately.
+	upsertQuotaForEdgeCase(t, st, cp.ID, "3p-5h", 0.90, now.Add(3*time.Hour), now.Add(-30*time.Minute), QuotaSourceCLI)
+	upsertQuotaForEdgeCase(t, st, cp.ID, "3p-weekly", 0.30, reset, now.Add(-30*time.Minute), QuotaSourceCLI)
+	upsertQuotaForEdgeCase(t, st, cp.ID, "3p-5h", 0.98, now.Add(3*time.Hour), now.Add(-20*time.Minute), QuotaSourceCLI)
+	res3p := upsertQuotaForEdgeCase(t, st, cp.ID, "3p-weekly", 0.99, reset, now.Add(-20*time.Minute), QuotaSourceCLI)
+	c5h := getSnap("3p-5h")
+	if c5h == nil || c5h.DetectedResetAt != res3p.DetectedResetAt || math.Abs(c5h.DetectedResetRemainingFraction-0.98) > 1e-9 {
+		t.Fatalf("expected 5h-before-weekly order to capture baseline 0.98, got %+v", c5h)
+	}
+
+	// ForceResetAnchor on weekly cascades to 5h and leaves 30d untouched.
 	forceObs := now.Add(-15 * time.Minute).Format(time.RFC3339)
 	resForce, err := st.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
 		BucketID: "gemini-weekly", RemainingFraction: 0.97, ResetTime: reset.Format(time.RFC3339), ObservedAt: forceObs,
@@ -2418,93 +2446,82 @@ PRAGMA user_version = 10;
 	if err != nil {
 		t.Fatalf("ForceResetAnchor: %v", err)
 	}
-	gemPS = getPS(pricing.PoolGemini)
-	if gemPS.Reset30dAt != resForce.DetectedResetAt || gemPS.Reset30dReason != QuotaResetReasonManual {
-		t.Fatalf("expected gemini Reset30dAt updated by ForceResetAnchor, got %+v", gemPS)
+	if gemPS := getPS(pricing.PoolGemini); gemPS.Reset30dAt != "" {
+		t.Fatalf("ForceResetAnchor on weekly must not touch 30d, got %+v", gemPS)
+	}
+	g5h = getSnap("gemini-5h")
+	if g5h == nil || g5h.DetectedResetAt != resForce.DetectedResetAt || g5h.ResetReason != QuotaResetReasonManual {
+		t.Fatalf("expected gemini-5h cascaded from ForceResetAnchor, got %+v", g5h)
 	}
 
-	// 5h refill does NOT set claude_gpt Reset30dAt.
-	upsertQuotaForEdgeCase(t, st, cp.ID, "3p-5h", 0.20, now.Add(3*time.Hour), now.Add(-20*time.Minute), QuotaSourceCLI)
-	res5h := upsertQuotaForEdgeCase(t, st, cp.ID, "3p-5h", 0.99, now.Add(3*time.Hour), now.Add(-10*time.Minute), QuotaSourceCLI)
-	if !res5h.AutoResetTriggered {
-		t.Fatalf("expected 3p-5h refill, got %+v", res5h)
-	}
-	if claPS := getPS(pricing.PoolClaudeGPT); claPS.Reset30dAt != "" {
-		t.Fatalf("5h refill must not modify 30d reset, got %+v", claPS)
-	}
-
-	// UpsertPoolSetting and ClearPoolCalibratedCap preserve Reset30dAt.
-	if err := st.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "c1", 2000, 0.20); err != nil {
-		t.Fatalf("RecordCalibratedPoolCap: %v", err)
-	}
-	if _, err := st.UpsertPoolSetting(cp.ID, PoolSetting{Pool: pricing.PoolGemini, Cap5hUSD: 700, Cap7dUSD: 2800, Cap30dUSD: 11200}); err != nil {
-		t.Fatalf("UpsertPoolSetting: %v", err)
-	}
-	if got := getPS(pricing.PoolGemini); got.Reset30dAt != resForce.DetectedResetAt || got.Reset30dReason != QuotaResetReasonManual {
-		t.Fatalf("UpsertPoolSetting must preserve Reset30dAt, got %+v", got)
-	}
-	if _, err := st.ClearPoolCalibratedCap(cp.ID, pricing.PoolGemini); err != nil {
-		t.Fatalf("ClearPoolCalibratedCap: %v", err)
-	}
-	if got := getPS(pricing.PoolGemini); got.Reset30dAt != resForce.DetectedResetAt || got.Reset30dReason != QuotaResetReasonManual {
-		t.Fatalf("ClearPoolCalibratedCap must preserve Reset30dAt, got %+v", got)
-	}
-
-	// Natural weekly trueRollover clears 7d anchor while preserving Reset30dAt.
-	cpRoll, _, err := st.CreateCarpool("自然轮转保留30d", 4)
+	// Weekly reset does NOT fabricate a 5h snapshot row if none exists.
+	cpNo5h, _, err := st.CreateCarpool("无5h快照级联", 4)
 	if err != nil {
-		t.Fatalf("CreateCarpool roll: %v", err)
+		t.Fatalf("CreateCarpool no5h: %v", err)
 	}
-	oldReset := now.Add(-1 * time.Hour)
-	upsertQuotaForEdgeCase(t, st, cpRoll.ID, "gemini-weekly", 0.50, oldReset, now.Add(-3*time.Hour), QuotaSourceCLI)
-	anchorTime := now.Add(-2 * time.Hour)
-	if _, err := st.SetQuotaSnapshotCycleResetContext(context.Background(), cpRoll.ID, "gemini-weekly", anchorTime, QuotaResetReasonManual); err != nil {
-		t.Fatalf("SetQuotaSnapshotCycleResetContext roll: %v", err)
+	upsertQuotaForEdgeCase(t, st, cpNo5h.ID, "gemini-weekly", 0.40, reset, now.Add(-20*time.Minute), QuotaSourceCLI)
+	if _, err := st.SetQuotaSnapshotCycleResetContext(context.Background(), cpNo5h.ID, "gemini-weekly", now.Add(-10*time.Minute), QuotaResetReasonManual); err != nil {
+		t.Fatalf("SetQuotaSnapshotCycleResetContext no5h: %v", err)
 	}
-	resRoll := upsertQuotaForEdgeCase(t, st, cpRoll.ID, "gemini-weekly", 0.99, oldReset.Add(7*24*time.Hour), now, QuotaSourceCLI)
-	if resRoll.AutoResetTriggered || resRoll.DetectedResetAt != "" {
-		t.Fatalf("expected 7d anchor cleared on natural rollover, got %+v", resRoll)
-	}
-	rollRows, _ := st.ListPoolSettings(cpRoll.ID)
-	var rollGem PoolSetting
-	for _, r := range rollRows {
-		if r.Pool == pricing.PoolGemini {
-			rollGem = r
-		}
-	}
-	if rollGem.Reset30dAt != anchorTime.Format(time.RFC3339Nano) || rollGem.Reset30dReason != QuotaResetReasonManual {
-		t.Fatalf("natural 7d rollover must preserve Reset30dAt, got %+v", rollGem)
+	no5hSnaps, _ := st.ListQuotaSnapshots(cpNo5h.ID)
+	if len(no5hSnaps) != 1 || no5hSnaps[0].BucketID != "gemini-weekly" {
+		t.Fatalf("weekly reset must not fabricate 5h snapshot row, got %+v", no5hSnaps)
 	}
 
-	// SetQuotaSnapshotCycleResetContext("3p-weekly") and ClearQuotaSnapshotCycleResetContext("3p-weekly") sync & undo together.
-	upsertQuotaForEdgeCase(t, st, cp.ID, "3p-weekly", 0.60, reset, now.Add(-20*time.Minute), QuotaSourceCLI)
+	// SetQuotaSnapshotCycleResetContext("3p-weekly") and ClearQuotaSnapshotCycleResetContext("3p-weekly") sync & undo 3p-5h.
 	t7d := now.Add(-10 * time.Minute)
 	if _, err := st.SetQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly", t7d, QuotaResetReasonManual); err != nil {
 		t.Fatalf("SetQuotaSnapshotCycleResetContext 3p-weekly: %v", err)
 	}
-	if got := getPS(pricing.PoolClaudeGPT); got.Reset30dAt != t7d.Format(time.RFC3339Nano) {
-		t.Fatalf("expected 30d synced to 3p-weekly reset, got %+v", got)
+	if c5h = getSnap("3p-5h"); c5h == nil || c5h.DetectedResetAt != t7d.Format(time.RFC3339Nano) {
+		t.Fatalf("expected 3p-5h synced to 3p-weekly reset, got %+v", c5h)
 	}
 	if _, err := st.ClearQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly"); err != nil {
 		t.Fatalf("ClearQuotaSnapshotCycleResetContext 3p-weekly: %v", err)
 	}
-	if got := getPS(pricing.PoolClaudeGPT); got.Reset30dAt != "" || got.Reset30dReason != "" {
-		t.Fatalf("expected clearing 3p-weekly to clear matching 30d anchor, got %+v", got)
+	if c5h = getSnap("3p-5h"); c5h == nil || c5h.DetectedResetAt != "" || c5h.ResetReason != "" {
+		t.Fatalf("expected clearing 3p-weekly to clear matching 3p-5h anchor, got %+v", c5h)
 	}
 
-	// Independent newer SetPool30dCycleResetContext is NOT clobbered when undoing older 7d anchor, and clears via ClearPool30dCycleResetContext.
+	// Newer independent 3p-5h reset is NOT clobbered when undoing older 3p-weekly anchor.
 	if _, err := st.SetQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly", t7d, QuotaResetReasonManual); err != nil {
 		t.Fatalf("SetQuotaSnapshotCycleResetContext 3p-weekly again: %v", err)
 	}
+	t5h := now.Add(-5 * time.Minute)
+	if _, err := st.SetQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-5h", t5h, QuotaResetReasonManual); err != nil {
+		t.Fatalf("SetQuotaSnapshotCycleResetContext 3p-5h: %v", err)
+	}
+	if _, err := st.ClearQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly"); err != nil {
+		t.Fatalf("ClearQuotaSnapshotCycleResetContext after independent 5h: %v", err)
+	}
+	if c5h = getSnap("3p-5h"); c5h == nil || c5h.DetectedResetAt != t5h.Format(time.RFC3339Nano) {
+		t.Fatalf("undoing older 7d anchor must not clobber newer independent 5h reset, got %+v", c5h)
+	}
+
+	// 5h reset does NOT touch 7d or 30d.
+	if claPS := getPS(pricing.PoolClaudeGPT); claPS.Reset30dAt != "" {
+		t.Fatalf("5h reset must not modify 30d reset, got %+v", claPS)
+	}
+	if w3p := getSnap("3p-weekly"); w3p == nil || w3p.DetectedResetAt != "" {
+		t.Fatalf("5h reset must not modify 3p-weekly anchor, got %+v", w3p)
+	}
+
+	// Manual SetPool30dCycleResetContext survives UpsertPoolSetting and ClearPoolCalibratedCap, clears via ClearPool30dCycleResetContext.
 	t30d := now.Add(-5 * time.Minute)
 	if _, err := st.SetPool30dCycleResetContext(context.Background(), cp.ID, pricing.PoolClaudeGPT, t30d, QuotaResetReasonManual); err != nil {
 		t.Fatalf("SetPool30dCycleResetContext: %v", err)
 	}
-	if _, err := st.ClearQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly"); err != nil {
-		t.Fatalf("ClearQuotaSnapshotCycleResetContext after independent 30d: %v", err)
+	if _, err := st.UpsertPoolSetting(cp.ID, PoolSetting{Pool: pricing.PoolClaudeGPT, Cap5hUSD: 30, Cap7dUSD: 60, Cap30dUSD: 240}); err != nil {
+		t.Fatalf("UpsertPoolSetting: %v", err)
 	}
 	if got := getPS(pricing.PoolClaudeGPT); got.Reset30dAt != t30d.Format(time.RFC3339Nano) {
-		t.Fatalf("undoing older 7d anchor must not clobber newer independent 30d reset, got %+v", got)
+		t.Fatalf("UpsertPoolSetting must preserve manual Reset30dAt, got %+v", got)
+	}
+	if _, err := st.ClearPoolCalibratedCap(cp.ID, pricing.PoolClaudeGPT); err != nil {
+		t.Fatalf("ClearPoolCalibratedCap: %v", err)
+	}
+	if got := getPS(pricing.PoolClaudeGPT); got.Reset30dAt != t30d.Format(time.RFC3339Nano) {
+		t.Fatalf("ClearPoolCalibratedCap must preserve manual Reset30dAt, got %+v", got)
 	}
 	cleared30d, err := st.ClearPool30dCycleResetContext(context.Background(), cp.ID, pricing.PoolClaudeGPT)
 	if err != nil {

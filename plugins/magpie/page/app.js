@@ -1193,7 +1193,25 @@
     </div>`;
   }
 
-  function renderMemberCard(m, displayMode = state.displayMode, poolOverride = state.pool, _windowOverride = state.window) {
+  function mcDetailLedgerRow(spentUsd, memberTotalUsd, poolKey) {
+    const spent = Math.max(0, safeNum(spentUsd));
+    const share = memberTotalUsd > 0 ? Math.min(100, Math.max(0, (spent / memberTotalUsd) * 100)) : 0;
+    const idleMuted = spent <= 0.001;
+    const tone = idleMuted ? 'muted' : poolKey === 'claude_gpt' ? 'claude' : 'gemini';
+    const fillCls = poolKey === 'claude_gpt' ? 'fill-claude' : 'fill-gemini';
+    const poolName = poolKey === 'claude_gpt' ? 'Claude' : 'Gemini';
+    const letter = poolKey === 'claude_gpt' ? 'C' : 'G';
+    const title = `${poolName} 30d 累计 ${fmtUSD(spent)}（占本人 ${fmtPct(share)}）`;
+    return `<div class="mc-hrow" title="${escapeHTML(title)}">
+      <span class="mc-hrow-label">${escapeHTML(`${letter} 累计`)}</span>
+      <div class="progress-track"><div class="progress-fill ${fillCls}" style="width:${share}%"></div></div>
+      <span class="mc-hrow-val num"><span class="mc-hrow-pct mc-tone-${tone}">${escapeHTML(fmtPct(share))}</span><span class="mc-hrow-cap">${escapeHTML(fmtUSD(spent))}</span></span>
+    </div>`;
+  }
+
+  function renderMemberCard(m, displayMode = state.displayMode, poolOverride = state.pool, windowOverride = state.window) {
+    const activeWin = windowOverride ?? state.window;
+    const isLedger30d = activeWin === '30d';
     const dm = resolveMemberDisplayMetrics(m, displayMode);
     const activePool = poolOverride ?? state.pool;
     const dualPools =
@@ -1223,19 +1241,23 @@
 
     let cardTone = 'is-ok';
     const over = Boolean(
-      (gDm && gDm.status === 'over') ||
-      (cDm && cDm.status === 'over') ||
-      (!dualPools && dm.status === 'over') ||
-      m.quota_status === 'critical' ||
-      m.quota_status === 'over' ||
-      rulesAll.some((r) => r.status === 'critical')
+      rulesAll.some((r) => r.status === 'critical') ||
+      (!isLedger30d && (
+        (gDm && gDm.status === 'over') ||
+        (cDm && cDm.status === 'over') ||
+        (!dualPools && dm.status === 'over') ||
+        m.quota_status === 'critical' ||
+        m.quota_status === 'over'
+      ))
     );
     const warn = Boolean(
-      (gDm && gDm.status === 'warn') ||
-      (cDm && cDm.status === 'warn') ||
-      (!dualPools && dm.status === 'warn') ||
-      m.quota_status === 'warn' ||
-      rulesAll.some((r) => r.status === 'warn')
+      rulesAll.some((r) => r.status === 'warn') ||
+      (!isLedger30d && (
+        (gDm && gDm.status === 'warn') ||
+        (cDm && cDm.status === 'warn') ||
+        (!dualPools && dm.status === 'warn') ||
+        m.quota_status === 'warn'
+      ))
     );
     if (over) cardTone = 'is-danger';
     else if (warn) cardTone = 'is-warn';
@@ -1275,7 +1297,13 @@
     const selfBadge = m.is_self ? '<span class="badge badge-ok">我</span>' : '';
 
     const rows = [];
-    if (dualPools) {
+    if (isLedger30d) {
+      if (dualPools) {
+        const mTotal = Math.max(0, safeNum(dualPools.gemini.spent_usd)) + Math.max(0, safeNum(dualPools.claude_gpt.spent_usd));
+        rows.push(mcDetailLedgerRow(dualPools.gemini.spent_usd, mTotal, 'gemini'));
+        rows.push(mcDetailLedgerRow(dualPools.claude_gpt.spent_usd, mTotal, 'claude_gpt'));
+      }
+    } else if (dualPools) {
       rows.push(mcDetailRow(gDm, 'gemini'));
       rows.push(mcDetailRow(cDm, 'claude_gpt'));
     } else if (singlePd) {
@@ -1295,11 +1323,13 @@
     }
     rows.push(mcDetailShareRow(m.team_share_pct, hasBench, benchPct));
 
-    const capSummary = dualPools
-      ? `<div class="member-cap num" title="${escapeHTML(`Gemini ${gDm.capNote}均摊 ${fmtUSD(dualPools.gemini.cap_usd)} · Claude ${cDm.capNote}均摊 ${fmtUSD(dualPools.claude_gpt.cap_usd)}`)}">G ${gDm.hasDynamicCap ? `${gDm.capTag}≈` : '参'}${fmtUSD(dualPools.gemini.cap_usd)} · C ${cDm.hasDynamicCap ? `${cDm.capTag}≈` : '参'}${fmtUSD(dualPools.claude_gpt.cap_usd)}</div>`
-      : dm.hasDynamicCap
-        ? `<div class="member-cap num" title="${escapeHTML(dm.isCalibrated ? '按官方实时校准反推满池均摊' : '按用量与历史基线推算满池均摊')}">${escapeHTML(dm.capTag)}均摊 ≈ ${fmtUSD(dm.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(dm.referenceCapUsd)}</div>`
-        : `<div class="member-cap num">参考均摊 ${fmtUSD(dm.effectiveCapUsd)}</div>`;
+    const capSummary = isLedger30d
+      ? `<div class="member-cap num">30d 账单 · 占全队 ${fmtPct(m.team_share_pct)}</div>`
+      : dualPools
+        ? `<div class="member-cap num" title="${escapeHTML(`Gemini ${gDm.capNote}均摊 ${fmtUSD(dualPools.gemini.cap_usd)} · Claude ${cDm.capNote}均摊 ${fmtUSD(dualPools.claude_gpt.cap_usd)}`)}">G ${gDm.hasDynamicCap ? `${gDm.capTag}≈` : '参'}${fmtUSD(dualPools.gemini.cap_usd)} · C ${cDm.hasDynamicCap ? `${cDm.capTag}≈` : '参'}${fmtUSD(dualPools.claude_gpt.cap_usd)}</div>`
+        : dm.hasDynamicCap
+          ? `<div class="member-cap num" title="${escapeHTML(dm.isCalibrated ? '按官方实时校准反推满池均摊' : '按用量与历史基线推算满池均摊')}">${escapeHTML(dm.capTag)}均摊 ≈ ${fmtUSD(dm.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(dm.referenceCapUsd)}</div>`
+          : `<div class="member-cap num">参考均摊 ${fmtUSD(dm.effectiveCapUsd)}</div>`;
 
     return `
     <article id="member-card-${escapeHTML(memberKey)}" data-member-card-id="${escapeHTML(memberKey)}" class="card member-card mc-detail ${cardTone}${m.is_self ? ' is-self' : ''}">
@@ -1387,6 +1417,10 @@
     const cycleResetTxt = cycleResetShort
       ? ` · 已于 ${cycleResetShort} ${p.cycle_reset_reason === 'official_refill' ? '跟随重置' : '手动归零'}`
       : '';
+    const is30d = p.window === '30d' || p.window_key === '30d';
+    if (is30d && !hasOfficial) {
+      return `30d 累计 ${fmtUSD(p.cost_usd)} · 纯账单记录（不触发 Bot 告警）${cycleResetTxt}`;
+    }
     const srcTxt = hasOfficial ? (p.quota_source === 'manual_official' ? ' · 手填' : ' · CLI') : '';
     let resetTxt = '';
     if (hasOfficial && p.official_reset_at) {
@@ -1468,17 +1502,20 @@
       cPool.cap_source === 'estimated';
     const anyTodayDynamic = state.window === 'today' && !anyOfficial && anyDynamic;
     const anyCalibrated = gPool.cap_source === 'calibrated' || cPool.cap_source === 'calibrated';
+    const isLedger30d = state.window === '30d';
     const calBadge = byId('team-cal-badge');
-    calBadge.textContent = anyOfficial
-      ? anyManualOnly
-        ? '手动填入官方 %'
-        : '官方 agy 同步'
-      : anyTodayDynamic
-        ? anyCalibrated
-          ? '实测日均'
-          : '推算日均'
-        : '静态参考池';
-    calBadge.className = (anyOfficial || anyTodayDynamic) ? 'badge badge-ok' : 'badge badge-neutral';
+    calBadge.textContent = isLedger30d
+      ? '账单统计'
+      : anyOfficial
+        ? anyManualOnly
+          ? '手动填入官方 %'
+          : '官方 agy 同步'
+        : anyTodayDynamic
+          ? anyCalibrated
+            ? '实测日均'
+            : '推算日均'
+          : '静态参考池';
+    calBadge.className = (!isLedger30d && (anyOfficial || anyTodayDynamic)) ? 'badge badge-ok' : 'badge badge-neutral';
 
     const teamEffDynamic =
       (team.effective_cap_source === 'calibrated' || team.effective_cap_source === 'estimated') &&
@@ -1490,38 +1527,57 @@
 
     byId('team-total-cost').textContent = fmtUSD(team.total_cost_usd);
     const capSubEl = byId('team-cap-sub');
-    capSubEl.textContent = teamEffDynamic
-      ? `/ ${teamCapTag} ≈ ${fmtUSD(teamEffCap)}`
-      : `/ 参考 ${fmtUSD(team.pool_cap_usd)}`;
-    capSubEl.title = teamEffDynamic ? `静态参考满池 ${fmtUSD(team.pool_cap_usd)}` : '';
-    byId('team-cap-label').textContent =
-      state.pool === 'all' ? '全队已上报消耗（两池独立计额）' : team.cap_label || '总池子容量';
+    if (isLedger30d) {
+      capSubEl.textContent = `参考月均 ${fmtUSD(teamEffCap)}`;
+      capSubEl.title = '仅供参考，不作为告警上限';
+      byId('team-cap-label').textContent = '30d 累计消费（纯账单记录，不触发 Bot 告警）';
+      byId('team-cap-pct').textContent = '仅记录 · 不告警';
+      const teamBar = byId('team-cap-bar');
+      teamBar.style.width = `${Number(team.total_cost_usd || 0) > 0 ? 100 : 0}%`;
+      teamBar.className = 'progress-fill fill-primary';
+    } else {
+      capSubEl.textContent = teamEffDynamic
+        ? `/ ${teamCapTag} ≈ ${fmtUSD(teamEffCap)}`
+        : `/ 参考 ${fmtUSD(team.pool_cap_usd)}`;
+      capSubEl.title = teamEffDynamic ? `静态参考满池 ${fmtUSD(team.pool_cap_usd)}` : '';
+      byId('team-cap-label').textContent =
+        state.pool === 'all' ? '全队已上报消耗（两池独立计额）' : team.cap_label || '总池子容量';
 
-    const teamUsedPct =
-      state.pool !== 'all' && team.official_available && team.official_used_pct !== undefined
-        ? Number(team.official_used_pct || 0)
-        : teamEffPct;
-    const teamRemPct =
-      state.pool !== 'all' && team.official_available && team.official_remaining_pct !== undefined
-        ? Number(team.official_remaining_pct || 0)
-        : Math.min(100, Math.max(0, 100 - teamUsedPct));
-    byId('team-cap-pct').textContent = isRemaining ? `剩余 ${fmtPct(teamRemPct)}` : `已用 ${fmtPct(teamUsedPct)}`;
+      const teamUsedPct =
+        state.pool !== 'all' && team.official_available && team.official_used_pct !== undefined
+          ? Number(team.official_used_pct || 0)
+          : teamEffPct;
+      const teamRemPct =
+        state.pool !== 'all' && team.official_available && team.official_remaining_pct !== undefined
+          ? Number(team.official_remaining_pct || 0)
+          : Math.min(100, Math.max(0, 100 - teamUsedPct));
+      byId('team-cap-pct').textContent = isRemaining ? `剩余 ${fmtPct(teamRemPct)}` : `已用 ${fmtPct(teamUsedPct)}`;
 
-    const teamBarWidth = isRemaining
-      ? Math.min(100, Math.max(0, teamRemPct))
-      : Math.min(100, Math.max(0, teamUsedPct));
-    const teamDanger = isRemaining ? teamRemPct < 5 : teamUsedPct >= 95;
-    const teamWarn = !teamDanger && (isRemaining ? teamRemPct <= 25 : teamUsedPct >= 75);
-    const teamBar = byId('team-cap-bar');
-    teamBar.style.width = `${teamBarWidth}%`;
-    teamBar.className = `progress-fill ${teamDanger ? 'fill-danger' : teamWarn ? 'fill-warn' : 'fill-primary'}`;
+      const teamBarWidth = isRemaining
+        ? Math.min(100, Math.max(0, teamRemPct))
+        : Math.min(100, Math.max(0, teamUsedPct));
+      const teamDanger = isRemaining ? teamRemPct < 5 : teamUsedPct >= 95;
+      const teamWarn = !teamDanger && (isRemaining ? teamRemPct <= 25 : teamUsedPct >= 75);
+      const teamBar = byId('team-cap-bar');
+      teamBar.style.width = `${teamBarWidth}%`;
+      teamBar.className = `progress-fill ${teamDanger ? 'fill-danger' : teamWarn ? 'fill-warn' : 'fill-primary'}`;
+    }
 
+    const bothCost = Math.max(0, safeNum(gPool.cost_usd)) + Math.max(0, safeNum(cPool.cost_usd));
     const renderPoolRow = (poolData, valId, barId, metaId, defaultFillCls) => {
-      const m = resolvePoolDisplayMetrics(poolData, displayMode, defaultFillCls);
-      byId(valId).textContent = m.valueText;
       const barEl = byId(barId);
-      barEl.style.width = `${m.barWidthPct}%`;
-      barEl.className = `progress-fill ${m.fillCls}`;
+      if (isLedger30d) {
+        const pCost = Math.max(0, safeNum(poolData?.cost_usd));
+        const share = bothCost > 0 ? Math.min(100, Math.max(0, (pCost / bothCost) * 100)) : 0;
+        byId(valId).textContent = `${fmtUSD(pCost)} (${fmtPct(share)})`;
+        barEl.style.width = `${share}%`;
+        barEl.className = `progress-fill ${defaultFillCls}`;
+      } else {
+        const m = resolvePoolDisplayMetrics(poolData, displayMode, defaultFillCls);
+        byId(valId).textContent = m.valueText;
+        barEl.style.width = `${m.barWidthPct}%`;
+        barEl.className = `progress-fill ${m.fillCls}`;
+      }
 
       const poolMetaEl = byId(metaId);
       if (poolMetaEl) {

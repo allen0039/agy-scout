@@ -1181,7 +1181,7 @@ func TestFormatAlertHTMLPoolOfficialResetIcon(t *testing.T) {
 		RuleKey:   "pool_official_reset:gemini-weekly",
 		Severity:  "info",
 		Title:     "[测试车队] Gemini 7d 周池检测到官方重置",
-		Message:   "官方剩余从 26.0% 回升至 99.0%，已自动将 7d 与 30d 统计起点对齐至 2026-12-29 08:15（今日历史账单完整保留）。",
+		Message:   "官方剩余从 26.0% 回升至 99.0%，已自动将 7d 与 5h 统计起点对齐至 2026-12-29 08:15（30d/今日历史账单完整保留）。",
 	}
 	out := formatAlertHTML(alert, time.Date(2026, 12, 29, 12, 0, 0, 0, loc))
 	if !strings.Contains(out, "🔄") {
@@ -1189,5 +1189,45 @@ func TestFormatAlertHTMLPoolOfficialResetIcon(t *testing.T) {
 	}
 	if !strings.Contains(out, "检测到官方重置") {
 		t.Fatalf("expected reset title in output, got:\n%s", out)
+	}
+}
+
+func Test30dLedgerRenderingInStatusAndPersonalQuota(t *testing.T) {
+	loc := guard.DefaultLocation()
+	nowUTC := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+
+	statusCard := tgRenderStatusPoolsCard(map[string]map[string]guard.PoolSummary{
+		"gemini": {
+			"7d":  {Pool: "gemini", WindowKey: "7d", RemainingPct: 80, SpentUSD: 100, EffectiveCapUSD: 500},
+			"30d": {Pool: "gemini", WindowKey: "30d", RemainingPct: 0, SpentUSD: 1617.15, EffectiveCapUSD: 740.81},
+		},
+	}, nowUTC, loc)
+	if !strings.Contains(statusCard, "🧾 <code>30d\u00a0</code> 累计 <b>$1,617.15</b>") {
+		t.Fatalf("expected pure 30d ledger line in /status card, got:\n%s", statusCard)
+	}
+	if strings.Contains(statusCard, "$740.81") {
+		t.Fatalf("30d ledger line must not show /cap denominator, got:\n%s", statusCard)
+	}
+	if !strings.Contains(statusCard, "⚪ <code>30d\u00a0</code> 暂无数据") {
+		t.Fatalf("expected missing claude 30d row marked 暂无数据, got:\n%s", statusCard)
+	}
+
+	quotas := []guard.MemberQuotaSummary{
+		{Pool: "gemini", WindowKey: "7d", CapUSD: 600, SpentUSD: 100, UsedPct: 16.7, Status: "ok"},
+		{Pool: "gemini", WindowKey: "30d", CapUSD: 740.81, SpentUSD: 1200, UsedPct: 162, Status: "critical"},
+	}
+	emoji, label := tgPoolWorstStatusMeta(quotas)
+	if emoji != "🟢" || label != "正常" {
+		t.Fatalf("30d status must be ignored in tgPoolWorstStatusMeta, got %s %s", emoji, label)
+	}
+	activeBlock, _, _ := tgRenderMemberQuotaAndRules(&guard.MemberEvaluation{
+		Member: storage.Member{ID: 1, Name: "Alice"},
+		Quotas: quotas,
+	})
+	if !strings.Contains(activeBlock, "🧾 <code>30d\u00a0</code> 累计 <b>$1,200.00</b>") {
+		t.Fatalf("expected pure 30d ledger row in personal quota block, got:\n%s", activeBlock)
+	}
+	if strings.Contains(activeBlock, "触限") || strings.Contains(activeBlock, "162.0%") {
+		t.Fatalf("30d row must not mark pool critical or show percentage, got:\n%s", activeBlock)
 	}
 }

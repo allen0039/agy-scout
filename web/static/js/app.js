@@ -961,38 +961,42 @@
     if (!state.switchingCarpool) poolBox.removeAttribute("inert");
 
     for (const p of pools) {
+      const isLedger30d = p.window_key === "30d";
       const displayPct = Math.max(0, Math.min(100, Number(state.displayMode === "remaining" ? p.remaining_pct : p.used_pct) || 0));
       const usedPct = Math.max(0, Math.min(100, Number(p.used_pct) || 0));
       const poolTone = p.pool === "claude_gpt" ? "claude_gpt" : "gemini";
-      const fillTone = usedPct >= 90 ? "critical" : (usedPct >= 75 ? "warn" : poolTone);
-      const dotCls = usedPct >= 90 ? "critical" : poolTone;
+      const poolSharePct = totalTeamSpend > 0
+        ? Math.max(0, Math.min(100, (Number(p.spent_usd || 0) / totalTeamSpend) * 100))
+        : 0;
+      const fillTone = isLedger30d ? poolTone : (usedPct >= 90 ? "critical" : (usedPct >= 75 ? "warn" : poolTone));
+      const dotCls = isLedger30d ? poolTone : (usedPct >= 90 ? "critical" : poolTone);
       const isCalibrated = p.cap_source === "calibrated";
       const isEstimated = p.cap_source === "estimated";
       const hasDynamicCap = isCalibrated || isEstimated;
       const isTodayDynamic = p.window_key === "today" && !p.has_official_snapshot && hasDynamicCap;
       const is30dDynamic = p.window_key === "30d" && !p.has_official_snapshot && hasDynamicCap;
       const capNote = describeCapSource(p.cap_source, p.cap_confidence, p.calibrated_sample_pct);
-      const badgeCls = (hasDynamicCap || isTodayDynamic || is30dDynamic) ? "pill ok" : "pill";
-      const badgeText = isTodayDynamic
-        ? (isCalibrated ? "实测日均" : (p.cap_confidence === "historical" ? "历史日均" : "推算日均"))
-        : is30dDynamic
-          ? (isCalibrated ? "实测折算" : (p.cap_confidence === "historical" ? "历史折算" : "推算折算"))
+      const badgeCls = isLedger30d ? "pill" : ((hasDynamicCap || isTodayDynamic || is30dDynamic) ? "pill ok" : "pill");
+      const badgeText = isLedger30d
+        ? "账单统计"
+        : isTodayDynamic
+          ? (isCalibrated ? "实测日均" : (p.cap_confidence === "historical" ? "历史日均" : "推算日均"))
           : isCalibrated
             ? "官方校准"
             : isEstimated
               ? (p.cap_confidence === "historical" ? "沿用基线" : "用量推算")
               : "参考容量";
-      const filledCells = Math.round(displayPct / 5);
+      const filledCells = Math.round((isLedger30d ? poolSharePct : displayPct) / 5);
       const cells = [];
       for (let i = 0; i < 20; i++) {
         cells.push(U.el("div", { class: "seg-cell" + (i < filledCells ? " is-filled " + fillTone : "") }));
       }
-      const subTextBase = p.has_official_snapshot
-        ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照") + (isEstimated ? (" · " + capNote) : ""))
-        : (isTodayDynamic
-            ? ("周池" + resolveCapTag(p.cap_source) + " ÷ 7 推算")
-            : is30dDynamic
-              ? ("周池" + resolveCapTag(p.cap_source) + " × 30/7 折算")
+      const subTextBase = isLedger30d
+        ? "纯账单记录 · 不触发 Bot 告警"
+        : p.has_official_snapshot
+          ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照") + (isEstimated ? (" · " + capNote) : ""))
+          : (isTodayDynamic
+              ? ("周池" + resolveCapTag(p.cap_source) + " ÷ 7 推算")
               : "尚无官方快照");
       const cycleResetAbs = p.cycle_reset_at ? U.fmtResetShort(p.cycle_reset_at) : "";
       const cycleResetVerb = p.cycle_reset_reason === "official_refill" ? "跟随官方重置" : "手动归零";
@@ -1011,7 +1015,7 @@
           const renderedCarpoolId = state.currentCarpool ? state.currentCarpool.id : 0;
           const resetTitle = p.window_key === "30d"
             ? (hasCycleReset ? "撤销 30d 归零，恢复近 30 天滚动统计" : "将 30d 统计起点对齐到当前时刻")
-            : (hasCycleReset ? "撤销归零，恢复官方自然周期" : (p.window_key === "7d" ? "将本周期（含 30d）统计起点对齐到当前时刻" : "将本周期统计起点对齐到当前时刻"));
+            : (hasCycleReset ? "撤销归零，恢复官方自然周期" : (p.window_key === "7d" ? "将本周期（含 5h）统计起点对齐到当前时刻" : "将本周期统计起点对齐到当前时刻"));
           cycleResetBtn = U.el("button", {
             type: "button",
             class: "pill pill-action pool-reset-btn",
@@ -1065,31 +1069,52 @@
         ]),
         U.el("div", { class: "pool-hero-row" }, [
           U.el("div", { class: "pool-hero-main" }, [
-            U.el("span", { class: "pool-hero-num", text: U.fmtPct(displayPct) }),
-            U.el("span", { class: "pool-hero-label", text: state.displayMode === "remaining" ? "剩余额度" : "已用比例" }),
+            U.el("span", { class: "pool-hero-num", text: isLedger30d ? U.fmtUSD(p.spent_usd) : U.fmtPct(displayPct) }),
+            U.el("span", { class: "pool-hero-label", text: isLedger30d ? "30d 累计消费" : (state.displayMode === "remaining" ? "剩余额度" : "已用比例") }),
           ]),
           U.el("span", { class: "pool-hero-sub", text: subText }),
         ]),
-        U.el("div", { class: "seg-meter", "aria-hidden": "true", title: (state.displayMode === "remaining" ? "剩余 " : "已用 ") + U.fmtPct(displayPct) }, cells),
-        U.el("div", { class: "pool-stats-3" }, [
-          U.el("div", { class: "pool-stat-item" }, [
-            U.el("span", { class: "pool-stat-label", text: "已用" }),
-            U.el("span", { class: "pool-stat-val", text: U.fmtUSD(p.spent_usd) }),
-          ]),
-          U.el("div", { class: "pool-stat-item", title: "参考容量 " + U.fmtUSD(p.reference_cap_usd) }, [
-            U.el("span", { class: "pool-stat-label", text: "有效池" }),
-            U.el("span", { class: "pool-stat-val", text: U.fmtUSD(p.effective_cap_usd) }),
-          ]),
-          U.el("div", { class: "pool-stat-item", title: resetAbs ? ("重置时间：" + resetAbs) : "" }, [
-            U.el("span", { class: "pool-stat-label", text: "重置" }),
-            U.el("span", {
-              class: "pool-stat-val",
-              text: resetText,
-              "data-reset-iso": p.reset_time ? p.reset_time : null,
-            }),
-            resetAbs ? U.el("span", { class: "pool-stat-sub", text: resetAbs }) : null,
-          ]),
-        ]),
+        U.el("div", {
+          class: "seg-meter",
+          "aria-hidden": "true",
+          title: isLedger30d
+            ? ("占 30d 全队总消费 " + U.fmtPct(poolSharePct))
+            : ((state.displayMode === "remaining" ? "剩余 " : "已用 ") + U.fmtPct(displayPct)),
+        }, cells),
+        isLedger30d
+          ? U.el("div", { class: "pool-stats-3" }, [
+              U.el("div", { class: "pool-stat-item" }, [
+                U.el("span", { class: "pool-stat-label", text: "占总消费" }),
+                U.el("span", { class: "pool-stat-val", text: U.fmtPct(poolSharePct) }),
+              ]),
+              U.el("div", { class: "pool-stat-item", title: "仅供参考，不作为告警上限" }, [
+                U.el("span", { class: "pool-stat-label", text: "参考月均" }),
+                U.el("span", { class: "pool-stat-val", text: U.fmtUSD(p.effective_cap_usd) }),
+              ]),
+              U.el("div", { class: "pool-stat-item" }, [
+                U.el("span", { class: "pool-stat-label", text: "统计起点" }),
+                U.el("span", { class: "pool-stat-val", text: p.window_start ? U.fmtResetShort(p.window_start) : "近 30 天" }),
+              ]),
+            ])
+          : U.el("div", { class: "pool-stats-3" }, [
+              U.el("div", { class: "pool-stat-item" }, [
+                U.el("span", { class: "pool-stat-label", text: "已用" }),
+                U.el("span", { class: "pool-stat-val", text: U.fmtUSD(p.spent_usd) }),
+              ]),
+              U.el("div", { class: "pool-stat-item", title: "参考容量 " + U.fmtUSD(p.reference_cap_usd) }, [
+                U.el("span", { class: "pool-stat-label", text: "有效池" }),
+                U.el("span", { class: "pool-stat-val", text: U.fmtUSD(p.effective_cap_usd) }),
+              ]),
+              U.el("div", { class: "pool-stat-item", title: resetAbs ? ("重置时间：" + resetAbs) : "" }, [
+                U.el("span", { class: "pool-stat-label", text: "重置" }),
+                U.el("span", {
+                  class: "pool-stat-val",
+                  text: resetText,
+                  "data-reset-iso": p.reset_time ? p.reset_time : null,
+                }),
+                resetAbs ? U.el("span", { class: "pool-stat-sub", text: resetAbs }) : null,
+              ]),
+            ]),
       ]));
     }
 
@@ -1216,6 +1241,9 @@
       return Number(me.total_spent_usd || 0);
     };
     const summedSpend = members.reduce((acc, me) => acc + memberSpentForActivePool(me), 0);
+    const gemPoolSpent = members.reduce((acc, me) => acc + Number(me.gemini_spent_usd || 0), 0);
+    const claPoolSpent = members.reduce((acc, me) => acc + Number(me.claude_spent_usd || 0), 0);
+    const isLedger30d = viewWindowKey === "30d";
     const GEM_SHADES = ["var(--gemini)", "var(--gemini-2)", "#0EA5E9", "#14B8A6"];
     const CLA_SHADES = ["var(--claude)", "var(--claude-2)", "#F97316", "#EAB308"];
 
@@ -1277,6 +1305,29 @@
         ]),
       ]);
     };
+    const buildLedgerPoolRow = (spentUsd, poolTotalUsd, key) => {
+      const poolName = key === "claude_gpt" ? "Claude" : "Gemini";
+      const letter = key === "claude_gpt" ? "C" : "G";
+      const spent = Number(spentUsd || 0);
+      const total = Number(poolTotalUsd || 0);
+      const pct = total > 0 ? Math.max(0, Math.min(100, (spent / total) * 100)) : 0;
+      const idleMuted = spent <= 0.001;
+      const fillCls = idleMuted ? "muted" : (key === "claude_gpt" ? "claude_gpt" : "gemini");
+      const tone = idleMuted ? "muted" : (key === "claude_gpt" ? "claude" : "gemini");
+      return U.el("div", {
+        class: "mbar-row",
+        title: poolName + " 30d 累计 " + U.fmtUSD(spent) + "（占池 " + U.fmtPct(pct) + "）",
+      }, [
+        U.el("span", { class: "mbar-label", text: letter + " 累计" }),
+        U.el("div", { class: "mbar-track" }, [
+          U.el("div", { class: "mbar-fill " + fillCls, style: "width:" + pct.toFixed(1) + "%" }),
+        ]),
+        U.el("span", { class: "mbar-val" }, [
+          U.el("span", { class: "mbar-pct mc-tone-" + tone, text: U.fmtUSD(spent) }),
+          U.el("span", { class: "mbar-cap", text: "占池 " + Math.round(pct) + "%" }),
+        ]),
+      ]);
+    };
     const buildShareRow = (teamSharePct, benchPct) => {
       const tickLeft = Math.max(0, Math.min(100, benchPct));
       return U.el("div", {
@@ -1324,9 +1375,9 @@
       const rules = me.rule_statuses || [];
       const alertRules = filterAlertRules(rules);
       let cardSeverity = "ok";
-      if (quotas.some((q) => q.status === "critical") || rules.some((r) => r.status === "critical")) {
+      if (rules.some((r) => r.status === "critical") || (!isLedger30d && quotas.some((q) => q.status === "critical"))) {
         cardSeverity = "critical";
-      } else if (quotas.some((q) => q.status === "warn") || rules.some((r) => r.status === "warn")) {
+      } else if (rules.some((r) => r.status === "warn") || (!isLedger30d && quotas.some((q) => q.status === "warn"))) {
         cardSeverity = "warn";
       }
 
@@ -1389,7 +1440,12 @@
       }
 
       const barRows = [];
-      if (isDual) {
+      if (isLedger30d) {
+        if (viewPoolFilter === "all") {
+          barRows.push(buildLedgerPoolRow(me.gemini_spent_usd, gemPoolSpent, "gemini"));
+          barRows.push(buildLedgerPoolRow(me.claude_spent_usd, claPoolSpent, "claude_gpt"));
+        }
+      } else if (isDual) {
         barRows.push(buildDetailRow(quotas.find((q) => q.pool === "gemini"), "gemini"));
         barRows.push(buildDetailRow(quotas.find((q) => q.pool === "claude_gpt"), "claude_gpt"));
       } else if (quotas[0]) {

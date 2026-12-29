@@ -1206,7 +1206,7 @@ func (n *Notifier) handleCommandWithMarkup(ctx context.Context, botToken, chatID
 			"• <code>/bind &lt;拼车码&gt; &lt;邮箱&gt;</code> — 私聊首次自助绑定个人推送",
 			"• <code>/unbind [车队名]</code> — 私聊解绑个人推送",
 			"• <code>/notify [alerts|digest|pool on|off | mute 30m|2h|24h|off] [车队名]</code> — 管理个人推送开关",
-			"• <code>/status [车队名]</code> — 双池 5h/7d/30d 水位、重置倒计时与规则状态",
+			"• <code>/status [车队名]</code> — 双池 5h/7d 水位、30d 累计账单与规则状态",
 			"• <code>/me [车队名]</code> — 查看个人绑定额度与规则进度",
 			"• <code>/members [车队名]</code> — 查看成员在线状态与设备数",
 			"• <code>/official &lt;g|c&gt; &lt;5h|7d&gt; &lt;0-100&gt; [车队名]</code> — 录入官方剩余%",

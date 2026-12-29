@@ -2630,4 +2630,34 @@ test('官方重置锚点 DTO 转发与 formatPoolMetaSummary 文案', async () =
   });
   assert.ok(manualMeta.includes('已于'));
   assert.ok(manualMeta.includes('手动归零'));
+
+  const ledgerMeta = helpers.formatPoolMetaSummary({
+    window_key: '30d',
+    cost_usd: 1617.15,
+    reference_cap_usd: 9600,
+    effective_cap_usd: 9600,
+    official_available: false,
+  });
+  assert.ok(ledgerMeta.includes('30d 累计'));
+  assert.ok(ledgerMeta.includes('纯账单记录'));
+
+  const card30 = helpers.renderMemberCard({
+    id: 1,
+    name: 'Alice',
+    cost_usd: 1500,
+    share_pct: 25,
+    team_share_pct: 50,
+    quota_status: 'critical',
+    event_count: 10,
+    pool_quotas: {
+      gemini: { pool: 'gemini', window_key: '30d', cap_usd: 740, spent_usd: 1200, used_pct: 162, status: 'critical' },
+      claude_gpt: { pool: 'claude_gpt', window_key: '30d', cap_usd: 50, spent_usd: 300, used_pct: 600, status: 'critical' },
+    },
+    rule_statuses: [],
+  }, 'used', 'all', '30d');
+  assert.ok(card30.includes('G 累计'));
+  assert.ok(card30.includes('C 累计'));
+  assert.ok(card30.includes('30d 账单'));
+  assert.ok(!card30.includes('is-danger'));
+  assert.ok(!card30.includes('is-warn'));
 });

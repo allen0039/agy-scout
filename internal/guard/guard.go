@@ -938,6 +938,18 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				snap = snapMap[bucket]
 			}
 			bounds := ComputeWindowBounds(wk, ps, snap, nowUTC, e.loc)
+			// 5h 尚无独立快照行时，若周池存在近 5 小时内的重置锚点，顺带对齐 5h 统计起点。
+			if wk == "5h" && bounds.CycleResetAt == "" && snap == nil {
+				if wSnap := snapMap[SnapshotBucketForPoolWindow(pool, "7d")]; wSnap != nil && strings.TrimSpace(wSnap.DetectedResetAt) != "" {
+					if detT, err := parseRFC3339(wSnap.DetectedResetAt); err == nil &&
+						detT.After(bounds.Start) && !detT.After(nowUTC) && !detT.After(bounds.End) &&
+						nowUTC.Sub(detT) <= 5*time.Hour {
+						bounds.Start = detT.UTC()
+						bounds.CycleResetAt = detT.UTC().Format(time.RFC3339)
+						bounds.ResetReason = wSnap.ResetReason
+					}
+				}
+			}
 			spent, poolAdj := sumWindowSpend(priced, adjs, pool, bounds.Start, bounds.End)
 
 			refCap := ps.Cap7dUSD
@@ -1309,10 +1321,12 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				pct, src, capUSD := resolveMemberQuota(m, pool, wk)
 				usedPct := safePct(mSpent, capUSD)
 				status := "ok"
-				if capUSD > 0 && usedPct >= 100 {
-					status = "critical"
-				} else if capUSD > 0 && usedPct >= 80 {
-					status = "warn"
+				if wk != "30d" {
+					if capUSD > 0 && usedPct >= 100 {
+						status = "critical"
+					} else if capUSD > 0 && usedPct >= 80 {
+						status = "warn"
+					}
 				}
 				quotas = append(quotas, MemberQuotaSummary{
 					Pool:        pool,
@@ -1869,7 +1883,7 @@ func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 			continue
 		}
 		for _, q := range me.Quotas {
-			if q.WindowKey == "today" {
+			if q.WindowKey == "today" || q.WindowKey == "30d" {
 				continue
 			}
 			if ps, ok := report.AllPoolSummaries[q.Pool][q.WindowKey]; ok && ps.CapConfidence == "early" {
@@ -2104,10 +2118,10 @@ func (e *Engine) NotifyPoolOfficialReset(carpoolID int64, bucketID string, prevR
 	if t, pErr := parseRFC3339(detectedResetAt); pErr == nil {
 		resetDisplay = t.In(e.loc).Format("2006-01-02 15:04")
 	}
-	msg := fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将本周期统计起点对齐至 %s（7d/30d/今日历史账单不受影响）。",
+	msg := fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 5h 统计起点对齐至 %s（7d/30d/今日历史账单不受影响）。",
 		prevRemPct, newRemPct, resetDisplay)
 	if strings.HasSuffix(bucketID, "-weekly") {
-		msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 7d 与 30d 统计起点对齐至 %s（今日历史账单完整保留）。",
+		msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 7d 与 5h 统计起点对齐至 %s（30d/今日历史账单完整保留）。",
 			prevRemPct, newRemPct, resetDisplay)
 	}
 	e.dispatchWithPolicy(carpoolID, tgCfg, PendingAlert{

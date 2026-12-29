@@ -814,36 +814,81 @@ export function renderSharedPoolHero(
     !hasOfficial &&
     (primaryPool?.window === 'today' || (primaryPool as unknown as Record<string, unknown> | undefined)?.window_key === 'today') &&
     hasDynamicCap
-  const sourceLabel = hasOfficial
-    ? isCalibrated
-      ? primaryPool?.quota_source === 'manual_official'
-        ? '手填校准'
-        : 'CLI 校准'
-      : isEstimated
-        ? capConfidence === 'historical'
-          ? '沿用基线'
-          : '用量推算'
-        : primaryPool?.quota_source === 'manual_official'
-          ? '手填参考'
-          : 'CLI 参考'
-    : isTodayDynamic
+  const isLedger30d =
+    !hasOfficial &&
+    (primaryPool?.window === '30d' || (primaryPool as unknown as Record<string, unknown> | undefined)?.window_key === '30d')
+  const totalBothCost = (geminiPool?.cost_usd ?? 0) + (claudePool?.cost_usd ?? 0)
+  const primarySharePct =
+    pool === 'all' && totalBothCost > 0
+      ? clampProgressPct((costUsd / totalBothCost) * 100)
+      : costUsd > 0
+        ? 100
+        : 0
+  const sourceLabel = isLedger30d
+    ? '账单统计'
+    : hasOfficial
       ? isCalibrated
-        ? '实测日均'
-        : '推算日均'
-      : '静态参考'
-  const heroFootText = formatPoolFootLine(
-    primaryPool,
-    hasOfficial,
-    costUsd,
-    disp.usedPct,
-    refCapUsd,
-    displayMode
-  )
-  const heroFillCls =
-    disp.tone === 'ok' ? (isClaudeOnly ? 'tone-claude' : 'tone-accent') : `tone-${disp.tone}`
+        ? primaryPool?.quota_source === 'manual_official'
+          ? '手填校准'
+          : 'CLI 校准'
+        : isEstimated
+          ? capConfidence === 'historical'
+            ? '沿用基线'
+            : '用量推算'
+          : primaryPool?.quota_source === 'manual_official'
+            ? '手填参考'
+            : 'CLI 参考'
+      : isTodayDynamic
+        ? isCalibrated
+          ? '实测日均'
+          : '推算日均'
+        : '静态参考'
+  const heroFootText = isLedger30d
+    ? [formatPoolCycleResetTag(primaryPool), '纯消费台账 · 不触发 Bot 告警', `参考月均 ${formatUsdCompact(refCapUsd)}`]
+        .filter(Boolean)
+        .join(' · ')
+    : formatPoolFootLine(
+        primaryPool,
+        hasOfficial,
+        costUsd,
+        disp.usedPct,
+        refCapUsd,
+        displayMode
+      )
+  const heroFillCls = isLedger30d
+    ? isClaudeOnly
+      ? 'tone-claude'
+      : 'tone-accent'
+    : disp.tone === 'ok'
+      ? isClaudeOnly
+        ? 'tone-claude'
+        : 'tone-accent'
+      : `tone-${disp.tone}`
 
   const renderClaudeSubBar = (): string => {
     if (pool !== 'all' || !claudePool) return ''
+    if (isLedger30d) {
+      const cCost = claudePool.cost_usd ?? 0
+      const cSharePct = totalBothCost > 0 ? clampProgressPct((cCost / totalBothCost) * 100) : 0
+      const claudeResetTag = formatPoolCycleResetTag(claudePool)
+      const rightText = `30d 累计 · ${formatUsd(cCost)} (${formatPercent(cSharePct)})`
+      const subTitleParts = ['Claude & GPT 独立配额池 · 30d 纯消费台账', claudeResetTag].filter(Boolean)
+      return `
+      <div class="aq-subpool-row">
+        <span class="aq-subpool-name">
+          <span class="aq-pool-dot tone-claude"></span>
+          Claude 池
+        </span>
+        <div class="aq-subpool-bar-wrap">
+          <div class="aq-bar-track aq-bar-thin">
+            <div class="aq-bar-fill tone-claude" style="width: ${cSharePct}%"></div>
+          </div>
+        </div>
+        <span class="aq-subpool-val aq-num" title="${esc(subTitleParts.join(' · '))}">${esc(rightText)}</span>
+        ${claudeResetTag ? `<span class="aq-subpool-val aq-num aq-subpool-reset" style="flex: 1 1 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; text-overflow: clip;" title="${esc(claudeResetTag)}">${esc(claudeResetTag)}</span>` : ''}
+      </div>
+    `
+    }
     const cDisp = resolvePoolDisplayState(claudePool, displayMode)
     const cFillCls = cDisp.tone === 'ok' ? 'tone-claude' : `tone-${cDisp.tone}`
     const cTag = resolveCapTag(claudePool.cap_source)
@@ -902,37 +947,50 @@ export function renderSharedPoolHero(
         <div class="aq-hero-title-wrap">
           <span class="aq-pool-dot ${primaryDotTone}"></span>
           <span class="aq-hero-title">${esc(primaryLabel)}</span>
-          <span class="aq-mini-pill ${hasOfficial || isTodayDynamic ? 'tone-ok' : 'tone-muted'}">
+          <span class="aq-mini-pill ${!isLedger30d && (hasOfficial || isTodayDynamic) ? 'tone-ok' : 'tone-muted'}">
             ${esc(sourceLabel)}
           </span>
         </div>
         ${
-          hasOfficial
-            ? resetCountdown
-              ? `<div class="aq-hero-reset-stack" data-reset-iso="${esc(resetIso)}" title="${esc(resetShort ? `重置时间：${resetShort}` : resetCountdown)}">
-                  <span class="aq-hero-reset-cd">${esc(resetCountdown)}</span>
-                  ${resetShort ? `<span class="aq-hero-reset-abs aq-num">${esc(resetShort)}</span>` : ''}
-                </div>`
-              : `<span class="aq-hero-reset aq-num">实时校准</span>`
-            : `<button
-                type="button"
-                class="aq-btn-ghost aq-btn-xs"
-                data-action="sync-official"
-                data-focus-key="hero:sync-official"
-                ${uiState.syncingOfficial ? 'disabled' : ''}
-              >${uiState.syncingOfficial ? '上传中…' : '上传官方余量'}</button>`
+          isLedger30d
+            ? `<span class="aq-hero-reset aq-num">近 30 天台账</span>`
+            : hasOfficial
+              ? resetCountdown
+                ? `<div class="aq-hero-reset-stack" data-reset-iso="${esc(resetIso)}" title="${esc(resetShort ? `重置时间：${resetShort}` : resetCountdown)}">
+                    <span class="aq-hero-reset-cd">${esc(resetCountdown)}</span>
+                    ${resetShort ? `<span class="aq-hero-reset-abs aq-num">${esc(resetShort)}</span>` : ''}
+                  </div>`
+                : `<span class="aq-hero-reset aq-num">实时校准</span>`
+              : `<button
+                  type="button"
+                  class="aq-btn-ghost aq-btn-xs"
+                  data-action="sync-official"
+                  data-focus-key="hero:sync-official"
+                  ${uiState.syncingOfficial ? 'disabled' : ''}
+                >${uiState.syncingOfficial ? '上传中…' : '上传官方余量'}</button>`
         }
       </div>
 
       <div class="aq-hero-body">
         <div class="aq-hero-primary">
-          <span class="aq-hero-big tone-${disp.tone} aq-num">${esc(disp.heroPctText)}</span>
-          <span class="aq-hero-big-label">${esc(disp.heroLabelText)}</span>
+          <span class="aq-hero-big ${isLedger30d ? 'tone-ok' : `tone-${disp.tone}`} aq-num">${esc(isLedger30d ? formatUsd(costUsd) : disp.heroPctText)}</span>
+          <span class="aq-hero-big-label">${esc(isLedger30d ? '30d 累计消费' : disp.heroLabelText)}</span>
         </div>
         <div class="aq-hero-caps">
           ${
-            hasOfficial
+            isLedger30d
               ? `
+            <div class="aq-hero-cap-item" title="按当前 ${memberDivisor} 位在车成员均摊累计消费">
+              <span class="aq-hero-cap-label">人均累计</span>
+              <span class="aq-hero-cap-val aq-num">${esc(formatUsd(costUsd / memberDivisor))}</span>
+            </div>
+            <div class="aq-hero-cap-item" title="仅供参考，不触发 Bot 告警">
+              <span class="aq-hero-cap-label">参考月均</span>
+              <span class="aq-hero-cap-val aq-num">${esc(formatUsdCompact(effectivePoolUsd))}</span>
+            </div>
+          `
+              : hasOfficial
+                ? `
             <div class="aq-hero-cap-item" title="${esc(capTooltip)}">
               <span class="aq-hero-cap-label">${esc(capLabelText)}</span>
               <span class="aq-hero-cap-val aq-num">${esc(impliedUsd > 0 ? `≈ ${formatUsdCompact(impliedUsd)}` : formatUsdCompact(refCapUsd))}</span>
@@ -942,8 +1000,8 @@ export function renderSharedPoolHero(
               <span class="aq-hero-cap-val aq-num">${esc(impliedUsd > 0 ? `≈ ${formatUsdCompact(perMemberUsd)}` : formatUsdCompact(perMemberUsd))}</span>
             </div>
           `
-              : isTodayDynamic
-                ? `
+                : isTodayDynamic
+                  ? `
             <div class="aq-hero-cap-item" title="${esc(isCalibrated ? '按周池实测满池 ÷ 7 推算今日日均上限' : '按周池推算满池 ÷ 7 推算今日日均上限')}">
               <span class="aq-hero-cap-label">${esc(isCalibrated ? '实测日均' : '推算日均')}</span>
               <span class="aq-hero-cap-val aq-num">${esc(`≈ ${formatUsdCompact(effectivePoolUsd)}`)}</span>
@@ -953,7 +1011,7 @@ export function renderSharedPoolHero(
               <span class="aq-hero-cap-val aq-num">${esc(`≈ ${formatUsdCompact(perMemberUsd)}`)}</span>
             </div>
           `
-                : `
+                  : `
             <div class="aq-hero-cap-item">
               <span class="aq-hero-cap-label">全车已报</span>
               <span class="aq-hero-cap-val aq-num">${esc(formatUsd(costUsd))}</span>
@@ -968,7 +1026,7 @@ export function renderSharedPoolHero(
       </div>
 
       <div class="aq-bar-track">
-        <div class="aq-bar-fill ${heroFillCls}" style="width: ${disp.barWidthPct}%"></div>
+        <div class="aq-bar-fill ${heroFillCls}" style="width: ${isLedger30d ? primarySharePct : disp.barWidthPct}%"></div>
       </div>
 
       <div class="aq-hero-foot aq-num">
@@ -997,6 +1055,55 @@ export function renderSelfFocusStrip(
   const q = resolveMemberDisplayState(selfCard, displayMode)
   const dualG = selfCard.pool_quotas?.gemini
   const dualC = selfCard.pool_quotas?.claude_gpt
+  if (win === '30d') {
+    const isDualLedger = pool === 'all' && Boolean(dualG && dualC)
+    return `
+    <section class="aq-self-focus" aria-label="我的 30d 账单聚焦">
+      <div class="aq-self-left">
+        <div class="aq-self-kicker-row">
+          <span class="aq-self-kicker">${esc(formatSelfFocusTitle('30d'))}</span>
+          <span class="aq-self-name" title="${esc(selfCard.name)}">· ${esc(selfCard.name)}</span>
+        </div>
+        <div class="aq-self-money">
+          <span class="aq-self-cost aq-num">${esc(formatUsd(selfCard.cost_usd))}</span>
+          <span class="aq-self-cap aq-num">纯账单记录</span>
+        </div>
+      </div>
+
+      <div class="aq-self-ratios${isDualLedger ? ' is-dual' : ''}">
+        ${
+          isDualLedger && dualG && dualC
+            ? `
+        <div class="aq-self-metric" title="Gemini 30d 累计消费">
+          <span class="aq-self-pct tone-gemini aq-num">${esc(formatUsd(dualG.spent_usd))}</span>
+          <span class="aq-self-pct-label">G 累计</span>
+        </div>
+        <div class="aq-self-metric" title="Claude & GPT 30d 累计消费">
+          <span class="aq-self-pct tone-claude aq-num">${esc(formatUsd(dualC.spent_usd))}</span>
+          <span class="aq-self-pct-label">C 累计</span>
+        </div>
+        <span class="aq-self-sep" aria-hidden="true"></span>
+        <div class="aq-self-metric" title="占全队比例：本人已用 ÷ 全车已报总和（均摊基准 ${esc(formatPercent(selfCard.share_pct))}）">
+          <span class="aq-self-pct tone-accent aq-num">${esc(formatPercent(q.teamSharePct))}</span>
+          <span class="aq-self-pct-label">占全队</span>
+        </div>
+        `
+            : `
+        <div class="aq-self-metric" title="占全队比例：本人已用 ÷ 全车已报总和（均摊基准 ${esc(formatPercent(selfCard.share_pct))}）">
+          <span class="aq-self-pct tone-accent aq-num">${esc(formatPercent(q.teamSharePct))}</span>
+          <span class="aq-self-pct-label">占全队</span>
+        </div>
+        <span class="aq-self-sep" aria-hidden="true"></span>
+        <div class="aq-self-metric" title="车队均摊基准份额">
+          <span class="aq-self-pct tone-muted aq-num">${esc(formatPercent(selfCard.share_pct))}</span>
+          <span class="aq-self-pct-label">均摊基准</span>
+        </div>
+        `
+        }
+      </div>
+    </section>
+  `
+  }
   if (pool === 'all' && dualG && dualC) {
     const gDisp = resolvePoolQuotaDisplay(dualG, displayMode, 'gemini')
     const cDisp = resolvePoolQuotaDisplay(dualC, displayMode, 'claude_gpt')
@@ -1152,12 +1259,33 @@ function renderDetailShareRow(q: ReturnType<typeof resolveMemberDisplayState>): 
  * - 仅预警冒泡：只展示 warn / critical 护栏规则胶囊，绝不渲染 0% 进度条墙；
  * - 占全队比例与均摊基准竖线在剩余 / 已用双模式下永不反转。
  */
+function renderDetailLedgerRow(
+  spentUsd: number,
+  memberTotalUsd: number,
+  key: 'gemini' | 'claude_gpt'
+): string {
+  const spent = Number.isFinite(spentUsd) && spentUsd > 0 ? spentUsd : 0
+  const share = memberTotalUsd > 0 ? clampProgressPct((spent / memberTotalUsd) * 100) : 0
+  const letter = key === 'claude_gpt' ? 'C' : 'G'
+  const poolName = key === 'claude_gpt' ? 'Claude' : 'Gemini'
+  const tone = spent <= 0.001 ? 'muted' : key === 'claude_gpt' ? 'claude' : 'gemini'
+  const title = `${poolName} 30d 累计 ${formatUsd(spent)}（占本人 ${formatPercent(share)}）`
+  return `<div class="aq-mc-hrow" title="${esc(title)}">
+    <span class="aq-mc-hrow-label">${esc(`${letter} 累计`)}</span>
+    <div class="aq-bar-track aq-bar-thin"><div class="aq-bar-fill tone-${esc(tone)}" style="width:${share}%"></div></div>
+    <span class="aq-mc-hrow-val aq-num"><span class="aq-mc-hrow-pct tone-${esc(tone)}">${esc(
+      formatPercent(share)
+    )}</span><span class="aq-mc-hrow-cap">${esc(formatUsdCompact(spent))}</span></span>
+  </div>`
+}
+
 export function renderMemberCard(
   member: MemberCard,
   displayMode: DisplayMode,
   pool: DashboardPool = 'all',
-  _win: DashboardWindow = '7d'
+  win: DashboardWindow = '7d'
 ): string {
+  const isLedger30d = win === '30d'
   const q = resolveMemberDisplayState(member, displayMode)
   const hb = formatHeartbeatLabel(member.heartbeat_status)
   const dualG = member.pool_quotas?.gemini
@@ -1180,16 +1308,18 @@ export function renderMemberCard(
 
   let toneClass = 'card-ok'
   const hasCritical =
-    member.quota_status === 'critical' ||
-    member.quota_status === 'over' ||
     rules.some((r) => r.status === 'critical') ||
-    (isDual && Boolean((gDisp && gDisp.tone === 'over') || (cDisp && cDisp.tone === 'over'))) ||
-    (!isDual && q.tone === 'over')
+    (!isLedger30d &&
+      (member.quota_status === 'critical' ||
+        member.quota_status === 'over' ||
+        (isDual && Boolean((gDisp && gDisp.tone === 'over') || (cDisp && cDisp.tone === 'over'))) ||
+        (!isDual && q.tone === 'over')))
   const hasWarn =
-    member.quota_status === 'warn' ||
     rules.some((r) => r.status === 'warn') ||
-    (isDual && Boolean((gDisp && gDisp.tone === 'warn') || (cDisp && cDisp.tone === 'warn'))) ||
-    (!isDual && q.tone === 'warn')
+    (!isLedger30d &&
+      (member.quota_status === 'warn' ||
+        (isDual && Boolean((gDisp && gDisp.tone === 'warn') || (cDisp && cDisp.tone === 'warn'))) ||
+        (!isDual && q.tone === 'warn')))
   if (hasCritical) toneClass = 'card-over'
   else if (hasWarn) toneClass = 'card-warn'
 
@@ -1204,7 +1334,13 @@ export function renderMemberCard(
     </div>`
 
   const rows: string[] = []
-  if (isDual && dualG && dualC) {
+  if (isLedger30d) {
+    if (isDual && dualG && dualC) {
+      const mTotal = (Number(dualG.spent_usd) || 0) + (Number(dualC.spent_usd) || 0)
+      rows.push(renderDetailLedgerRow(dualG.spent_usd, mTotal, 'gemini'))
+      rows.push(renderDetailLedgerRow(dualC.spent_usd, mTotal, 'claude_gpt'))
+    }
+  } else if (isDual && dualG && dualC) {
     rows.push(renderDetailPoolRow(dualG, 'gemini', displayMode))
     rows.push(renderDetailPoolRow(dualC, 'claude_gpt', displayMode))
   } else if (singlePq) {

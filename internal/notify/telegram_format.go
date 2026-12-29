@@ -338,6 +338,9 @@ func tgPoolRemainHint(remPct float64) string {
 func tgPoolWorstStatusMeta(quotas []guard.MemberQuotaSummary) (emoji, label string) {
 	hasWarn := false
 	for _, q := range quotas {
+		if q.WindowKey == "30d" {
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(q.Status)) {
 		case "critical":
 			return "🔴", "触限"
@@ -518,7 +521,7 @@ func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, ale
 		active := false
 		for _, q := range qs {
 			st := strings.ToLower(strings.TrimSpace(q.Status))
-			if q.SpentUSD > 0.0001 || st == "warn" || st == "critical" {
+			if q.SpentUSD > 0.0001 || (q.WindowKey != "30d" && (st == "warn" || st == "critical")) {
 				active = true
 				break
 			}
@@ -544,6 +547,10 @@ func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, ale
 			for qi, q := range g.quotas {
 				if qi > 0 {
 					b.WriteString("\n")
+				}
+				if q.WindowKey == "30d" {
+					b.WriteString(fmt.Sprintf("🧾 %s 累计 <b>%s</b>", tgWindowTag(q.WindowKey), tgFormatUSD(q.SpentUSD)))
+					continue
 				}
 				b.WriteString(fmt.Sprintf("%s %s %s <b>%.1f%%</b> · %s/%s",
 					tgQuotaStatusDot(q.Status, q.UsedPct), tgWindowTag(q.WindowKey), tgProgressBar(q.UsedPct, 8),
@@ -595,6 +602,10 @@ func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, ale
 		for _, g := range idleGroups {
 			b.WriteString(fmt.Sprintf("\n%s <b>%s限额</b>", tgPoolIcon(g.key), tgEsc(pricing.PoolDisplayName(g.key))))
 			for _, q := range g.quotas {
+				if q.WindowKey == "30d" {
+					b.WriteString(fmt.Sprintf("\n🧾 %s 累计 <b>%s</b>", tgWindowTag(q.WindowKey), tgFormatUSD(q.SpentUSD)))
+					continue
+				}
 				b.WriteString(fmt.Sprintf("\n⚪ %s %s <b>%.1f%%</b> · %s/%s",
 					tgWindowTag(q.WindowKey), tgProgressBar(q.UsedPct, 8), q.UsedPct,
 					tgFormatUSD(q.SpentUSD), tgFormatUSD(q.CapUSD)))
@@ -748,6 +759,10 @@ func tgRenderStatusPoolsCard(allSummaries map[string]map[string]guard.PoolSummar
 			p, ok := byWin[wk]
 			if !poolOK || !ok {
 				b.WriteString(fmt.Sprintf("\n⚪ %s 暂无数据", tgWindowTag(wk)))
+				continue
+			}
+			if wk == "30d" {
+				b.WriteString(fmt.Sprintf("\n🧾 %s 累计 <b>%s</b>", tgWindowTag(wk), tgFormatUSD(p.SpentUSD)))
 				continue
 			}
 			remPct := p.RemainingPct

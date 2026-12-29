@@ -449,7 +449,7 @@ export function formatSelfFocusTitle(win: DashboardWindow): string {
     case 'today':
       return '我的今日配额'
     case '30d':
-      return '我的 30d 配额'
+      return '我的 30d 账单'
     default:
       return '我的本周配额'
   }

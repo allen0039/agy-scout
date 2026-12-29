@@ -2585,3 +2585,70 @@ test('formatPoolCycleResetTag 与 all 视图 Claude 副条展示周期归零说�
   assert.ok(!geminiOnlyHtml.includes('aq-subpool-row'))
   assert.ok(!geminiOnlyHtml.includes(refillTag))
 })
+
+test('30d 视图切换为纯账单统计模式（不触发告警、无上传按钮、无红黄超限态）', async () => {
+  const { renderSharedPoolHero, renderSelfFocusStrip, renderMemberCard } = await import('./panel.ts')
+  const g30 = {
+    pool: 'gemini',
+    window: '30d',
+    window_key: '30d',
+    cap_usd: 9600,
+    reference_cap_usd: 9600,
+    effective_cap_usd: 9600,
+    cost_usd: 1200,
+    spent_usd: 1200,
+    official_available: false,
+    cap_source: 'reference',
+    used_pct: 12.5,
+    remaining_pct: 87.5,
+  } as any
+  const c30 = {
+    pool: 'claude_gpt',
+    window: '30d',
+    window_key: '30d',
+    cap_usd: 200,
+    reference_cap_usd: 200,
+    effective_cap_usd: 200,
+    cost_usd: 300,
+    spent_usd: 300,
+    official_available: false,
+    cap_source: 'reference',
+    used_pct: 150,
+    remaining_pct: 0,
+  } as any
+  const hero = renderSharedPoolHero('all', g30, c30, 4, 'remaining', Date.now())
+  assert.ok(hero.includes('账单统计'))
+  assert.ok(hero.includes('30d 累计消费'))
+  assert.ok(hero.includes('纯消费台账 · 不触发 Bot 告警'))
+  assert.ok(!hero.includes('上传官方余量'))
+
+  assert.equal(formatSelfFocusTitle('30d'), '我的 30d 账单')
+
+  const member30 = {
+    id: 1,
+    name: 'Alice',
+    is_self: true,
+    cost_usd: 1500,
+    share_pct: 25,
+    team_share_pct: 50,
+    quota_status: 'critical',
+    event_count: 10,
+    pool_quotas: {
+      gemini: { pool: 'gemini', window_key: '30d', cap_usd: 740, reference_cap_usd: 740, spent_usd: 1200, used_pct: 162, status: 'critical' },
+      claude_gpt: { pool: 'claude_gpt', window_key: '30d', cap_usd: 50, reference_cap_usd: 50, spent_usd: 300, used_pct: 600, status: 'critical' },
+    },
+    rule_statuses: [],
+  } as any
+  const focus = renderSelfFocusStrip('30d', 'all', [member30], 'alice@example.com', 'remaining')
+  assert.ok(focus.includes('我的 30d 账单'))
+  assert.ok(focus.includes('G 累计'))
+  assert.ok(focus.includes('C 累计'))
+  assert.ok(focus.includes('纯账单记录'))
+
+  const card = renderMemberCard(member30, 'used', 'all', '30d')
+  assert.ok(card.includes('G 累计'))
+  assert.ok(card.includes('C 累计'))
+  assert.ok(card.includes('占全队'))
+  assert.ok(!card.includes('card-over'))
+  assert.ok(!card.includes('card-warn'))
+})
