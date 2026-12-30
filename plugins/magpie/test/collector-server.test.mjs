@@ -2889,9 +2889,10 @@ test('Phase 3 DTO 透传 enabled / tg_bound / manual_adjustment_usd / per-pool r
   assert.equal(helpers.formatOfficialSourceLabel('tg'), 'TG');
 
   const aliceCard = helpers.renderMemberCard(alice, 'remaining', 'all', '7d');
-  assert.ok(aliceCard.includes('G 实测 ≈ $300'), `got: ${aliceCard}`);
-  assert.ok(aliceCard.includes('(参 $600)'), `got: ${aliceCard}`);
-  assert.ok(aliceCard.includes('C 参 $12.50'), `got: ${aliceCard}`);
+  assert.ok(aliceCard.includes('G 实测≈$300'), `got: ${aliceCard}`);
+  assert.ok(aliceCard.includes('(参$600)'), `got: ${aliceCard}`);
+  assert.ok(aliceCard.includes('C 参$12.50'), `got: ${aliceCard}`);
+  assert.ok(aliceCard.includes('member-row-top') && aliceCard.includes('member-row-meta'), `got: ${aliceCard}`);
   assert.ok(!aliceCard.includes('mc-ref-line'), `should not render standalone mc-ref-line: ${aliceCard}`);
   assert.ok(aliceCard.includes('校准 +$20.50'));
   assert.ok(aliceCard.includes('badge-tg') && aliceCard.includes('>TG<'));

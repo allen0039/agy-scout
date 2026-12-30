@@ -1409,11 +1409,11 @@
           const eff = Number(pq?.cap_usd || 0);
           const ref = Number(pq?.reference_cap_usd || 0);
           if (pd && pd.hasDynamicCap && eff > 0) {
-            parts.push(`<strong>${letter} ${escapeHTML(pd.capTag)} ≈ ${fmtUsdRef(eff)}</strong>${ref > 0 ? ` (参 ${fmtUsdRef(ref)})` : ''}`);
+            parts.push(`<strong>${letter} ${escapeHTML(pd.capTag)}≈${fmtUsdRef(eff)}</strong>${ref > 0 ? `(参${fmtUsdRef(ref)})` : ''}`);
             titleParts.push(`${label} ${pd.capNote}均摊 ${fmtUSD(eff)}${ref > 0 ? `（参考 ${fmtUSD(ref)}）` : ''}`);
           } else if (eff > 0 || ref > 0) {
             const val = eff > 0 ? eff : ref;
-            parts.push(`${letter} 参 ${fmtUsdRef(val)}`);
+            parts.push(`${letter} 参${fmtUsdRef(val)}`);
             titleParts.push(`${label} 参考均摊 ${fmtUSD(val)}`);
           }
         }
@@ -1442,7 +1442,7 @@
     return `
     <article id="member-card-${escapeHTML(memberKey)}" data-member-card-id="${escapeHTML(memberKey)}" class="card member-card mc-detail ${cardTone}${m.is_self ? ' is-self' : ''}${!isEnabled ? ' is-disabled' : ''}">
       <div class="member-top">
-        <div class="member-ident">
+        <div class="member-row-top">
           <div class="member-name-row">
             <span class="member-name">${escapeHTML(m.name)}</span>
             ${disabledBadge}
@@ -1453,17 +1453,17 @@
             ${tgBadge}
             ${calibBadge}
           </div>
+          <div class="member-cost-row">
+            ${verdictHTML}
+            <div class="member-cost num">${fmtUSD(m.cost_usd)}</div>
+          </div>
+        </div>
+        <div class="member-row-meta">
           <div class="member-email-line">
             ${emailDisplay ? `<span class="member-email-code">${escapeHTML(emailDisplay)}</span>` : ''}
             ${deviceCount > 0 ? `<span class="badge badge-neutral num">${deviceCount} 台设备</span>` : ''}
             ${m.agent_os ? `<span class="card-subtitle">${escapeHTML(m.agent_os)}</span>` : ''}
             <span class="card-subtitle">均摊基准 ${fmtPct(m.share_pct)}</span>
-          </div>
-        </div>
-        <div class="member-cost-box">
-          <div class="member-cost-row">
-            ${verdictHTML}
-            <div class="member-cost num">${fmtUSD(m.cost_usd)}</div>
           </div>
           ${capSummary}
         </div>

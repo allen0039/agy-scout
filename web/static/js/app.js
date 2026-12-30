@@ -1719,15 +1719,15 @@
             const capTag = resolveCapTag(capSrc);
             if (hasDynamic) {
               if (capNodes.length > 0) capNodes.push(" · ");
-              capNodes.push(U.el("strong", { text: letter + " " + capTag + " ≈ " + fmtUsdRef(effCap) }));
-              if (refCap > 0) capNodes.push(" (参 " + fmtUsdRef(refCap) + ")");
+              capNodes.push(U.el("strong", { text: letter + " " + capTag + "≈" + fmtUsdRef(effCap) }));
+              if (refCap > 0) capNodes.push("(参" + fmtUsdRef(refCap) + ")");
               titleParts.push(
                 poolName + " " + quotaNote(pk) + "均摊 " + U.fmtUSD(effCap) + (refCap > 0 ? ("（参考 " + U.fmtUSD(refCap) + "）") : "")
               );
             } else if (effCap > 0 || refCap > 0) {
               const val = effCap > 0 ? effCap : refCap;
               if (capNodes.length > 0) capNodes.push(" · ");
-              capNodes.push(letter + " 参 " + fmtUsdRef(val));
+              capNodes.push(letter + " 参" + fmtUsdRef(val));
               titleParts.push(poolName + " 参考均摊 " + U.fmtUSD(val));
             }
           }
@@ -1767,17 +1767,18 @@
         }
       }
 
+      const subText = subParts.filter(Boolean).join(" · ");
       const cardChildren = [
         U.el("div", { class: "mcard-head" }, [
-          U.el("div", { class: "mcard-head-left" }, [
+          U.el("div", { class: "mcard-row-top" }, [
             U.el("div", { class: "mcard-title-row" }, titleChips),
-            U.el("div", { class: "mcard-sub", text: subParts.filter(Boolean).join(" · ") }),
-          ]),
-          U.el("div", { class: "mcard-head-right" }, [
             U.el("div", { class: "mcard-spend-row" }, [
               U.el("span", { class: verdictCls, text: verdictText }),
               U.el("span", { class: "mcard-spend", text: U.fmtUSD(spent) }),
             ]),
+          ]),
+          U.el("div", { class: "mcard-row-meta" }, [
+            U.el("div", { class: "mcard-sub", text: subText, title: subText }),
             capInlineNode,
           ]),
         ]),
