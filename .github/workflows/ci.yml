@@ -23,7 +23,7 @@ jobs:
         run: bash scripts/build-release.sh
 
   plugins-verify:
-    name: Orca & Magpie Plugins Verify
+    name: Orca, Magpie & Cindy Plugins Verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,10 +35,21 @@ jobs:
           node -e "JSON.parse(require('fs').readFileSync('orca-plugin.json','utf8')); console.log('orca-plugin.json OK')"
           node -e "JSON.parse(require('fs').readFileSync('package.json','utf8')); console.log('package.json OK')"
           node -e "JSON.parse(require('fs').readFileSync('plugins/orca/tsconfig.json','utf8')); console.log('tsconfig.json OK')"
+          node -e "JSON.parse(require('fs').readFileSync('plugins/cindy/plugin/ghost.json','utf8')); console.log('ghost.json OK')"
+          node -e "JSON.parse(require('fs').readFileSync('plugins/cindy/plugin/locales/en.json','utf8')); console.log('locales/en.json OK')"
+          node -e "JSON.parse(require('fs').readFileSync('plugins/cindy/plugin/locales/zh-CN.json','utf8')); console.log('locales/zh-CN.json OK')"
+      - name: Syntax check Cindy plugin scripts
+        run: |
+          node --check plugins/cindy/plugin/main.js
+          node --check plugins/cindy/plugin/main-view.js
+          node --check plugins/cindy/plugin/settings.js
+          for f in plugins/cindy/plugin/node/*.cjs; do node --check "$f"; done
       - name: Test Magpie plugin
         run: node --test plugins/magpie/test/*.test.mjs
       - name: Test Orca plugin
         run: node --experimental-strip-types --test plugins/orca/src/*.test.ts
+      - name: Test Cindy plugin
+        run: node --test plugins/cindy/test/*.test.mjs
 
   docker-verify:
     name: Docker Build Verify

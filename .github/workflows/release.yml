@@ -56,6 +56,7 @@ jobs:
         run: |
           node --test plugins/magpie/test/*.test.mjs
           node --experimental-strip-types --test plugins/orca/src/*.test.ts
+          node --test plugins/cindy/test/*.test.mjs
 
   calc-version:
     name: Calculate Next Version
@@ -110,7 +111,7 @@ jobs:
           node -e "
             const fs = require('fs');
             const v = process.env.VERSION;
-            for (const mp of ['orca-plugin.json', 'package.json']) {
+            for (const mp of ['orca-plugin.json', 'package.json', 'plugins/cindy/plugin/ghost.json']) {
               const j = JSON.parse(fs.readFileSync(mp, 'utf8'));
               j.version = v;
               fs.writeFileSync(mp, JSON.stringify(j, null, 2) + '\n');
@@ -126,22 +127,34 @@ jobs:
               throw new Error('Failed to stamp PLUGIN_VERSION in protocol.ts');
             }
             fs.writeFileSync(pp, updated);
+            const cp = 'plugins/cindy/plugin/node/protocol.cjs';
+            const csrc = fs.readFileSync(cp, 'utf8');
+            const cre = /const PLUGIN_VERSION = '[^']*'/;
+            if (!cre.test(csrc)) {
+              throw new Error('Missing PLUGIN_VERSION declaration in protocol.cjs');
+            }
+            const cupdated = csrc.replace(cre, \"const PLUGIN_VERSION = '\" + v + \"'\");
+            if (!cupdated.includes(\"const PLUGIN_VERSION = '\" + v + \"'\")) {
+              throw new Error('Failed to stamp PLUGIN_VERSION in protocol.cjs');
+            }
+            fs.writeFileSync(cp, cupdated);
           "
           node --test plugins/magpie/test/*.test.mjs
           node --experimental-strip-types --test plugins/orca/src/*.test.ts
-          if [[ -n "$(git status --porcelain -- orca-plugin.json package.json plugins/orca/src/protocol.ts)" ]]; then
+          node --test plugins/cindy/test/*.test.mjs
+          if [[ -n "$(git status --porcelain -- orca-plugin.json package.json plugins/orca/src/protocol.ts plugins/cindy/plugin/ghost.json plugins/cindy/plugin/node/protocol.cjs)" ]]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -- orca-plugin.json package.json plugins/orca/src/protocol.ts
+            git add -- orca-plugin.json package.json plugins/orca/src/protocol.ts plugins/cindy/plugin/ghost.json plugins/cindy/plugin/node/protocol.cjs
             git commit -m "chore(release): bump plugin manifests to ${TAG} [skip release]"
           fi
       - name: Build 5 platform Go binaries
         run: VERSION="${VERSION}" OUT_DIR=dist bash scripts/build-release.sh
-      - name: Package & verify Orca and Magpie plugins
+      - name: Package & verify Orca, Magpie and Cindy plugins
         run: |
           set -euo pipefail
           rm -rf dist/plugins-stage dist/plugins-verify
-          mkdir -p dist/plugins-stage/orca/plugins dist/plugins-stage/magpie/plugins
+          mkdir -p dist/plugins-stage/orca/plugins dist/plugins-stage/magpie/plugins dist/plugins-stage/cindy
 
           cp orca-plugin.json LICENSE README.md dist/plugins-stage/orca/
           cp -r plugins/orca dist/plugins-stage/orca/plugins/orca
@@ -179,11 +192,35 @@ jobs:
           (cd dist/plugins-stage/magpie && zip -r "../../agy-scout-magpie-plugin-${VERSION}.zip" .)
           (cd dist/plugins-stage/magpie && tar -czf "../../agy-scout-magpie-plugin-${VERSION}.tar.gz" .)
 
+          cp -r plugins/cindy/plugin/. dist/plugins-stage/cindy/
+          rm -f dist/plugins-stage/cindy/*.cindy
+          node -e "
+            const fs = require('fs');
+            const v = process.env.VERSION;
+            const mp = 'dist/plugins-stage/cindy/ghost.json';
+            const j = JSON.parse(fs.readFileSync(mp, 'utf8'));
+            j.version = v;
+            fs.writeFileSync(mp, JSON.stringify(j, null, 2) + '\n');
+            const cp = 'dist/plugins-stage/cindy/node/protocol.cjs';
+            let src = fs.readFileSync(cp, 'utf8');
+            const re = /const PLUGIN_VERSION = '[^']*'/;
+            if (!re.test(src)) {
+              throw new Error('Missing PLUGIN_VERSION declaration in protocol.cjs');
+            }
+            const updated = src.replace(re, \"const PLUGIN_VERSION = '\" + v + \"'\");
+            if (!updated.includes(\"const PLUGIN_VERSION = '\" + v + \"'\")) {
+              throw new Error('Failed to stamp PLUGIN_VERSION in protocol.cjs');
+            }
+            fs.writeFileSync(cp, updated);
+          "
+          (cd dist/plugins-stage/cindy && zip -r "../../agy-scout-cindy-plugin-${VERSION}.cindy" .)
+
           # Unpack and verify all manifest entry paths and stamped versions
-          mkdir -p dist/plugins-verify/orca dist/plugins-verify/magpie-zip dist/plugins-verify/magpie-tgz
+          mkdir -p dist/plugins-verify/orca dist/plugins-verify/magpie-zip dist/plugins-verify/magpie-tgz dist/plugins-verify/cindy
           unzip -q "dist/agy-scout-orca-plugin-${VERSION}.zip" -d dist/plugins-verify/orca
           unzip -q "dist/agy-scout-magpie-plugin-${VERSION}.zip" -d dist/plugins-verify/magpie-zip
           tar -xzf "dist/agy-scout-magpie-plugin-${VERSION}.tar.gz" -C dist/plugins-verify/magpie-tgz
+          unzip -q "dist/agy-scout-cindy-plugin-${VERSION}.cindy" -d dist/plugins-verify/cindy
           node -e "
             const fs = require('fs');
             const path = require('path');
@@ -204,9 +241,25 @@ jobs:
                 if (!fs.existsSync(path.join(root, rel))) throw new Error('Missing Magpie entry: ' + rel);
               }
             };
+            const checkCindy = (root) => {
+              const m = JSON.parse(fs.readFileSync(path.join(root, 'ghost.json'), 'utf8'));
+              if (m.version !== v) throw new Error('Cindy manifest version mismatch: ' + m.version);
+              const req = [
+                m.entry, m.icon, m.node.entry, m.mainView.html, m.mainView.navIcon, m.settingsHtml,
+                ...Object.values(m.locales || {}),
+                ...Object.values(m.readme || {}),
+                ...((m.mcpApps && m.mcpApps.ui && m.mcpApps.ui.resources) || []).map((r) => r.file),
+              ];
+              for (const rel of req) {
+                if (!fs.existsSync(path.join(root, rel))) throw new Error('Missing Cindy entry: ' + rel);
+              }
+              const proto = fs.readFileSync(path.join(root, 'node/protocol.cjs'), 'utf8');
+              if (!proto.includes(\"PLUGIN_VERSION = '\" + v + \"'\")) throw new Error('Cindy PLUGIN_VERSION mismatch');
+            };
             checkOrca('dist/plugins-verify/orca');
             checkMagpie('dist/plugins-verify/magpie-zip');
             checkMagpie('dist/plugins-verify/magpie-tgz');
+            checkCindy('dist/plugins-verify/cindy');
             console.log('All plugin archive layouts & versions verified for', v);
           "
           rm -rf dist/plugins-stage dist/plugins-verify

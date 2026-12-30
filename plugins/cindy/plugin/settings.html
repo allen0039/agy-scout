@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AGY Scout Settings</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px 14px 16px;
+      font: 13px/1.45 var(--font-sans, system-ui, -apple-system, sans-serif);
+      color: var(--text-primary, inherit);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 12px;
+    }
+    @media (max-width: 520px) {
+      .grid { grid-template-columns: minmax(0, 1fr); }
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .field.full { grid-column: 1 / -1; }
+    label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary, inherit);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .hint {
+      font-size: 11px;
+      color: var(--text-muted, var(--text-secondary, inherit));
+      opacity: 0.85;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border-default, rgba(128,128,128,0.35));
+      color: var(--text-secondary, inherit);
+      font-weight: 400;
+    }
+    .badge.ok {
+      color: #15803d;
+      border-color: rgba(21, 128, 61, 0.35);
+      background: rgba(21, 128, 61, 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      .badge.ok {
+        color: #4ade80;
+        border-color: rgba(74, 222, 128, 0.35);
+        background: rgba(74, 222, 128, 0.12);
+      }
+    }
+    input[type="text"],
+    input[type="email"],
+    input[type="password"],
+    input[type="number"] {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-default, rgba(128,128,128,0.35));
+      background: var(--surface, transparent);
+      color: var(--text-primary, inherit);
+      font: inherit;
+      outline: none;
+    }
+    input:focus {
+      border-color: var(--accent, #0ea5e9);
+    }
+    .checks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      margin-top: 2px;
+    }
+    .check-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-primary, inherit);
+      cursor: pointer;
+    }
+    .check-row input {
+      margin: 0;
+      accent-color: var(--accent, #0ea5e9);
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    button {
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-default, rgba(128,128,128,0.35));
+      background: var(--surface, transparent);
+      color: var(--text-primary, inherit);
+      font: 500 12px/1.2 var(--font-sans, system-ui, sans-serif);
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent, #0284c7);
+      border-color: var(--accent, #0284c7);
+      color: #fff;
+    }
+    button.danger {
+      color: #dc2626;
+      border-color: rgba(220, 38, 38, 0.35);
+    }
+    @media (prefers-color-scheme: dark) {
+      button.danger {
+        color: #f87171;
+        border-color: rgba(248, 113, 113, 0.35);
+      }
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .notice {
+      margin-top: 10px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      border: 1px solid transparent;
+    }
+    .notice.ok {
+      color: #15803d;
+      background: rgba(21, 128, 61, 0.08);
+      border-color: rgba(21, 128, 61, 0.25);
+    }
+    .notice.err {
+      color: #dc2626;
+      background: rgba(220, 38, 38, 0.08);
+      border-color: rgba(220, 38, 38, 0.25);
+    }
+    @media (prefers-color-scheme: dark) {
+      .notice.ok { color: #4ade80; background: rgba(74, 222, 128, 0.12); border-color: rgba(74, 222, 128, 0.25); }
+      .notice.err { color: #f87171; background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.25); }
+    }
+    .hidden { display: none !important; }
+    .divider {
+      height: 1px;
+      background: var(--border-default, rgba(128,128,128,0.22));
+      margin: 14px 0 12px;
+    }
+    .rebind-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .rebind-row input {
+      flex: 1 1 200px;
+    }
+  </style>
+</head>
+<body>
+  <form id="settings-form" autocomplete="off">
+    <div class="grid">
+      <div class="field">
+        <label for="serverUrl" id="lbl-server">拼车服务端地址</label>
+        <input id="serverUrl" type="text" placeholder="gg.example.com" />
+      </div>
+      <div class="field">
+        <label for="email" id="lbl-email">我的 Google 邮箱</label>
+        <input id="email" type="email" placeholder="member@gmail.com" />
+      </div>
+      <div class="field">
+        <label for="carpoolCode">
+          <span id="lbl-code">拼车码</span>
+          <span id="code-status" class="badge">未保存</span>
+        </label>
+        <input id="carpoolCode" type="password" placeholder="AGYS-XXXX-XXXX-XXXX" />
+        <span id="code-hint" class="hint">仅保存至系统安全保险库，不写入普通配置。</span>
+      </div>
+      <div class="field">
+        <label for="syncIntervalSec" id="lbl-interval">后台同步间隔（秒）</label>
+        <input id="syncIntervalSec" type="number" min="10" max="300" step="1" />
+        <span id="interval-hint" class="hint">10–300 秒，默认 15 秒。</span>
+      </div>
+      <div class="field full">
+        <div class="checks">
+          <label class="check-row">
+            <input id="statusBarEnabled" type="checkbox" />
+            <span id="lbl-statusbar">状态栏显示 7d 额度摘要</span>
+          </label>
+          <label class="check-row">
+            <input id="syncOfficialQuota" type="checkbox" />
+            <span id="lbl-official">自动低频上传官方余量（≥30 分钟）</span>
+          </label>
+          <label class="check-row">
+            <input id="paused" type="checkbox" />
+            <span id="lbl-paused">暂停上报（仅心跳）</span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button id="btn-save" type="submit" class="primary">保存并连接</button>
+      <button id="btn-disconnect" type="button" class="danger">清除凭据并断开</button>
+    </div>
+  </form>
+
+  <div class="divider"></div>
+
+  <div class="field">
+    <label for="enrollToken" id="lbl-rebind">设备重绑（仅 401 失效或换设备时使用）</label>
+    <div class="rebind-row">
+      <input id="enrollToken" type="password" placeholder="agys_enr_..." />
+      <button id="btn-rebind" type="button">使用授权码重绑</button>
+    </div>
+    <span id="rebind-hint" class="hint">授权码提交后仅临时注入并立即清除，不会持久保存。</span>
+  </div>
+
+  <div id="notice" class="notice hidden" role="status"></div>
+
+  <script src="/settings.js"></script>
+</body>
+</html>

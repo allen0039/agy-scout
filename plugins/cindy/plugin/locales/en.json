@@ -1,0 +1,77 @@
+{
+  "name": "AGY Scout",
+  "description": "Monitor shared Antigravity carpool quotas, guardrail alerts, and official reset countdowns with read-only local log sync.",
+  "whenToUse": "When the user asks about AGY or Antigravity carpool quota, remaining allowance, team usage ranking, reset times, risk guardrail alerts, collector status, or syncing local usage or official quota to an agy-scout server.",
+  "mainView": {
+    "title": "AGY Scout"
+  },
+  "node": {
+    "secretBindings": {
+      "carpool_code": {
+        "label": "Carpool Code",
+        "hint": "Carpool invite code (e.g. AGYS-XXXX-XXXX-XXXX)."
+      },
+      "enroll_token": {
+        "label": "One-Time Enroll Token",
+        "hint": "Optional admin-issued token (agys_enr_...) used only when rebinding an existing member."
+      }
+    }
+  },
+  "setup": {
+    "kv": {
+      "server_url": {
+        "label": "Server URL"
+      },
+      "email": {
+        "label": "Google Email"
+      }
+    }
+  },
+  "tools": {
+    "agy_scout_status": {
+      "description": "Read the current AGY Scout collector status, connection state, local account match result, and cached sync counters without modifying remote state."
+    },
+    "agy_scout_dashboard": {
+      "description": "Fetch the shared carpool quota dashboard from the configured agy-scout server, including dual-pool balances, reset countdowns, member usage rankings, and active guardrail alerts.",
+      "parameters": {
+        "/properties/window": {
+          "title": "Time Window",
+          "description": "Quota window to query: 5h, 7d (default), today, or 30d."
+        },
+        "/properties/pool": {
+          "title": "Quota Pool",
+          "description": "Model pool filter: all (default), gemini, or claude_gpt."
+        }
+      }
+    },
+    "agy_scout_sync": {
+      "description": "Run a read-only incremental scan of local Antigravity and Orca transcript logs, filter strictly by the configured Google email, and upload anonymized token statistics to the configured agy-scout server.",
+      "parameters": {
+        "/properties/rescan": {
+          "title": "Rescan All Logs",
+          "description": "Set to true to reset local file byte offsets and rescan all discovered transcript logs from the beginning."
+        }
+      }
+    },
+    "agy_scout_sync_official": {
+      "description": "Run local read-only `agy usage --json`, verify the active CLI email matches the bound member email, and upload only the four whitelisted official remaining-quota buckets and reset times to the configured agy-scout server."
+    },
+    "agy_scout_popover_state": {
+      "description": "App-only endpoint for the status bar popover to read or switch window, pool, and display mode state.",
+      "parameters": {
+        "/properties/window": {
+          "title": "Time Window",
+          "description": "Optional quota window to switch to: 5h, 7d, today, or 30d."
+        },
+        "/properties/pool": {
+          "title": "Quota Pool",
+          "description": "Optional pool filter to switch to: all, gemini, or claude_gpt."
+        },
+        "/properties/displayMode": {
+          "title": "Display Mode",
+          "description": "Optional percentage display mode: remaining or used."
+        }
+      }
+    }
+  }
+}

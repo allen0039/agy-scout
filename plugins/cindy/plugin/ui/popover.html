@@ -1,0 +1,705 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AGY Scout</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --aq-bg: var(--color-background-primary, light-dark(#FAFAFC, #0A0B0F));
+      --aq-card: var(--color-background-secondary, light-dark(#FFFFFF, #12141C));
+      --aq-surface: light-dark(#F6F7FA, #0E1017);
+      --aq-track: light-dark(#E9ECF2, #202431);
+      --aq-border: var(--color-border-primary, light-dark(#E4E7EE, #222632));
+      --aq-border-strong: light-dark(#CBD2DF, #313748);
+      --aq-text: var(--color-text-primary, light-dark(#0F172A, #F8FAFC));
+      --aq-sec: light-dark(#475569, #B3BDCE);
+      --aq-muted: var(--color-text-secondary, light-dark(#5B6678, #8A95AA));
+      --aq-gem: light-dark(#0284C7, #38BDF8);
+      --aq-gem-2: light-dark(#0D9488, #2DD4BF);
+      --aq-gem-txt: light-dark(#0369A1, #7DD3FC);
+      --aq-cla: light-dark(#EA580C, #FB923C);
+      --aq-cla-2: light-dark(#B45309, #FBBF24);
+      --aq-cla-txt: light-dark(#9A3412, #FDBA74);
+      --aq-ok: light-dark(#059669, #34D399);
+      --aq-ok-soft: light-dark(rgba(5,150,105,0.10), rgba(52,211,153,0.14));
+      --aq-warn: light-dark(#B45309, #FBBF24);
+      --aq-warn-soft: light-dark(rgba(180,83,9,0.11), rgba(251,191,36,0.14));
+      --aq-err: light-dark(#DC2626, #F87171);
+      --aq-err-soft: light-dark(rgba(220,38,38,0.10), rgba(248,113,113,0.15));
+      --aq-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 10px;
+      width: 100%;
+      min-width: 290px;
+      max-width: 380px;
+      font: 12.5px/1.4 var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif);
+      color: var(--aq-text);
+      background: var(--aq-bg);
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--aq-muted);
+      flex-shrink: 0;
+    }
+    .dot.ok { background: var(--aq-ok); }
+    .dot.warn { background: var(--aq-warn); }
+    .dot.err { background: var(--aq-err); }
+    .title {
+      font-weight: 600;
+      font-size: 13px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ver {
+      font-family: var(--aq-mono);
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--aq-surface);
+      border: 1px solid var(--aq-border);
+      color: var(--aq-sec);
+      white-space: nowrap;
+    }
+    .badge {
+      font-size: 10px;
+      font-weight: 500;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--aq-border);
+      color: var(--aq-muted);
+      white-space: nowrap;
+    }
+    .badge.ok { color: var(--aq-ok); background: var(--aq-ok-soft); border-color: transparent; }
+    .badge.warn { color: var(--aq-warn); background: var(--aq-warn-soft); border-color: transparent; }
+    .badge.err { color: var(--aq-err); background: var(--aq-err-soft); border-color: transparent; }
+    .seg-row {
+      display: flex;
+      gap: 6px;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+    .seg {
+      display: inline-flex;
+      gap: 2px;
+      padding: 2px;
+      background: var(--aq-surface);
+      border: 1px solid var(--aq-border);
+      border-radius: 7px;
+    }
+    .seg button {
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--aq-muted);
+      font: 500 11px/1.2 inherit;
+      padding: 3px 7px;
+      cursor: pointer;
+    }
+    .seg button.active {
+      background: var(--aq-card);
+      color: var(--aq-text);
+      border-color: var(--aq-border-strong);
+      font-weight: 600;
+    }
+    .card {
+      background: var(--aq-card);
+      border: 1px solid var(--aq-border);
+      border-radius: 9px;
+      padding: 9px 11px;
+      margin-bottom: 7px;
+    }
+    .pool-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+    .pool-name-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--aq-sec);
+    }
+    .pdot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--aq-gem);
+      flex-shrink: 0;
+    }
+    .pdot.cla { background: var(--aq-cla); }
+    .pool-pct {
+      font-family: var(--aq-mono);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      font-size: 12.5px;
+      color: var(--aq-gem-txt);
+    }
+    .pool-pct.cla { color: var(--aq-cla-txt); }
+    .pool-pct.warn { color: var(--aq-warn); }
+    .pool-pct.err { color: var(--aq-err); }
+    .pool-pct.self { color: var(--aq-text); }
+    .bar {
+      height: 3.5px;
+      border-radius: 999px;
+      background: var(--aq-track);
+      overflow: hidden;
+      margin-bottom: 5px;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--aq-gem), var(--aq-gem-2));
+      transition: width 0.2s ease;
+    }
+    .bar-fill.cla { background: linear-gradient(90deg, var(--aq-cla), var(--aq-cla-2)); }
+    .bar-fill.warn { background: var(--aq-warn); }
+    .bar-fill.err { background: var(--aq-err); }
+    .meta {
+      font-family: var(--aq-mono);
+      font-size: 10.5px;
+      color: var(--aq-muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .actions {
+      display: flex;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .btn {
+      flex: 1 1 0;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 7px;
+      border: 1px solid var(--aq-border);
+      background: var(--aq-card);
+      color: var(--aq-sec);
+      font: 500 11.5px/1.2 inherit;
+      cursor: pointer;
+    }
+    .btn:hover:not(:disabled) {
+      border-color: var(--aq-border-strong);
+      background: var(--aq-surface);
+      color: var(--aq-text);
+    }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .hint {
+      margin-top: 7px;
+      font-size: 10.5px;
+      color: var(--aq-muted);
+      text-align: center;
+    }
+    .skeleton {
+      padding: 18px 10px;
+      text-align: center;
+      color: var(--aq-muted);
+      font-size: 12px;
+    }
+    .notice {
+      margin-top: 6px;
+      font-size: 11px;
+      padding: 5px 8px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+    }
+    .notice.err { color: var(--aq-err); background: var(--aq-err-soft); }
+    .notice.ok { color: var(--aq-ok); background: var(--aq-ok-soft); }
+  </style>
+</head>
+<body>
+  <div id="root"><div class="skeleton">Loading…</div></div>
+  <script type="module">
+    import { App } from '@modelcontextprotocol/ext-apps';
+
+    const root = document.getElementById('root');
+    const WINDOWS = ['5h', '7d', 'today', '30d'];
+
+    let app = null;
+    let payload = null;
+    let locale = 'zh-CN';
+    let windowVisible = true;
+    let loading = true;
+    let busy = false;
+    let notice = null;
+    let countdownTimer = null;
+
+    function isZh() {
+      return String(locale || '').toLowerCase().startsWith('zh');
+    }
+
+    function t() {
+      return isZh()
+        ? {
+            loading: '正在读取额度快照…',
+            loadErr: '连接插件失败，请重试。',
+            retry: '重试',
+            unconfigured: '尚未完成拼车配置。请前往「插件 → AGY Scout → 设置」填写服务端地址、拼车码与邮箱。',
+            connected: '已连接',
+            paused: '已暂停',
+            error: '异常',
+            setup: '未配置',
+            remaining: '剩余',
+            used: '已用',
+            today: '今日',
+            selfTitle: '我的配额',
+            refresh: '同步',
+            official: '官方余量',
+            openHint: '左侧导航「AGY 额度」查看完整看板',
+            officialTag: '官方',
+            refTag: '参考',
+            resetIn: (s) => `${s}后重置`,
+            resetSoon: '即将重置',
+            teamShare: (p) => `全队 ${p.toFixed(1)}%`,
+          }
+        : {
+            loading: 'Loading quota snapshot…',
+            loadErr: 'Unable to reach plugin. Please retry.',
+            retry: 'Retry',
+            unconfigured: 'Setup incomplete. Open Plugin Settings to configure Server URL, Carpool Code, and Email.',
+            connected: 'Connected',
+            paused: 'Paused',
+            error: 'Error',
+            setup: 'Setup',
+            remaining: 'Left',
+            used: 'Used',
+            today: 'Today',
+            selfTitle: 'My Quota',
+            refresh: 'Sync',
+            official: 'Official',
+            openHint: 'Open AGY Scout in sidebar for full view',
+            officialTag: 'official',
+            refTag: 'ref',
+            resetIn: (s) => `Resets in ${s}`,
+            resetSoon: 'Resetting soon',
+            teamShare: (p) => `${p.toFixed(1)}% team`,
+          };
+    }
+
+    function fmtCountdown(iso) {
+      if (!iso) return '';
+      const ms = Date.parse(iso) - Date.now();
+      if (!Number.isFinite(ms)) return '';
+      if (ms <= 0) return t().resetSoon;
+      const mins = Math.floor(ms / 60000);
+      const d = Math.floor(mins / 1440);
+      const h = Math.floor((mins % 1440) / 60);
+      const m = mins % 60;
+      const zh = isZh();
+      const body = d > 0
+        ? (zh ? `${d}天${h}小时` : `${d}d ${h}h`)
+        : h > 0
+          ? (zh ? `${h}小时${m}分` : `${h}h ${m}m`)
+          : (zh ? `${Math.max(1, m)}分` : `${Math.max(1, m)}m`);
+      return t().resetIn(body);
+    }
+
+    function fmtUsd(v) {
+      const n = Number(v || 0);
+      if (!Number.isFinite(n) || n <= 0) return '$0.00';
+      return n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`;
+    }
+
+    function el(tag, props, children) {
+      const node = document.createElement(tag);
+      if (props) {
+        if (props.className) node.className = props.className;
+        if (props.text !== undefined) node.textContent = String(props.text);
+        if (props.disabled !== undefined) node.disabled = Boolean(props.disabled);
+        if (props.type) node.type = props.type;
+        if (props.style) Object.assign(node.style, props.style);
+        if (props.onclick) node.addEventListener('click', props.onclick);
+      }
+      if (children) {
+        for (const ch of children) {
+          if (ch) node.append(ch);
+        }
+      }
+      return node;
+    }
+
+    function applyHostContext() {
+      if (!app) return;
+      const ctx = app.getHostContext() || {};
+      if (ctx.theme) {
+        document.documentElement.style.colorScheme = ctx.theme;
+      }
+      const vars = (ctx.styles && ctx.styles.variables) || {};
+      for (const [k, v] of Object.entries(vars)) {
+        document.documentElement.style.setProperty(k, v);
+      }
+      const c = ctx.cindy || {};
+      if (c.window && typeof c.window.visible === 'boolean') {
+        windowVisible = c.window.visible;
+        if (!windowVisible) stopTimer();
+        else startTimer();
+      }
+    }
+
+    function stopTimer() {
+      if (countdownTimer) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+    }
+
+    function startTimer() {
+      stopTimer();
+      if (!windowVisible || !payload) return;
+      countdownTimer = setInterval(() => {
+        if (!windowVisible) return;
+        render();
+      }, 30000);
+    }
+
+    function renderPoolCard(key, p, mode) {
+      const isCla = key === 'claude_gpt';
+      const label = isCla ? 'Claude/GPT' : 'Gemini';
+      const hasOff = Boolean(p.official_available || p.has_official_snapshot);
+      const used = hasOff && p.official_remaining_pct !== undefined
+        ? Math.max(0, 100 - Number(p.official_remaining_pct))
+        : Number(p.used_pct ?? p.usage_pct_of_cap ?? 0);
+      const rem = hasOff && p.official_remaining_pct !== undefined
+        ? Number(p.official_remaining_pct)
+        : Math.max(0, Math.min(100, 100 - used));
+      const isRem = mode === 'remaining';
+      const width = Math.max(0, Math.min(100, isRem ? rem : used));
+      const toneClass = (isRem ? rem <= 5 : used >= 95)
+        ? 'err'
+        : (isRem ? rem <= 25 : used >= 75)
+          ? 'warn'
+          : isCla
+            ? 'cla'
+            : '';
+      const pctText = isRem
+        ? `${t().remaining} ${rem.toFixed(1)}%`
+        : `${t().used} ${used.toFixed(1)}%`;
+      const resetTxt = fmtCountdown(p.official_reset_at || p.reset_time || '');
+
+      return el('div', { className: 'card' }, [
+        el('div', { className: 'pool-top' }, [
+          el('span', { className: 'pool-name-wrap' }, [
+            el('span', { className: `pdot ${isCla ? 'cla' : ''}` }),
+            el('span', { text: `${label} · ${hasOff ? t().officialTag : t().refTag}` }),
+          ]),
+          el('span', { className: `pool-pct ${toneClass}`, text: pctText }),
+        ]),
+        el('div', { className: 'bar' }, [
+          el('div', { className: `bar-fill ${toneClass}`, style: { width: `${width}%` } }),
+        ]),
+        el('div', { className: 'meta' }, [
+          el('span', { text: `${fmtUsd(p.spent_usd ?? p.cost_usd)} / ${fmtUsd(p.effective_cap_usd ?? p.pool_cap_usd)}` }),
+          resetTxt ? el('span', { text: resetTxt }) : null,
+        ]),
+      ]);
+    }
+
+    function render() {
+      const c = t();
+      root.replaceChildren();
+
+      if (loading) {
+        root.append(el('div', { className: 'skeleton', text: c.loading }));
+        return;
+      }
+
+      if (!payload || !payload.snapshot) {
+        root.append(
+          el('div', { className: 'card' }, [
+            el('div', { text: (notice && notice.text) || c.loadErr }),
+            el('div', { className: 'actions' }, [
+              el('button', { type: 'button', className: 'btn', text: c.retry, onclick: () => void boot(true) }),
+            ]),
+          ])
+        );
+        return;
+      }
+
+      const snap = payload.snapshot;
+      const conn = snap.connection || {};
+      const win = snap.dashboardWindow || '7d';
+      const mode = snap.displayMode === 'used' ? 'used' : 'remaining';
+      const ver = snap.pluginVersion || '0.1.30';
+
+      const statusLabel =
+        conn.status === 'unconfigured'
+          ? c.setup
+          : conn.paused
+            ? c.paused
+            : conn.status === 'error'
+              ? c.error
+              : c.connected;
+      const statusTone =
+        conn.status === 'error' ? 'err' : conn.paused ? 'warn' : conn.status === 'connected' ? 'ok' : '';
+
+      root.append(
+        el('div', { className: 'head' }, [
+          el('div', { className: 'brand' }, [
+            el('span', { className: `dot ${statusTone}` }),
+            el('span', { className: 'title', text: conn.carpoolName || 'AGY Scout' }),
+            el('span', { className: 'ver', text: `v${ver}` }),
+          ]),
+          el('span', { className: `badge ${statusTone}`, text: statusLabel }),
+        ])
+      );
+
+      if (conn.status === 'unconfigured') {
+        root.append(el('div', { className: 'card', text: c.unconfigured }));
+        root.append(el('div', { className: 'hint', text: c.openHint }));
+        return;
+      }
+
+      root.append(
+        el('div', { className: 'seg-row' }, [
+          el(
+            'div',
+            { className: 'seg' },
+            WINDOWS.map((w) =>
+              el('button', {
+                type: 'button',
+                className: w === win ? 'active' : '',
+                text: w === 'today' ? c.today : w,
+                disabled: busy,
+                onclick: () => void updateState({ window: w }),
+              })
+            )
+          ),
+          el('div', { className: 'seg' }, [
+            el('button', {
+              type: 'button',
+              className: mode === 'remaining' ? 'active' : '',
+              text: c.remaining,
+              disabled: busy,
+              onclick: () => void updateState({ displayMode: 'remaining' }),
+            }),
+            el('button', {
+              type: 'button',
+              className: mode === 'used' ? 'active' : '',
+              text: c.used,
+              disabled: busy,
+              onclick: () => void updateState({ displayMode: 'used' }),
+            }),
+          ]),
+        ])
+      );
+
+      const dash = snap.dashboard;
+      const members = (dash && Array.isArray(dash.members) && dash.members) || [];
+      const self = members.find((m) => m && m.is_self) || null;
+      if (self) {
+        const used = Number(self.effective_used_pct ?? self.quota_usage_pct ?? 0);
+        const rem = used >= 100 ? 0 : Math.max(0, 100 - used);
+        const isRem = mode === 'remaining';
+        const val = isRem ? rem : used;
+        const tone = (isRem ? rem <= 5 : used >= 95) ? 'err' : (isRem ? rem <= 25 : used >= 75) ? 'warn' : '';
+        root.append(
+          el('div', { className: 'card' }, [
+            el('div', { className: 'pool-top' }, [
+              el('span', { className: 'pool-name-wrap', text: c.selfTitle }),
+              el('span', {
+                className: `pool-pct ${tone || 'self'}`,
+                text: `${isRem ? c.remaining : c.used} ${val.toFixed(1)}%`,
+              }),
+            ]),
+            el('div', { className: 'bar' }, [
+              el('div', { className: `bar-fill ${tone}`, style: { width: `${Math.max(0, Math.min(100, val))}%` } }),
+            ]),
+            el('div', { className: 'meta' }, [
+              el('span', { text: `${fmtUsd(self.cost_usd)} / ${fmtUsd(self.effective_cap_usd ?? self.quota_cap_usd)}` }),
+              el('span', { text: c.teamShare(Number(self.team_share_pct || 0)) }),
+            ]),
+          ])
+        );
+      }
+
+      const pools = (dash && dash.team && dash.team.pools) || {};
+      if (pools.gemini) root.append(renderPoolCard('gemini', pools.gemini, mode));
+      if (pools.claude_gpt) root.append(renderPoolCard('claude_gpt', pools.claude_gpt, mode));
+
+      root.append(
+        el('div', { className: 'actions' }, [
+          el('button', {
+            type: 'button',
+            className: 'btn',
+            text: c.refresh,
+            disabled: busy,
+            onclick: () => void runRefresh(),
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn',
+            text: c.official,
+            disabled: busy,
+            onclick: () => void runSyncOfficial(),
+          }),
+        ])
+      );
+
+      if (notice) {
+        root.append(el('div', { className: `notice ${notice.tone}`, text: notice.text }));
+      }
+      root.append(el('div', { className: 'hint', text: c.openHint }));
+    }
+
+    function parseToolJson(res) {
+      if (res && res.structuredContent && typeof res.structuredContent === 'object') {
+        return res.structuredContent;
+      }
+      const txt = res && Array.isArray(res.content)
+        ? res.content.filter((b) => b && b.type === 'text').map((b) => b.text).join('')
+        : '';
+      return txt ? JSON.parse(txt) : null;
+    }
+
+    async function updateState(args) {
+      if (!app || busy) return;
+      busy = true;
+      notice = null;
+      render();
+      try {
+        const res = await app.callServerTool(
+          { name: 'agy_scout_popover_state', arguments: args || {} },
+          { timeout: 20000, maxTotalTimeout: 20000 }
+        );
+        if (res.isError) throw new Error('Request failed');
+        const next = parseToolJson(res);
+        if (next) {
+          payload = next;
+          if (next.locale) locale = next.locale;
+        }
+      } catch (err) {
+        notice = { tone: 'err', text: err instanceof Error ? err.message : t().loadErr };
+      } finally {
+        busy = false;
+        render();
+      }
+    }
+
+    async function runRefresh() {
+      if (!app || busy) return;
+      busy = true;
+      notice = null;
+      render();
+      try {
+        await app.callServerTool(
+          { name: 'agy_scout_sync', arguments: {} },
+          { timeout: 60000, maxTotalTimeout: 60000 }
+        );
+        const res = await app.callServerTool(
+          { name: 'agy_scout_popover_state', arguments: {} },
+          { timeout: 15000, maxTotalTimeout: 15000 }
+        );
+        const next = parseToolJson(res);
+        if (next) {
+          payload = next;
+          if (next.locale) locale = next.locale;
+        }
+      } catch (err) {
+        notice = { tone: 'err', text: err instanceof Error ? err.message : t().loadErr };
+      } finally {
+        busy = false;
+        render();
+      }
+    }
+
+    async function runSyncOfficial() {
+      if (!app || busy) return;
+      busy = true;
+      notice = null;
+      render();
+      try {
+        const res = await app.callServerTool(
+          { name: 'agy_scout_sync_official', arguments: {} },
+          { timeout: 90000, maxTotalTimeout: 90000 }
+        );
+        const txt = Array.isArray(res.content)
+          ? res.content.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n')
+          : '';
+        if (res.isError) {
+          notice = { tone: 'err', text: txt || 'Failed' };
+        } else {
+          notice = { tone: 'ok', text: txt || 'OK' };
+          const stateRes = await app.callServerTool(
+            { name: 'agy_scout_popover_state', arguments: {} },
+            { timeout: 15000, maxTotalTimeout: 15000 }
+          );
+          const next = parseToolJson(stateRes);
+          if (next) {
+            payload = next;
+            if (next.locale) locale = next.locale;
+          }
+        }
+      } catch (err) {
+        notice = { tone: 'err', text: err instanceof Error ? err.message : 'Failed' };
+      } finally {
+        busy = false;
+        render();
+      }
+    }
+
+    async function boot(isRetry) {
+      if (isRetry && app) {
+        try { await app.close(); } catch {}
+        app = null;
+      }
+      loading = true;
+      notice = null;
+      render();
+
+      try {
+        app = new App({ name: 'AGY Scout', version: '0.1.30' }, {}, { autoResize: true });
+        app.onhostcontextchanged = applyHostContext;
+        app.onteardown = async () => {
+          stopTimer();
+          return {};
+        };
+        await app.connect(undefined, { timeout: 10000, maxTotalTimeout: 10000 });
+        applyHostContext();
+        const res = await app.callServerTool(
+          { name: 'agy_scout_popover_state', arguments: {} },
+          { timeout: 15000, maxTotalTimeout: 15000 }
+        );
+        if (res.isError) throw new Error(t().loadErr);
+        payload = parseToolJson(res);
+        if (payload && payload.locale) locale = payload.locale;
+        loading = false;
+        startTimer();
+        render();
+      } catch (err) {
+        loading = false;
+        notice = { tone: 'err', text: err instanceof Error ? err.message : t().loadErr };
+        render();
+      }
+    }
+
+    void boot(false);
+  </script>
+</body>
+</html>

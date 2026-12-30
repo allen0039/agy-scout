@@ -1,0 +1,299 @@
+{
+  "schemaVersion": 3,
+  "id": "agy-scout",
+  "name": "AGY Scout",
+  "description": "Monitor shared Antigravity carpool quotas, guardrail alerts, and official reset countdowns with read-only local log sync.",
+  "whenToUse": "When the user asks about AGY or Antigravity carpool quota, remaining allowance, team usage ranking, reset times, risk guardrail alerts, collector status, or syncing local usage or official quota to an agy-scout server.",
+  "icon": "assets/icon.png",
+  "readme": {
+    "en": "intro/en.md",
+    "zh-CN": "intro/zh-CN.md"
+  },
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "version": "0.1.30",
+  "minCindyVersion": "0.1.216",
+  "entry": "main.js",
+  "launch": "resident",
+  "command": "agy",
+  "githubRelease": "allen0039/agy-scout",
+  "mainView": {
+    "title": "AGY Scout",
+    "icon": "chart-column",
+    "navIcon": "assets/nav.svg",
+    "html": "main-view.html"
+  },
+  "settingsHtml": "settings.html",
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "json-rpc-stdio",
+    "lifecycle": "resident",
+    "secretBindings": [
+      {
+        "key": "carpool_code",
+        "label": "Carpool Code",
+        "methods": [
+          "auth/join",
+          "auth/rebind"
+        ],
+        "hint": "Carpool invite code (e.g. AGYS-XXXX-XXXX-XXXX)."
+      },
+      {
+        "key": "enroll_token",
+        "label": "One-Time Enroll Token",
+        "methods": [
+          "auth/rebind"
+        ],
+        "hint": "Optional admin-issued token (agys_enr_...) used only when rebinding an existing member."
+      }
+    ]
+  },
+  "setup": {
+    "requires": [
+      {
+        "anyOf": [
+          "secret:carpool_code"
+        ]
+      },
+      {
+        "anyOf": [
+          {
+            "kv": "server_url",
+            "label": "Server URL"
+          }
+        ]
+      },
+      {
+        "anyOf": [
+          {
+            "kv": "email",
+            "label": "Google Email"
+          }
+        ]
+      }
+    ]
+  },
+  "tools": [
+    {
+      "name": "agy_scout_status",
+      "description": "Read the current AGY Scout collector status, connection state, local account match result, and cached sync counters without modifying remote state.",
+      "exposure": "startup",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "agy_scout_dashboard",
+      "description": "Fetch the shared carpool quota dashboard from the configured agy-scout server, including dual-pool balances, reset countdowns, member usage rankings, and active guardrail alerts.",
+      "exposure": "startup",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "window": {
+            "type": "string",
+            "title": "Time Window",
+            "description": "Quota window to query: 5h, 7d (default), today, or 30d.",
+            "enum": [
+              "5h",
+              "7d",
+              "today",
+              "30d"
+            ]
+          },
+          "pool": {
+            "type": "string",
+            "title": "Quota Pool",
+            "description": "Model pool filter: all (default), gemini, or claude_gpt.",
+            "enum": [
+              "all",
+              "gemini",
+              "claude_gpt"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "agy_scout_sync",
+      "description": "Run a read-only incremental scan of local Antigravity and Orca transcript logs, filter strictly by the configured Google email, and upload anonymized token statistics to the configured agy-scout server.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "rescan": {
+            "type": "boolean",
+            "title": "Rescan All Logs",
+            "description": "Set to true to reset local file byte offsets and rescan all discovered transcript logs from the beginning."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "agy_scout_sync_official",
+      "description": "Run local read-only `agy usage --json`, verify the active CLI email matches the bound member email, and upload only the four whitelisted official remaining-quota buckets and reset times to the configured agy-scout server.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "agy_scout_popover_state",
+      "description": "App-only endpoint for the status bar popover to read or switch window, pool, and display mode state.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "window": {
+            "type": "string",
+            "title": "Time Window",
+            "description": "Optional quota window to switch to: 5h, 7d, today, or 30d.",
+            "enum": [
+              "5h",
+              "7d",
+              "today",
+              "30d"
+            ]
+          },
+          "pool": {
+            "type": "string",
+            "title": "Quota Pool",
+            "description": "Optional pool filter to switch to: all, gemini, or claude_gpt.",
+            "enum": [
+              "all",
+              "gemini",
+              "claude_gpt"
+            ]
+          },
+          "displayMode": {
+            "type": "string",
+            "title": "Display Mode",
+            "description": "Optional percentage display mode: remaining or used.",
+            "enum": [
+              "remaining",
+              "used"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  ],
+  "mcpApps": {
+    "ui": {
+      "resources": [
+        {
+          "uri": "ui://agy-scout/popover",
+          "file": "ui/popover.html",
+          "prefersBorder": true,
+          "localOnly": true,
+          "hostFullscreenButton": false
+        }
+      ],
+      "tools": {
+        "agy_scout_status": {
+          "visibility": [
+            "model",
+            "app"
+          ]
+        },
+        "agy_scout_dashboard": {
+          "visibility": [
+            "model",
+            "app"
+          ]
+        },
+        "agy_scout_sync": {
+          "visibility": [
+            "model",
+            "app"
+          ]
+        },
+        "agy_scout_sync_official": {
+          "visibility": [
+            "model",
+            "app"
+          ]
+        },
+        "agy_scout_popover_state": {
+          "visibility": [
+            "app"
+          ]
+        }
+      }
+    },
+    "host": {
+      "views": [
+        {
+          "id": "quick-popover",
+          "title": "AGY Scout",
+          "resourceUri": "ui://agy-scout/popover",
+          "scope": "global"
+        }
+      ],
+      "contributions": [
+        {
+          "id": "status-bar",
+          "title": "AGY Scout",
+          "position": "statusbar",
+          "kind": "button",
+          "view": "quick-popover",
+          "presentation": "popover",
+          "visible": true
+        }
+      ],
+      "settings": [
+        {
+          "id": "server_url",
+          "title": "Server URL",
+          "description": "Domain or full URL of your agy-scout server.",
+          "type": "string",
+          "default": "",
+          "maxLength": 512
+        },
+        {
+          "id": "email",
+          "title": "Google Email",
+          "description": "Member Google email used for identity binding and strict local log filtering.",
+          "type": "string",
+          "default": "",
+          "maxLength": 254
+        },
+        {
+          "id": "sync_interval_sec",
+          "title": "Background Sync Interval (s)",
+          "description": "Interval for background log scanning and anonymized usage upload (10-300 seconds).",
+          "type": "number",
+          "default": 15,
+          "min": 10,
+          "max": 300
+        },
+        {
+          "id": "paused",
+          "title": "Pause Upload",
+          "description": "When enabled, stop uploading usage records and send only paused heartbeats.",
+          "type": "boolean",
+          "default": false
+        },
+        {
+          "id": "status_bar_enabled",
+          "title": "Show Status Bar Summary",
+          "description": "Display your 7-day quota summary in the task status bar.",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "id": "sync_official_quota",
+          "title": "Auto-Sync Official Quota",
+          "description": "Periodically run read-only `agy usage --json` (at most every 30 min with new usage) and upload official remaining percentages.",
+          "type": "boolean",
+          "default": false
+        }
+      ]
+    }
+  }
+}

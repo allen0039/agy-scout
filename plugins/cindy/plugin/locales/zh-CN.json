@@ -1,0 +1,77 @@
+{
+  "name": "AGY Scout",
+  "description": "监控 Antigravity 拼车车队额度、风控告警与官方重置倒计时，支持本机日志只读脱敏同步。",
+  "whenToUse": "用户询问 AGY 或 Antigravity 拼车额度、剩余配额、全队用量排行、双池重置时间、风控规则告警、采集状态，或要同步本机用量和官方余量到 agy-scout 服务端时。",
+  "mainView": {
+    "title": "AGY 额度"
+  },
+  "node": {
+    "secretBindings": {
+      "carpool_code": {
+        "label": "拼车码",
+        "hint": "车队拼车码（如 AGYS-XXXX-XXXX-XXXX）。"
+      },
+      "enroll_token": {
+        "label": "一次性授权码",
+        "hint": "可选；仅在为已有成员重绑设备时填写管理员签发的 agys_enr_... 授权码。"
+      }
+    }
+  },
+  "setup": {
+    "kv": {
+      "server_url": {
+        "label": "服务端地址"
+      },
+      "email": {
+        "label": "Google 邮箱"
+      }
+    }
+  },
+  "tools": {
+    "agy_scout_status": {
+      "description": "只读查询当前 AGY Scout 采集器状态、车队连接状态、本机账号匹配结果与同步统计，不修改远端数据。"
+    },
+    "agy_scout_dashboard": {
+      "description": "从已配置的 agy-scout 服务端拉取全队配额看板，包含双池余额、重置倒计时、成员用量排行及触发的风控规则。",
+      "parameters": {
+        "/properties/window": {
+          "title": "时间窗口",
+          "description": "查询窗口：5h、7d（默认）、today 或 30d。"
+        },
+        "/properties/pool": {
+          "title": "配额池",
+          "description": "配额池筛选：all（默认）、gemini 或 claude_gpt。"
+        }
+      }
+    },
+    "agy_scout_sync": {
+      "description": "只读增量扫描本机 Antigravity 与 Orca 日志，按绑定 Google 邮箱严格过滤后，将脱敏 token 统计上报至 agy-scout 服务端。",
+      "parameters": {
+        "/properties/rescan": {
+          "title": "全量重扫",
+          "description": "设为 true 时清空本机字节偏移，从头重新扫描全部已发现日志。"
+        }
+      }
+    },
+    "agy_scout_sync_official": {
+      "description": "在本机只读执行 `agy usage --json`，校验当前 CLI 账号与绑定邮箱一致后，仅上传 4 个白名单官方余量桶与重置时间。"
+    },
+    "agy_scout_popover_state": {
+      "description": "仅供状态栏弹层读取或切换时间窗口、配额池与剩余/已用显示模式。",
+      "parameters": {
+        "/properties/window": {
+          "title": "时间窗口",
+          "description": "可选切换目标窗口：5h、7d、today 或 30d。"
+        },
+        "/properties/pool": {
+          "title": "配额池",
+          "description": "可选切换目标池：all、gemini 或 claude_gpt。"
+        },
+        "/properties/displayMode": {
+          "title": "显示模式",
+          "description": "可选百分比显示模式：remaining 或 used。"
+        }
+      }
+    }
+  }
+}

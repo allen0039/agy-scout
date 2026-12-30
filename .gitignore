@@ -15,3 +15,4 @@ local.db
 state.json
 agent.log
 agent.log.1
+plugins/cindy/plugin/*.cindy

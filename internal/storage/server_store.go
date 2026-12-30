@@ -33,6 +33,7 @@ const (
 	ClientTypeGo     = "go"
 	ClientTypeOrca   = "orca"
 	ClientTypeMagpie = "magpie"
+	ClientTypeCindy  = "cindy"
 
 	// 官方配额来源常量。
 	QuotaSourceCLI    = "cli"
@@ -2476,7 +2477,7 @@ func (s *ServerStore) DeleteSession(plainToken string) error {
 
 // --- Members & Tokens ---
 
-// NormalizeClientType 将各端上报的 client_type / 旧版 client 别名归一化为 go | orca | magpie。
+// NormalizeClientType 将各端上报的 client_type / 旧版 client 别名归一化为 go | orca | magpie | cindy。
 func NormalizeClientType(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	switch {
@@ -2484,6 +2485,8 @@ func NormalizeClientType(raw string) string {
 		return ClientTypeOrca
 	case s == ClientTypeMagpie || strings.HasPrefix(s, "magpie"):
 		return ClientTypeMagpie
+	case s == ClientTypeCindy || strings.HasPrefix(s, "cindy"):
+		return ClientTypeCindy
 	default:
 		return ClientTypeGo
 	}

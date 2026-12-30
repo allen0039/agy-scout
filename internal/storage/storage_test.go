@@ -2690,3 +2690,49 @@ func TestMemberShareAndOverrideNaNInfGuards(t *testing.T) {
 		t.Fatalf("expected NaN/Inf overrides to be deleted, got %+v", ovs)
 	}
 }
+
+func TestNormalizeClientTypeCindy(t *testing.T) {
+	if got := NormalizeClientType("cindy"); got != ClientTypeCindy {
+		t.Fatalf("NormalizeClientType(cindy) = %q, want %q", got, ClientTypeCindy)
+	}
+	if got := NormalizeClientType("cindy-plugin/0.1.30"); got != ClientTypeCindy {
+		t.Fatalf("NormalizeClientType(cindy-plugin/0.1.30) = %q, want %q", got, ClientTypeCindy)
+	}
+
+	store, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp := boot.DefaultCarpool
+	code := boot.DefaultCarpoolCode
+
+	goJoin, err := store.JoinCarpoolByCodeWithProof(code, "member@gmail.com", "Member", ClientTypeGo, "dev-shared-01", "go", "darwin/arm64", "0.1.30", "", "")
+	if err != nil {
+		t.Fatalf("join go: %v", err)
+	}
+	cindyJoin, err := store.JoinCarpoolByCodeWithProof(code, "member@gmail.com", "Member", ClientTypeCindy, "dev-shared-01", "cindy", "darwin/arm64", "0.1.30", goJoin.DeviceToken, "")
+	if err != nil {
+		t.Fatalf("join cindy: %v", err)
+	}
+	if cindyJoin.TokenID == goJoin.TokenID {
+		t.Fatalf("expected cindy join to allocate a distinct token slot from go")
+	}
+
+	devices, err := store.ListMemberDevices(cp.ID, goJoin.Member.ID)
+	if err != nil {
+		t.Fatalf("ListMemberDevices: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, d := range devices {
+		seen[d.ClientType] = true
+	}
+	if !seen[ClientTypeGo] || !seen[ClientTypeCindy] {
+		t.Fatalf("expected both go and cindy client_type devices, got %+v", devices)
+	}
+}
