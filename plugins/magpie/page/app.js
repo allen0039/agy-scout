@@ -1368,18 +1368,6 @@
     const roleBadge = m.role === 'captain' || m.role === 'admin' ? '<span class="badge badge-gemini">管理员</span>' : '';
     const selfBadge = m.is_self ? '<span class="badge badge-ok">我</span>' : '';
 
-    let refLineHTML = '';
-    if (activePool === 'all' && !isLedger && isEnabled && dualPools) {
-      const refParts = [];
-      const gRef = Number(dualPools.gemini?.reference_cap_usd || 0);
-      const cRef = Number(dualPools.claude_gpt?.reference_cap_usd || 0);
-      if (Number.isFinite(gRef) && gRef > 0) refParts.push(`G ${fmtUsdRef(gRef)}`);
-      if (Number.isFinite(cRef) && cRef > 0) refParts.push(`C ${fmtUsdRef(cRef)}`);
-      if (refParts.length > 0) {
-        refLineHTML = `<div class="mc-ref-line num" title="各池参考额上限（按成员当前份额计算）">参考 ${escapeHTML(refParts.join(' · '))}</div>`;
-      }
-    }
-
     const rows = [];
     if (isLedger) {
       if (dualPools) {
@@ -1407,13 +1395,49 @@
     }
     rows.push(mcDetailShareRow(m.team_share_pct, hasBench, benchPct));
 
-    const capSummary = isLedger
-      ? `<div class="member-cap num">${ledgerLabel} 账单 · 占全队 ${fmtPct(m.team_share_pct)}</div>`
-      : dualPools
-        ? `<div class="member-cap num" title="${escapeHTML(`Gemini ${gDm.capNote}均摊 ${fmtUSD(dualPools.gemini.cap_usd)} · Claude ${cDm.capNote}均摊 ${fmtUSD(dualPools.claude_gpt.cap_usd)}`)}">G ${gDm.hasDynamicCap ? `${gDm.capTag}≈` : '参'}${fmtUSD(dualPools.gemini.cap_usd)} · C ${cDm.hasDynamicCap ? `${cDm.capTag}≈` : '参'}${fmtUSD(dualPools.claude_gpt.cap_usd)}</div>`
-        : dm.hasDynamicCap
-          ? `<div class="member-cap num" title="${escapeHTML(dm.isCalibrated ? '按官方实时校准反推满池均摊' : '按用量与历史基线推算满池均摊')}">${escapeHTML(dm.capTag)}均摊 ≈ ${fmtUSD(dm.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(dm.referenceCapUsd)}</div>`
-          : `<div class="member-cap num">参考均摊 ${fmtUSD(dm.effectiveCapUsd)}</div>`;
+    let capSummary = '';
+    if (isLedger) {
+      capSummary = `<div class="member-cap num">${ledgerLabel} 账单 · 占全队 ${fmtPct(m.team_share_pct)}</div>`;
+    } else if (isEnabled) {
+      if (dualPools) {
+        const parts = [];
+        const titleParts = [];
+        for (const [letter, label, pq, pd] of [
+          ['G', 'Gemini', dualPools.gemini, gDm],
+          ['C', 'Claude/GPT', dualPools.claude_gpt, cDm],
+        ]) {
+          const eff = Number(pq?.cap_usd || 0);
+          const ref = Number(pq?.reference_cap_usd || 0);
+          if (pd && pd.hasDynamicCap && eff > 0) {
+            parts.push(`<strong>${letter} ${escapeHTML(pd.capTag)} ≈ ${fmtUsdRef(eff)}</strong>${ref > 0 ? ` (参 ${fmtUsdRef(ref)})` : ''}`);
+            titleParts.push(`${label} ${pd.capNote}均摊 ${fmtUSD(eff)}${ref > 0 ? `（参考 ${fmtUSD(ref)}）` : ''}`);
+          } else if (eff > 0 || ref > 0) {
+            const val = eff > 0 ? eff : ref;
+            parts.push(`${letter} 参 ${fmtUsdRef(val)}`);
+            titleParts.push(`${label} 参考均摊 ${fmtUSD(val)}`);
+          }
+        }
+        if (parts.length > 0) {
+          capSummary = `<div class="member-cap num" title="${escapeHTML(titleParts.join(' · '))}">${parts.join(' · ')}</div>`;
+        }
+      } else {
+        const usePoolQuota = Boolean(singlePq && singlePd);
+        const effCap = usePoolQuota ? Number(singlePq.cap_usd || dm.effectiveCapUsd || 0) : dm.effectiveCapUsd;
+        const refCap = usePoolQuota ? Number(singlePq.reference_cap_usd || dm.referenceCapUsd || 0) : dm.referenceCapUsd;
+        const hasDynamic = usePoolQuota ? Boolean(singlePd.hasDynamicCap && effCap > 0) : Boolean(dm.hasDynamicCap && effCap > 0);
+        const capTag = usePoolQuota ? singlePd.capTag : dm.capTag;
+        const capTitle = usePoolQuota
+          ? `${singleKey === 'claude_gpt' ? 'Claude/GPT' : 'Gemini'} ${singlePd.capNote}均摊 ${fmtUSD(effCap)}${refCap > 0 ? `（参考 ${fmtUSD(refCap)}）` : ''}`
+          : dm.isCalibrated
+            ? '按官方实时校准反推满池均摊'
+            : '按用量与历史基线推算满池均摊';
+        if (hasDynamic) {
+          capSummary = `<div class="member-cap num" title="${escapeHTML(capTitle)}"><strong>${escapeHTML(capTag)}均摊 ≈ ${fmtUsdRef(effCap)}</strong>${refCap > 0 ? ` · 参考 ${fmtUsdRef(refCap)}` : ''}</div>`;
+        } else if (effCap > 0) {
+          capSummary = `<div class="member-cap num">参考均摊 ${fmtUsdRef(effCap)}</div>`;
+        }
+      }
+    }
 
     return `
     <article id="member-card-${escapeHTML(memberKey)}" data-member-card-id="${escapeHTML(memberKey)}" class="card member-card mc-detail ${cardTone}${m.is_self ? ' is-self' : ''}${!isEnabled ? ' is-disabled' : ''}">
@@ -1428,7 +1452,6 @@
             ${renderMemberMatchBadge(m)}
             ${tgBadge}
             ${calibBadge}
-            ${verdictHTML}
           </div>
           <div class="member-email-line">
             ${emailDisplay ? `<span class="member-email-code">${escapeHTML(emailDisplay)}</span>` : ''}
@@ -1438,12 +1461,14 @@
           </div>
         </div>
         <div class="member-cost-box">
-          <div class="member-cost num">${fmtUSD(m.cost_usd)}</div>
+          <div class="member-cost-row">
+            ${verdictHTML}
+            <div class="member-cost num">${fmtUSD(m.cost_usd)}</div>
+          </div>
           ${capSummary}
         </div>
       </div>
 
-      ${refLineHTML}
       <div class="mc-rows">${rows.join('')}</div>
 
       <div class="token-strip">

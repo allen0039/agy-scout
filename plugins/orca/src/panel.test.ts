@@ -2960,37 +2960,44 @@ test('renderMemberCard 在 all 模式保留独立 G/C 条并渲染参考行、�
 
   const html7d = renderMemberCard(base, 'remaining', 'all', '7d')
   assert.ok(html7d.includes('>G 实测<') && html7d.includes('>C 参考<'), '独立 G/C 条必须保留')
-  assert.ok(html7d.includes('参 G$600 · C$12.5'), `expected compact ref line in: ${html7d}`)
+  assert.ok(html7d.includes('aq-mc-cap-line'), '应渲染均摊对照行')
+  assert.ok(html7d.includes('G实测≈$897') && html7d.includes('(参$600)') && html7d.includes('C参$12.5'), `expected compact cap line in: ${html7d}`)
   assert.ok(html7d.includes('aq-tag-calib') && html7d.includes('校+$20'), '应渲染紧凑校准徽章')
   assert.ok(html7d.includes('校准 +$20.00'), 'title 应包含完整校准金额')
   assert.ok(html7d.includes('aq-tag-tg') && html7d.includes('>TG<'), '应渲染 TG 徽章')
   assert.ok(html7d.includes('已绑定 Telegram 个人通知'))
   assert.ok(!html7d.includes('is-disabled'))
 
-  // 负校准与单池 ref=0 省略
+  // 负校准与单池 cap/ref=0 省略
   const negAndZeroRef: MemberCard = {
     ...base,
     manual_adjustment_usd: -20,
     pool_quotas: {
       gemini: { ...base.pool_quotas!.gemini, reference_cap_usd: 600 },
-      claude_gpt: { ...base.pool_quotas!.claude_gpt, reference_cap_usd: 0 }
+      claude_gpt: { ...base.pool_quotas!.claude_gpt, cap_usd: 0, reference_cap_usd: 0 }
     }
   }
   const htmlNeg = renderMemberCard(negAndZeroRef, 'remaining', 'all', '7d')
   assert.ok(htmlNeg.includes('校-$20'))
-  assert.ok(htmlNeg.includes('参 G$600') && !htmlNeg.includes('C$0'))
+  assert.ok(htmlNeg.includes('G实测≈$897') && htmlNeg.includes('(参$600)') && !htmlNeg.includes('C参') && !htmlNeg.includes('C参$0'))
 
-  // 30d / today 账单窗口不渲染参考行
+  // 单池模式：实测显示对照，纯参考自动去重
+  const htmlGemini = renderMemberCard(base, 'remaining', 'gemini', '7d')
+  assert.ok(htmlGemini.includes('实测均摊≈$897') && htmlGemini.includes('参$600'), `expected single gemini cap line in: ${htmlGemini}`)
+  const htmlClaude = renderMemberCard(base, 'remaining', 'claude_gpt', '7d')
+  assert.ok(htmlClaude.includes('参考均摊 $12.5') && !htmlClaude.includes('· 参'), `expected deduped single claude cap line in: ${htmlClaude}`)
+
+  // 30d / today 账单窗口不渲染均摊对照行
   const html30d = renderMemberCard(base, 'remaining', 'all', '30d')
-  assert.ok(!html30d.includes('aq-mc-ref-line'))
+  assert.ok(!html30d.includes('aq-mc-cap-line'))
   const htmlToday = renderMemberCard(base, 'remaining', 'all', 'today')
-  assert.ok(!htmlToday.includes('aq-mc-ref-line'))
+  assert.ok(!htmlToday.includes('aq-mc-cap-line'))
 
-  // 已停用成员渲染已停用徽章与 is-disabled 且不渲染参考行
+  // 已停用成员渲染已停用徽章与 is-disabled 且不渲染均摊对照行
   const disabledCard = renderMemberCard({ ...base, enabled: false }, 'remaining', 'all', '7d')
   assert.ok(disabledCard.includes('is-disabled'))
   assert.ok(disabledCard.includes('>已停用<'))
-  assert.ok(!disabledCard.includes('aq-mc-ref-line'))
+  assert.ok(!disabledCard.includes('aq-mc-cap-line'))
 
   // Hero 在偏差 >2.5x 时显示低噪琥珀色 参考偏差 徽章与双行元信息条
   const heroMismatch = renderSharedPoolHero(

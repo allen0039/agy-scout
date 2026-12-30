@@ -1353,24 +1353,49 @@ export function renderMemberCard(
     ? '<span class="aq-tag aq-tag-tg" title="已绑定 Telegram 个人通知">TG</span>'
     : ''
 
-  let refLineHtml = ''
-  if (pool === 'all' && !isLedger && isEnabled && isDual && dualG && dualC) {
-    const compactParts: string[] = []
-    const fullParts: string[] = []
-    const gRef = Number(dualG.reference_cap_usd ?? 0)
-    const cRef = Number(dualC.reference_cap_usd ?? 0)
-    if (Number.isFinite(gRef) && gRef > 0) {
-      compactParts.push(`G${formatUsdRefShort(gRef)}`)
-      fullParts.push(`Gemini ${formatUsd(gRef)}`)
-    }
-    if (Number.isFinite(cRef) && cRef > 0) {
-      compactParts.push(`C${formatUsdRefShort(cRef)}`)
-      fullParts.push(`Claude/GPT ${formatUsd(cRef)}`)
-    }
-    if (compactParts.length > 0) {
-      refLineHtml = `<div class="aq-mc-ref-line aq-num" title="${esc(
-        `参考额度：${fullParts.join(' · ')}`
-      )}">${esc(`参 ${compactParts.join(' · ')}`)}</div>`
+  let capLineHtml = ''
+  if (!isLedger && isEnabled) {
+    if (pool === 'all' && isDual && dualG && dualC && gDisp && cDisp) {
+      const compactParts: string[] = []
+      const fullParts: string[] = []
+      const entries: Array<[string, string, typeof dualG, typeof gDisp]> = [
+        ['G', 'Gemini', dualG, gDisp],
+        ['C', 'Claude/GPT', dualC, cDisp]
+      ]
+      for (const [letter, label, pq, disp] of entries) {
+        const eff = Number(pq.cap_usd ?? 0)
+        const ref = Number(pq.reference_cap_usd ?? 0)
+        if (disp.hasDynamicCap && eff > 0) {
+          compactParts.push(
+            `<strong>${letter}${esc(disp.capTag)}≈${esc(formatUsdRefShort(eff))}</strong>${ref > 0 ? `(参${esc(formatUsdRefShort(ref))})` : ''}`
+          )
+          fullParts.push(
+            `${label} ${disp.capNote}均摊 ${formatUsd(eff)}${ref > 0 ? `（参考 ${formatUsd(ref)}）` : ''}`
+          )
+        } else if (eff > 0 || ref > 0) {
+          const val = eff > 0 ? eff : ref
+          compactParts.push(`${letter}参${esc(formatUsdRefShort(val))}`)
+          fullParts.push(`${label} 参考均摊 ${formatUsd(val)}`)
+        }
+      }
+      if (compactParts.length > 0) {
+        capLineHtml = `<div class="aq-mc-cap-line aq-num" title="${esc(
+          `均摊上限：${fullParts.join(' · ')}`
+        )}">${compactParts.join(' · ')}</div>`
+      }
+    } else {
+      const singleDisp = singlePq ? resolvePoolQuotaDisplay(singlePq, displayMode, singleKey) : null
+      const eff = singlePq ? Number(singlePq.cap_usd ?? 0) : q.effectiveCapUsd
+      const ref = singlePq ? Number(singlePq.reference_cap_usd ?? 0) : q.referenceCapUsd
+      const hasDynamic = singleDisp ? singleDisp.hasDynamicCap && eff > 0 : q.hasDynamicCap && eff > 0
+      const capTag = singleDisp ? singleDisp.capTag : q.capTag
+      const poolLabel = singleKey === 'claude_gpt' ? 'Claude/GPT' : 'Gemini'
+      if (hasDynamic) {
+        const fullText = `${poolLabel} ${singleDisp ? singleDisp.capNote : capTag}均摊 ${formatUsd(eff)}${ref > 0 ? `（参考 ${formatUsd(ref)}）` : ''}`
+        capLineHtml = `<div class="aq-mc-cap-line aq-num" title="${esc(fullText)}"><strong>${esc(capTag)}均摊≈${esc(formatUsdRefShort(eff))}</strong>${ref > 0 ? ` · 参${esc(formatUsdRefShort(ref))}` : ''}</div>`
+      } else if (eff > 0) {
+        capLineHtml = `<div class="aq-mc-cap-line aq-num" title="${esc(`${poolLabel} 参考均摊 ${formatUsd(eff)}`)}">参考均摊 ${esc(formatUsdRefShort(eff))}</div>`
+      }
     }
   }
 
@@ -1423,7 +1448,7 @@ export function renderMemberCard(
           `${member.event_count ?? 0} 次`
         )}</span></div>
       </div>
-      ${refLineHtml}
+      ${capLineHtml}
       <div class="aq-mc-rows">${rows.join('')}</div>
       ${renderGuardrailPills(rules)}
     </article>

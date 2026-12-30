@@ -1382,6 +1382,8 @@ test('Magpie 成员卡片双比例口径：已校准优先显示实测均摊与�
   assert.ok(htmlCal.includes('mc-tone-gemini'), '<75% 已校准应使用 Gemini 正常色调');
   assert.ok(htmlCal.includes('benchmark-line'), '占全队行应带均摊基准竖线');
   assert.ok(!htmlCal.includes('data-card-toggle'), '不应带单卡展开交互');
+  assert.ok(htmlCal.includes('member-cost-row'), '应使用紧凑两行右侧金额布局');
+  assert.ok(!htmlCal.includes('member-cap-ref'), '不应再渲染第 3 行参考金额');
   assert.ok(htmlCal.includes('实测均摊 ≈ $381.63'), '应主显实测均摊金额');
   assert.ok(htmlCal.includes('参考 $612.50'), '应附注静态参考金额');
 
@@ -2887,13 +2889,23 @@ test('Phase 3 DTO 透传 enabled / tg_bound / manual_adjustment_usd / per-pool r
   assert.equal(helpers.formatOfficialSourceLabel('tg'), 'TG');
 
   const aliceCard = helpers.renderMemberCard(alice, 'remaining', 'all', '7d');
-  assert.ok(aliceCard.includes('参考 G $600 · C $12.50'), `got: ${aliceCard}`);
+  assert.ok(aliceCard.includes('G 实测 ≈ $300'), `got: ${aliceCard}`);
+  assert.ok(aliceCard.includes('(参 $600)'), `got: ${aliceCard}`);
+  assert.ok(aliceCard.includes('C 参 $12.50'), `got: ${aliceCard}`);
+  assert.ok(!aliceCard.includes('mc-ref-line'), `should not render standalone mc-ref-line: ${aliceCard}`);
   assert.ok(aliceCard.includes('校准 +$20.50'));
   assert.ok(aliceCard.includes('badge-tg') && aliceCard.includes('>TG<'));
+
+  const aliceGemini = helpers.renderMemberCard(alice, 'remaining', 'gemini', '7d');
+  assert.ok(aliceGemini.includes('实测均摊 ≈ $300') && aliceGemini.includes('参考 $600'), `got: ${aliceGemini}`);
+
+  const aliceClaude = helpers.renderMemberCard(alice, 'remaining', 'claude_gpt', '7d');
+  assert.ok(aliceClaude.includes('参考均摊 $12.50') && !aliceClaude.includes('· 参考'), `got: ${aliceClaude}`);
 
   const bobCard = helpers.renderMemberCard(bob, 'remaining', 'all', '7d');
   assert.ok(bobCard.includes('is-disabled'));
   assert.ok(bobCard.includes('>已停用<'));
   assert.ok(bobCard.includes('校准 -$15.00'));
+  assert.ok(!bobCard.includes('member-cap'));
   assert.ok(!bobCard.includes('mc-ref-line'));
 });

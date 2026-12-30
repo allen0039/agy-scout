@@ -1495,8 +1495,8 @@ button, input, select {
   font-weight: 600;
 }
 
-.aq-mc-ref-line {
-  font-size: 11px;
+.aq-mc-cap-line {
+  font-size: 10.5px;
   color: var(--aq-muted-fg);
   font-family: var(--aq-mono);
   line-height: 1.25;
@@ -1504,6 +1504,11 @@ button, input, select {
   overflow: hidden;
   text-overflow: ellipsis;
   margin-top: -2px;
+}
+
+.aq-mc-cap-line strong {
+  color: var(--aq-secondary-fg);
+  font-weight: 600;
 }
 
 .aq-hb-dot {

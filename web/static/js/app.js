@@ -1697,25 +1697,73 @@
         ]),
       ]);
 
-      let refLineNode = null;
-      if (viewPoolFilter === "all" && !isLedger && isEnabled) {
-        const refParts = [];
-        for (const [pk, letter] of [["gemini", "G"], ["claude_gpt", "C"]]) {
-          const pm = poolMetaFor(pk);
-          const pq = quotas.find((q) => q.pool === pk);
-          const poolRef = pm ? Number(pm.reference_cap_usd || 0) : 0;
-          const qPct = pq ? Number(pq.quota_pct || 0) : 0;
-          const mRef = poolRef > 0 && qPct > 0 ? poolRef * (qPct / 100) : 0;
-          if (Number.isFinite(mRef) && mRef > 0) {
-            refParts.push(letter + " " + fmtUsdRef(mRef));
+      let capInlineNode = null;
+      if (isLedger) {
+        capInlineNode = U.el("div", {
+          class: "mcard-cap-inline",
+          text: ledgerWinLabel + " 账单 · 占全队 " + U.fmtPct(teamSharePct),
+        });
+      } else if (isEnabled) {
+        if (viewPoolFilter === "all" && isDual) {
+          const capNodes = [];
+          const titleParts = [];
+          for (const [pk, letter, poolName] of [["gemini", "G", "Gemini"], ["claude_gpt", "C", "Claude/GPT"]]) {
+            const pm = poolMetaFor(pk);
+            const pq = quotas.find((q) => q.pool === pk);
+            const effCap = pq ? Number(pq.cap_usd || 0) : 0;
+            const poolRef = pm ? Number(pm.reference_cap_usd || 0) : 0;
+            const qPct = pq ? Number(pq.quota_pct || 0) : 0;
+            const refCap = poolRef > 0 && qPct > 0 ? poolRef * (qPct / 100) : 0;
+            const capSrc = pm ? pm.cap_source : "reference";
+            const hasDynamic = (capSrc === "calibrated" || capSrc === "estimated") && effCap > 0;
+            const capTag = resolveCapTag(capSrc);
+            if (hasDynamic) {
+              if (capNodes.length > 0) capNodes.push(" · ");
+              capNodes.push(U.el("strong", { text: letter + " " + capTag + " ≈ " + fmtUsdRef(effCap) }));
+              if (refCap > 0) capNodes.push(" (参 " + fmtUsdRef(refCap) + ")");
+              titleParts.push(
+                poolName + " " + quotaNote(pk) + "均摊 " + U.fmtUSD(effCap) + (refCap > 0 ? ("（参考 " + U.fmtUSD(refCap) + "）") : "")
+              );
+            } else if (effCap > 0 || refCap > 0) {
+              const val = effCap > 0 ? effCap : refCap;
+              if (capNodes.length > 0) capNodes.push(" · ");
+              capNodes.push(letter + " 参 " + fmtUsdRef(val));
+              titleParts.push(poolName + " 参考均摊 " + U.fmtUSD(val));
+            }
           }
-        }
-        if (refParts.length > 0) {
-          refLineNode = U.el("div", {
-            class: "mcard-ref-line",
-            text: "参考 " + refParts.join(" · "),
-            title: "各池参考额上限（按成员当前份额计算）",
-          });
+          if (capNodes.length > 0) {
+            capInlineNode = U.el("div", {
+              class: "mcard-cap-inline",
+              title: titleParts.join(" · "),
+            }, capNodes);
+          }
+        } else if (quotas[0]) {
+          const q = quotas[0];
+          const pk = activePoolKeys(q);
+          const pm = poolMetaFor(pk);
+          const poolName = pk === "claude_gpt" ? "Claude/GPT" : "Gemini";
+          const effCap = Number(q.cap_usd || 0);
+          const poolRef = pm ? Number(pm.reference_cap_usd || 0) : 0;
+          const qPct = Number(q.quota_pct || 0);
+          const refCap = poolRef > 0 && qPct > 0 ? poolRef * (qPct / 100) : 0;
+          const capSrc = pm ? pm.cap_source : "reference";
+          const hasDynamic = (capSrc === "calibrated" || capSrc === "estimated") && effCap > 0;
+          const capTag = resolveCapTag(capSrc);
+          if (hasDynamic) {
+            capInlineNode = U.el("div", {
+              class: "mcard-cap-inline",
+              title: poolName + " " + quotaNote(pk) + "均摊 " + U.fmtUSD(effCap) + (refCap > 0 ? ("（参考 " + U.fmtUSD(refCap) + "）") : ""),
+            }, [
+              U.el("strong", { text: capTag + "均摊 ≈ " + fmtUsdRef(effCap) }),
+              refCap > 0 ? (" · 参考 " + fmtUsdRef(refCap)) : null,
+            ]);
+          } else if (effCap > 0) {
+            capInlineNode = U.el("div", {
+              class: "mcard-cap-inline",
+              title: poolName + " 参考均摊 " + U.fmtUSD(effCap),
+              text: "参考均摊 " + fmtUsdRef(effCap),
+            });
+          }
         }
       }
 
@@ -1726,11 +1774,13 @@
             U.el("div", { class: "mcard-sub", text: subParts.filter(Boolean).join(" · ") }),
           ]),
           U.el("div", { class: "mcard-head-right" }, [
-            U.el("span", { class: "mcard-spend", text: U.fmtUSD(spent) }),
-            U.el("span", { class: verdictCls, text: verdictText }),
+            U.el("div", { class: "mcard-spend-row" }, [
+              U.el("span", { class: verdictCls, text: verdictText }),
+              U.el("span", { class: "mcard-spend", text: U.fmtUSD(spent) }),
+            ]),
+            capInlineNode,
           ]),
         ]),
-        refLineNode,
         U.el("div", { class: "mcard-bars" }, barRows),
         modelNode,
         tokenNode,
