@@ -13,7 +13,7 @@
     "en": "locales/en.json",
     "zh-CN": "locales/zh-CN.json"
   },
-  "version": "0.1.30",
+  "version": "0.1.31",
   "minCindyVersion": "0.1.216",
   "entry": "main.js",
   "launch": "resident",
