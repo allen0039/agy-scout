@@ -3086,6 +3086,7 @@ func TestRolloverGapAndOfficialRolloverAnchorPreventsBackflow(t *testing.T) {
 
 	now := time.Now().UTC().Truncate(time.Second)
 	oldReset := now.Add(-30 * time.Minute)
+	fiveHourReset := now.Add(-time.Hour)
 	oldObs := now.Add(-2 * time.Hour)
 	staleOverride := now.Add(-3 * 24 * time.Hour)
 	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
@@ -3107,12 +3108,12 @@ func TestRolloverGapAndOfficialRolloverAnchorPreventsBackflow(t *testing.T) {
 		t.Fatalf("seed expired weekly snapshot: %v", err)
 	}
 	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
-		BucketID: "gemini-5h", RemainingFraction: 0.40, ResetTime: oldReset.Format(time.RFC3339), ObservedAt: oldObs.Format(time.RFC3339),
+		BucketID: "gemini-5h", RemainingFraction: 0.40, ResetTime: fiveHourReset.Format(time.RFC3339), ObservedAt: oldObs.Format(time.RFC3339),
 	}, storage.QuotaSourceCLI, mA.ID); err != nil {
 		t.Fatalf("seed expired 5h snapshot: %v", err)
 	}
 
-	// 1. Poll gap (no new snapshot yet): both 7d and 5h anchor at oldReset, override stays inactive, spend is $15.
+	// 1. Poll gap: each window anchors at its own deadline, override stays inactive, spend is $15.
 	eng := New(store, DefaultLocation(), nil)
 	eng.SetNowFunc(func() time.Time { return now })
 	repGap, err := eng.EvaluateCarpool(cp.ID, "7d")
@@ -3124,8 +3125,8 @@ func TestRolloverGapAndOfficialRolloverAnchorPreventsBackflow(t *testing.T) {
 	if g7Gap.CycleStartIsOverride || !g7Gap.hasCycleAnchor || math.Abs(g7Gap.SpentUSD-15.0) > 0.01 {
 		t.Fatalf("expected 7d poll gap anchored at oldReset with $15 spend, got %+v", g7Gap)
 	}
-	if !g5Gap.hasCycleAnchor || math.Abs(g5Gap.SpentUSD-15.0) > 0.01 {
-		t.Fatalf("expected 5h poll gap anchored at oldReset with $15 spend, got %+v", g5Gap)
+	if !g5Gap.hasCycleAnchor || !g5Gap.windowStartUTC.Equal(fiveHourReset) || math.Abs(g5Gap.SpentUSD-15.0) > 0.01 {
+		t.Fatalf("expected 5h poll gap anchored at its own deadline with $15 spend, got %+v", g5Gap)
 	}
 
 	// 2. Manual blank reset_time 100% snapshot creates official_rollover anchor: keeps 30d ($115) & blocks stale override.
@@ -3153,7 +3154,7 @@ func TestRolloverGapAndOfficialRolloverAnchorPreventsBackflow(t *testing.T) {
 	if math.Abs(g30Roll.SpentUSD-115.0) > 0.01 {
 		t.Fatalf("expected 30d ledger preserved at $115, got %+v", g30Roll)
 	}
-	if g5Roll.CycleResetAt != "" || !g5Roll.HasOfficialSnapshot || math.Abs(g5Roll.OfficialRemainingPct-85.0) > 0.01 {
+	if g5Roll.CycleResetAt != "" || !g5Roll.windowStartUTC.Equal(fiveHourReset) || !g5Roll.HasOfficialSnapshot || math.Abs(g5Roll.OfficialRemainingPct-85.0) > 0.01 {
 		t.Fatalf("expected independent 5h snapshot unaffected by weekly official_rollover, got %+v", g5Roll)
 	}
 

@@ -1736,12 +1736,12 @@ func TestQuotaSnapshotRolloverClearsAnchorWithoutAutoReset(t *testing.T) {
 	}
 	wantBlankAnchor := blankOldReset.Format(time.RFC3339Nano)
 	resBlank := upsertQuotaForEdgeCase(t, store, cpBlank, "gemini-weekly", 0.99, time.Time{}, now, QuotaSourceCLI)
-	if resBlank.AutoResetTriggered || !resBlank.NaturalRollover || resBlank.DetectedResetAt != wantBlankAnchor || resBlank.ResetReason != QuotaResetReasonOfficialRefill {
+	if resBlank.AutoResetTriggered || !resBlank.NaturalRollover || resBlank.DetectedResetAt != wantBlankAnchor || resBlank.ResetReason != QuotaResetReasonOfficialRollover {
 		t.Fatalf("post-deadline blank reset must anchor to old reset_time with NaturalRollover, got %+v", resBlank)
 	}
 	// 后续继续收到空 reset_time 快照不得重复触发 NaturalRollover，且锚点保持有效。
 	resBlank2 := upsertQuotaForEdgeCase(t, store, cpBlank, "gemini-weekly", 0.99, time.Time{}, now.Add(1*time.Minute), QuotaSourceCLI)
-	if resBlank2.AutoResetTriggered || resBlank2.NaturalRollover || resBlank2.DetectedResetAt != wantBlankAnchor || resBlank2.ResetReason != QuotaResetReasonOfficialRefill {
+	if resBlank2.AutoResetTriggered || resBlank2.NaturalRollover || resBlank2.DetectedResetAt != wantBlankAnchor || resBlank2.ResetReason != QuotaResetReasonOfficialRollover {
 		t.Fatalf("repeated blank reset must keep anchor without re-triggering NaturalRollover, got %+v", resBlank2)
 	}
 	// 一旦官方返回新 reset_time（baseStart >= blankOldReset），临时锚点自动清理。
