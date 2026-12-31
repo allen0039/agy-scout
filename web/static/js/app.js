@@ -177,7 +177,12 @@
     if (isLedger) {
       if (p.cycle_reset_at) {
         const cr = U.fmtResetShort(p.cycle_reset_at);
-        if (cr) parts.push("已于 " + cr + (p.cycle_reset_reason === "official_refill" ? " 跟随重置" : " 手动归零"));
+        if (cr) {
+          const resetVerb = p.cycle_reset_reason === "official_refill"
+            ? " 跟随重置"
+            : (p.cycle_reset_reason === "official_rollover" ? " 自然重置" : " 手动归零");
+          parts.push("已于 " + cr + resetVerb);
+        }
       }
       if (!parts.length) return null;
       return U.el("div", { class: "pool-meta-strip" }, [
@@ -1186,7 +1191,9 @@
             ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照") + (isEstimated ? (" · " + capNote) : ""))
             : "尚无官方快照";
       const cycleResetAbs = p.cycle_reset_at ? U.fmtResetShort(p.cycle_reset_at) : "";
-      const cycleResetVerb = p.cycle_reset_reason === "official_refill" ? "跟随官方重置" : "手动归零";
+      const cycleResetVerb = p.cycle_reset_reason === "official_refill"
+        ? "跟随官方重置"
+        : (p.cycle_reset_reason === "official_rollover" ? "自然重置" : "手动归零");
       const subText = (p.cycle_reset_at && cycleResetAbs)
         ? (subTextBase + " · 已于 " + cycleResetAbs + " " + cycleResetVerb)
         : subTextBase;
@@ -1195,7 +1202,7 @@
       const isOwner = Boolean(state.auth && state.auth.is_owner);
       let cycleResetBtn = null;
       if (isOwner && (p.window_key === "5h" || p.window_key === "7d" || p.window_key === "30d")) {
-        const hasCycleReset = Boolean(p.cycle_reset_at);
+        const hasCycleReset = Boolean(p.cycle_reset_at && p.cycle_reset_reason !== "official_rollover");
         if (hasCycleReset || p.has_official_snapshot || p.window_key === "30d") {
           const renderedGen = state.carpoolGeneration;
           const renderedAuthGen = state.authGeneration;

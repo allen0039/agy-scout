@@ -400,6 +400,9 @@
         if (pool.cycle_reset_reason === 'official_refill') {
           return zh ? `已于 ${resetShort} 跟随重置` : `Auto-reset at ${resetShort}`;
         }
+        if (pool.cycle_reset_reason === 'official_rollover') {
+          return zh ? `已于 ${resetShort} 自然重置` : `Natural reset at ${resetShort}`;
+        }
         if (pool.cycle_reset_reason === 'manual_reset') {
           return zh ? `已于 ${resetShort} 手动归零` : `Manually reset at ${resetShort}`;
         }

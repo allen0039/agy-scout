@@ -659,6 +659,9 @@ func tgFormatCycleResetNote(p guard.PoolSummary, loc *time.Location) string {
 		if p.CycleResetReason == storage.QuotaResetReasonOfficialRefill {
 			return "已于 " + ts + " 跟随官方重置"
 		}
+		if p.CycleResetReason == storage.QuotaResetReasonOfficialRollover {
+			return "已于 " + ts + " 自然重置"
+		}
 		return "已于 " + ts + " 手动归零"
 	}
 	if p.CycleStartIsOverride {

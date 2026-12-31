@@ -1538,8 +1538,14 @@
         ? ` · 自 ${fmtResetShort(p.effective_cycle_start)} 起算`
         : '';
     const cycleResetShort = p.cycle_reset_at ? fmtResetShort(p.cycle_reset_at) : '';
+    const cycleResetVerb =
+      p.cycle_reset_reason === 'official_refill'
+        ? '跟随重置'
+        : p.cycle_reset_reason === 'official_rollover'
+          ? '自然重置'
+          : '手动归零';
     const cycleResetTxt = cycleResetShort
-      ? ` · 已于 ${cycleResetShort} ${p.cycle_reset_reason === 'official_refill' ? '跟随重置' : '手动归零'}`
+      ? ` · 已于 ${cycleResetShort} ${cycleResetVerb}`
       : '';
     const is30d = p.window === '30d' || p.window_key === '30d';
     if (is30d && !hasOfficial) {

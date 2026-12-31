@@ -2755,3 +2755,438 @@ func TestTwoPassQuotaAllocation(t *testing.T) {
 		t.Fatalf("expected C re-allocated to 50%%, got %+v", q)
 	}
 }
+
+func TestMinSensiblePoolCapUSDAndDirtyBaselineSelfHeal(t *testing.T) {
+	cases := []struct {
+		name   string
+		wk     string
+		refCap float64
+		want   float64
+	}{
+		{"gemini 7d default", "7d", 2400, 30.0},
+		{"gemini 5h default", "5h", 600, 10.0},
+		{"3p 7d default", "7d", 50, 12.5},
+		{"3p 5h default", "5h", 25, 6.25},
+		{"small custom 7d", "7d", 20, 5.0},
+		{"tiny custom floors at $1", "7d", 2, 1.0},
+		{"zero refCap", "7d", 0, 1.0},
+		{"negative refCap", "5h", -100, 1.0},
+		{"NaN refCap", "7d", math.NaN(), 1.0},
+		{"Inf refCap", "7d", math.Inf(1), 1.0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := MinSensiblePoolCapUSD(tc.wk, tc.refCap); math.Abs(got-tc.want) > 1e-9 {
+				t.Fatalf("MinSensiblePoolCapUSD(%q, %v) = %v, want %v", tc.wk, tc.refCap, got, tc.want)
+			}
+		})
+	}
+
+	// 1. Live distorted estimate ($2.33 / 0.39 = $5.97 < $12.50 floor) falls back to reference and does not persist.
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("防压崩护栏", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m, _, err := store.CreateMember(cp.ID, "floor@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "claude-floor-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolClaudeGPT, OutputPrice: 100, Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertPricing: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	reset := now.Add(5 * 24 * time.Hour)
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "floor00000000001", StepIndex: 1, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339), Model: "claude-floor-100", OutputTokens: 23_300}, // $2.33
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.61, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("UpsertQuotaSnapshotContext: %v", err)
+	}
+
+	eng := New(store, DefaultLocation(), nil)
+	eng.SetNowFunc(func() time.Time { return now })
+	rep, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool: %v", err)
+	}
+	c7 := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	c30 := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"]
+	cToday := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["today"]
+	if c7.CapSource != "reference" || math.Abs(c7.EffectiveCapUSD-50.0) > 0.01 {
+		t.Fatalf("distorted live estimate must fall back to $50 reference, got %+v", c7)
+	}
+	if c30.CapSource != "reference" || math.Abs(c30.EffectiveCapUSD-200.0) > 0.01 {
+		t.Fatalf("expected 30d kept at $200 reference, got %+v", c30)
+	}
+	if cToday.CapSource != "reference" || math.Abs(cToday.EffectiveCapUSD-(50.0/7.0)) > 0.01 {
+		t.Fatalf("expected today kept at $50/7 reference, got %+v", cToday)
+	}
+	if _, err := eng.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("CheckAndAlert: %v", err)
+	}
+	psList, err := store.ListPoolSettings(cp.ID)
+	if err != nil {
+		t.Fatalf("ListPoolSettings: %v", err)
+	}
+	for _, ps := range psList {
+		if ps.Pool == pricing.PoolClaudeGPT && (ps.Cap7dCalibrated != 0 || ps.Cap7dCalibratedCycle != "") {
+			t.Fatalf("distorted live estimate must not persist, got %+v", ps)
+		}
+	}
+
+	// 2. Dirty baseline read-time self-heal from SQLite file.
+	dbPath := filepath.Join(t.TempDir(), "dirty_baseline.db")
+	stDirty, err := storage.OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore dirty: %v", err)
+	}
+	cpDirty, _, err := stDirty.CreateCarpool("脏库自愈", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool dirty: %v", err)
+	}
+	_ = stDirty.Close()
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open dirty: %v", err)
+	}
+	if _, err := rawDB.Exec(`UPDATE pool_settings SET cap_7d_calibrated = 5.97, cap_7d_calibrated_cycle = 'bad-3p' WHERE carpool_id = ? AND pool = ?`, cpDirty.ID, pricing.PoolClaudeGPT); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("inject dirty 3p: %v", err)
+	}
+	if _, err := rawDB.Exec(`UPDATE pool_settings SET cap_7d_calibrated = 10.0, cap_7d_calibrated_cycle = 'bad-gem' WHERE carpool_id = ? AND pool = ?`, cpDirty.ID, pricing.PoolGemini); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("inject dirty gem: %v", err)
+	}
+	_ = rawDB.Close()
+
+	stClean, err := storage.OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen dirty db: %v", err)
+	}
+	defer stClean.Close()
+	engClean := New(stClean, DefaultLocation(), nil)
+	engClean.SetNowFunc(func() time.Time { return now })
+	repClean, err := engClean.EvaluateCarpool(cpDirty.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool clean: %v", err)
+	}
+	if g7 := repClean.AllPoolSummaries[pricing.PoolGemini]["7d"]; g7.CapSource != "reference" || g7.LearnedCapUSD != 0 || math.Abs(g7.EffectiveCapUSD-2400.0) > 0.01 {
+		t.Fatalf("expected dirty gemini learned cap ignored, got %+v", g7)
+	}
+	if p7 := repClean.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]; p7.CapSource != "reference" || p7.LearnedCapUSD != 0 || math.Abs(p7.EffectiveCapUSD-50.0) > 0.01 {
+		t.Fatalf("expected dirty 3p learned cap ignored, got %+v", p7)
+	}
+
+	// 3. Google AI Pro ($40) under default Ultra $2400 reference cap remains valid and infers Pro plan name.
+	cpPro, _, err := store.CreateCarpool("Pro兼容测试", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool pro: %v", err)
+	}
+	mPro, _, err := store.CreateMember(cpPro.ID, "pro@example.com", "Pro", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember pro: %v", err)
+	}
+	if _, err := store.UpsertPricing(cpPro.ID, pricing.ModelPrice{
+		ModelPattern: "gemini-pro-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolGemini, OutputPrice: 100, Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertPricing pro: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cpPro.ID, mPro.ID, []scanner.UsageRecord{
+		{SessionHash: "procomp000000001", StepIndex: 1, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339), Model: "gemini-pro-100", OutputTokens: 100_000}, // $10
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents pro: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cpPro.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.75, ResetTime: reset.Format(time.RFC3339), ObservedAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, mPro.ID); err != nil {
+		t.Fatalf("UpsertQuotaSnapshotContext pro: %v", err)
+	}
+	repPro, err := eng.EvaluateCarpool(cpPro.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool pro: %v", err)
+	}
+	if gPro := repPro.AllPoolSummaries[pricing.PoolGemini]["7d"]; gPro.CapSource != "calibrated" || math.Abs(gPro.EffectiveCapUSD-40.0) > 0.01 {
+		t.Fatalf("expected Pro $40 accepted under Ultra $2400 ref cap, got %+v", gPro)
+	}
+	if repPro.ResolvedPlanName != "Google AI Pro（推算）" {
+		t.Fatalf("expected inferred plan Google AI Pro（推算）, got %q", repPro.ResolvedPlanName)
+	}
+}
+
+func TestCycleStartOverridePriorityAutoExpireAndCalibrationBlock(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("起算覆盖护栏", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m, _, err := store.CreateMember(cp.ID, "ov@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "claude-ov-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolClaudeGPT, OutputPrice: 100, Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertPricing: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	cycle1Reset := now.Add(4 * 24 * time.Hour)  // NaturalStart = now - 3d
+	overrideAt := now.Add(-1 * 24 * time.Hour)  // Inside cycle1: NaturalStart < override < now < cycle1Reset
+	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
+		Pool: pricing.PoolClaudeGPT, Cap5hUSD: 25, Cap7dUSD: 50, Cap30dUSD: 200,
+		CycleStartOverride: overrideAt.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting: %v", err)
+	}
+	// Pre-override spend $20, post-override spend $15.
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "ovpre00000000001", StepIndex: 1, CreatedAt: now.Add(-2 * 24 * time.Hour).Format(time.RFC3339), Model: "claude-ov-100", OutputTokens: 200_000},
+		{SessionHash: "ovpost0000000001", StepIndex: 1, CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339), Model: "claude-ov-100", OutputTokens: 150_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.70, ResetTime: cycle1Reset.Format(time.RFC3339), ObservedAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("UpsertQuotaSnapshotContext cycle1: %v", err)
+	}
+
+	eng := New(store, DefaultLocation(), nil)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	// 1. Mid-cycle valid override truncates spend ($15), keeps snapshot visible, and blocks calibration & persistence.
+	rep1, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool cycle1: %v", err)
+	}
+	c1 := rep1.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	if !c1.CycleStartIsOverride || !c1.HasOfficialSnapshot || math.Abs(c1.SpentUSD-15.0) > 0.01 {
+		t.Fatalf("expected active override with $15 spend and visible snapshot, got %+v", c1)
+	}
+	if c1.CapSource != "reference" || math.Abs(c1.EffectiveCapUSD-50.0) > 0.01 {
+		t.Fatalf("truncated override cycle must block calibration, got %+v", c1)
+	}
+	if _, err := eng.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("CheckAndAlert cycle1: %v", err)
+	}
+	psRows, _ := store.ListPoolSettings(cp.ID)
+	for _, ps := range psRows {
+		if ps.Pool == pricing.PoolClaudeGPT && ps.Cap7dCalibrated != 0 {
+			t.Fatalf("truncated override cycle must not persist calibrated cap, got %+v", ps)
+		}
+	}
+
+	// 2. Manual reset anchor after override supersedes override and clears CycleStartIsOverride.
+	if _, err := store.SetQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly", now.Add(-10*time.Minute), storage.QuotaResetReasonManual); err != nil {
+		t.Fatalf("SetQuotaSnapshotCycleResetContext: %v", err)
+	}
+	repMan, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool manual reset: %v", err)
+	}
+	cMan := repMan.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	if cMan.CycleStartIsOverride || cMan.CycleResetReason != storage.QuotaResetReasonManual || math.Abs(cMan.SpentUSD) > 0.01 {
+		t.Fatalf("manual reset after override must supersede override, got %+v", cMan)
+	}
+	if _, err := store.ClearQuotaSnapshotCycleResetContext(context.Background(), cp.ID, "3p-weekly"); err != nil {
+		t.Fatalf("ClearQuotaSnapshotCycleResetContext: %v", err)
+	}
+
+	// 3. Official rollover into a newer cycle (NaturalStart >= override, even while override is <7d old) auto-expires override and restores calibration.
+	// Use a relative past offset so all timestamps remain valid against real wall clock in UpsertQuotaSnapshotDetailedContext.
+	cp2, _, err := store.CreateCarpool("新周期覆盖自动失效", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp2: %v", err)
+	}
+	m2, _, err := store.CreateMember(cp2.ID, "ov2@example.com", "Bob", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m2: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp2.ID, pricing.ModelPrice{
+		ModelPattern: "claude-ov2-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolClaudeGPT, OutputPrice: 100, Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertPricing cp2: %v", err)
+	}
+	// override = now - 2d (<7d old), new official reset = now + 6d => NaturalStart = now - 1d > override!
+	staleOverride := now.Add(-2 * 24 * time.Hour)
+	newCycleReset := now.Add(6 * 24 * time.Hour)
+	if _, err := store.UpsertPoolSetting(cp2.ID, storage.PoolSetting{
+		Pool: pricing.PoolClaudeGPT, Cap5hUSD: 25, Cap7dUSD: 50, Cap30dUSD: 200,
+		CycleStartOverride: staleOverride.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting cp2: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cp2.ID, m2.ID, []scanner.UsageRecord{
+		{SessionHash: "ov2old0000000001", StepIndex: 1, CreatedAt: now.Add(-36 * time.Hour).Format(time.RFC3339), Model: "claude-ov2-100", OutputTokens: 500_000}, // $50 before new NaturalStart
+		{SessionHash: "ov2new0000000001", StepIndex: 1, CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339), Model: "claude-ov2-100", OutputTokens: 120_000},  // $12 in new cycle
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents cp2: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp2.ID, scanner.OfficialQuotaRecord{
+		BucketID: "3p-weekly", RemainingFraction: 0.80, ResetTime: newCycleReset.Format(time.RFC3339), ObservedAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m2.ID); err != nil {
+		t.Fatalf("UpsertQuotaSnapshotContext cp2: %v", err)
+	}
+	repNew, err := eng.EvaluateCarpool(cp2.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool cp2: %v", err)
+	}
+	cNew := repNew.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	if cNew.CycleStartIsOverride || math.Abs(cNew.SpentUSD-12.0) > 0.01 {
+		t.Fatalf("expected stale override (<7d) superseded by new NaturalStart with $12 spend, got %+v", cNew)
+	}
+	if cNew.CapSource != "calibrated" || math.Abs(cNew.EffectiveCapUSD-60.0) > 0.05 {
+		t.Fatalf("expected calibration restored ($12 / 0.20 = $60), got %+v", cNew)
+	}
+}
+
+func TestRolloverGapAndOfficialRolloverAnchorPreventsBackflow(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("空窗期防倒灌", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	mA, _, err := store.CreateMember(cp.ID, "gap-a@example.com", "A", "", "", storage.RoleMember, 1, 40, -1)
+	if err != nil {
+		t.Fatalf("CreateMember A: %v", err)
+	}
+	mB, _, err := store.CreateMember(cp.ID, "gap-b@example.com", "B", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember B: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "gemini-gap-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolGemini, OutputPrice: 100, Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertPricing: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	oldReset := now.Add(-30 * time.Minute)
+	oldObs := now.Add(-2 * time.Hour)
+	staleOverride := now.Add(-3 * 24 * time.Hour)
+	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
+		Pool: pricing.PoolGemini, Cap5hUSD: 600, Cap7dUSD: 2400, Cap30dUSD: 9600,
+		CycleStartOverride: staleOverride.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting: %v", err)
+	}
+	// Pre-reset spend $100, post-reset spend $15.
+	if _, err := store.InsertUsageEvents(cp.ID, mA.ID, []scanner.UsageRecord{
+		{SessionHash: "gappre0000000001", StepIndex: 1, CreatedAt: now.Add(-90 * time.Minute).Format(time.RFC3339), Model: "gemini-gap-100", OutputTokens: 1_000_000},
+		{SessionHash: "gappost000000001", StepIndex: 1, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339), Model: "gemini-gap-100", OutputTokens: 150_000},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 0.25, ResetTime: oldReset.Format(time.RFC3339), ObservedAt: oldObs.Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, mA.ID); err != nil {
+		t.Fatalf("seed expired weekly snapshot: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-5h", RemainingFraction: 0.40, ResetTime: oldReset.Format(time.RFC3339), ObservedAt: oldObs.Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, mA.ID); err != nil {
+		t.Fatalf("seed expired 5h snapshot: %v", err)
+	}
+
+	// 1. Poll gap (no new snapshot yet): both 7d and 5h anchor at oldReset, override stays inactive, spend is $15.
+	eng := New(store, DefaultLocation(), nil)
+	eng.SetNowFunc(func() time.Time { return now })
+	repGap, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool gap: %v", err)
+	}
+	g7Gap := repGap.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	g5Gap := repGap.AllPoolSummaries[pricing.PoolGemini]["5h"]
+	if g7Gap.CycleStartIsOverride || !g7Gap.hasCycleAnchor || math.Abs(g7Gap.SpentUSD-15.0) > 0.01 {
+		t.Fatalf("expected 7d poll gap anchored at oldReset with $15 spend, got %+v", g7Gap)
+	}
+	if !g5Gap.hasCycleAnchor || math.Abs(g5Gap.SpentUSD-15.0) > 0.01 {
+		t.Fatalf("expected 5h poll gap anchored at oldReset with $15 spend, got %+v", g5Gap)
+	}
+
+	// 2. Manual blank reset_time 100% snapshot creates official_rollover anchor: keeps 30d ($115) & blocks stale override.
+	if _, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-weekly", RemainingFraction: 1.0, ObservedAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceManual, mA.ID, storage.QuotaSnapshotUpsertOptions{NowUTC: now}); err != nil {
+		t.Fatalf("upsert manual blank 100%% snapshot: %v", err)
+	}
+	// Separate active 5h snapshot must NOT be overridden by weekly official_rollover.
+	if _, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID: "gemini-5h", RemainingFraction: 0.85, ResetTime: now.Add(4 * time.Hour).Format(time.RFC3339), ObservedAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, mA.ID, storage.QuotaSnapshotUpsertOptions{NowUTC: now}); err != nil {
+		t.Fatalf("upsert fresh 5h snapshot: %v", err)
+	}
+	repRoll, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool rollover: %v", err)
+	}
+	g7Roll := repRoll.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	g30Roll := repRoll.AllPoolSummaries[pricing.PoolGemini]["30d"]
+	g5Roll := repRoll.AllPoolSummaries[pricing.PoolGemini]["5h"]
+	if !g7Roll.HasOfficialSnapshot || g7Roll.CycleStartIsOverride || g7Roll.CycleResetReason != storage.QuotaResetReasonOfficialRollover || math.Abs(g7Roll.SpentUSD-15.0) > 0.01 {
+		t.Fatalf("expected official_rollover anchor with visible snapshot and $15 spend, got %+v", g7Roll)
+	}
+	if math.Abs(g30Roll.SpentUSD-115.0) > 0.01 {
+		t.Fatalf("expected 30d ledger preserved at $115, got %+v", g30Roll)
+	}
+	if g5Roll.CycleResetAt != "" || !g5Roll.HasOfficialSnapshot || math.Abs(g5Roll.OfficialRemainingPct-85.0) > 0.01 {
+		t.Fatalf("expected independent 5h snapshot unaffected by weekly official_rollover, got %+v", g5Roll)
+	}
+
+	// Two-pass allocation remains strictly 100% (A=40% fixed, B=60% auto).
+	var sumPct float64
+	for _, me := range repRoll.Members {
+		for _, q := range me.Quotas {
+			if q.Pool == pricing.PoolGemini && q.WindowKey == "7d" {
+				if me.Member.ID == mA.ID && math.Abs(q.QuotaPct-40.0) > 0.01 {
+					t.Fatalf("expected A fixed 40%%, got %+v", q)
+				}
+				if me.Member.ID == mB.ID && math.Abs(q.QuotaPct-60.0) > 0.01 {
+					t.Fatalf("expected B auto 60%%, got %+v", q)
+				}
+				sumPct += q.QuotaPct
+			}
+		}
+	}
+	if math.Abs(sumPct-100.0) > 0.01 {
+		t.Fatalf("expected two-pass allocation sum=100%%, got %.2f%%", sumPct)
+	}
+
+	// 3. After >1 full 5h window elapses past oldReset, 5h poll gap expires back to rolling 5h window.
+	engLater := New(store, DefaultLocation(), nil)
+	engLater.SetNowFunc(func() time.Time { return oldReset.Add(6 * time.Hour) })
+	bounds5h := ComputeWindowBounds("5h", storage.PoolSetting{Pool: pricing.PoolGemini}, &storage.QuotaSnapshot{
+		BucketID:          "gemini-5h",
+		RemainingFraction: 0.40,
+		ResetTime:         oldReset.Format(time.RFC3339),
+		ObservedAt:        oldObs.Format(time.RFC3339),
+	}, oldReset.Add(6*time.Hour), DefaultLocation())
+	if bounds5h.HasRolloverGapAnchor || !bounds5h.Start.Equal(oldReset.Add(1*time.Hour)) {
+		t.Fatalf("expected expired 5h poll gap to revert to rolling window, got %+v", bounds5h)
+	}
+	_ = engLater
+}

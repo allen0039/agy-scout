@@ -714,6 +714,7 @@ export function formatPoolCycleResetTag(pool: PoolSummary | undefined): string {
     const resetShort = formatResetShort(pool.cycle_reset_at)
     if (resetShort) {
       if (pool.cycle_reset_reason === 'official_refill') return `已于 ${resetShort} 跟随重置`
+      if (pool.cycle_reset_reason === 'official_rollover') return `已于 ${resetShort} 自然重置`
       if (pool.cycle_reset_reason === 'manual_reset') return `已于 ${resetShort} 手动归零`
     }
   }

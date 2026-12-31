@@ -2543,6 +2543,10 @@ test('formatPoolCycleResetTag 与 all 视图 Claude 副条展示周期归零说�
     `已于 ${formatResetShort('2026-12-29T08:15:00Z')} 跟随重置`
   )
   assert.equal(
+    formatPoolCycleResetTag({ ...claudeBase, cycle_reset_at: '2026-12-29T08:20:00Z', cycle_reset_reason: 'official_rollover' }),
+    `已于 ${formatResetShort('2026-12-29T08:20:00Z')} 自然重置`
+  )
+  assert.equal(
     formatPoolCycleResetTag({ ...claudeBase, cycle_reset_at: '2026-12-29T08:30:00Z', cycle_reset_reason: 'manual_reset' }),
     `已于 ${formatResetShort('2026-12-29T08:30:00Z')} 手动归零`
   )

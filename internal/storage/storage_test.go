@@ -2901,3 +2901,197 @@ func TestNormalizeClientTypeCindy(t *testing.T) {
 		t.Fatalf("expected both go and cindy client_type devices, got %+v", devices)
 	}
 }
+
+func TestRecordCalibratedPoolCapFloorAndDirtyBaselineSelfHeal(t *testing.T) {
+	st, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer st.Close()
+
+	cp, _, err := st.CreateCarpool("下限护栏与脏基线自愈", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+
+	// Default reference caps:
+	//   gemini:     5h=$600 (floor $10),   7d=$2400 (floor $30)
+	//   claude_gpt: 5h=$25  (floor $6.25), 7d=$50   (floor $12.50)
+	rejectCases := []struct {
+		pool string
+		wk   string
+		cap  float64
+	}{
+		{pricing.PoolGemini, "7d", 29.99},
+		{pricing.PoolGemini, "5h", 9.99},
+		{pricing.PoolClaudeGPT, "7d", 12.49},
+		{pricing.PoolClaudeGPT, "5h", 6.24},
+	}
+	for _, tc := range rejectCases {
+		if err := st.RecordCalibratedPoolCap(cp.ID, tc.pool, tc.wk, "rej-cycle", tc.cap, 0.20); err == nil {
+			t.Fatalf("expected %s %s liveCap=%.2f below floor to be rejected", tc.pool, tc.wk, tc.cap)
+		}
+	}
+
+	acceptCases := []struct {
+		pool string
+		wk   string
+		ck   string
+		cap  float64
+	}{
+		{pricing.PoolGemini, "7d", "acc-g7-floor", 30.0},
+		{pricing.PoolGemini, "7d", "acc-g7-pro", 40.0},
+		{pricing.PoolGemini, "5h", "acc-g5-floor", 10.0},
+		{pricing.PoolClaudeGPT, "7d", "acc-c7-floor", 12.50},
+		{pricing.PoolClaudeGPT, "5h", "acc-c5-floor", 6.25},
+	}
+	for _, tc := range acceptCases {
+		if err := st.RecordCalibratedPoolCap(cp.ID, tc.pool, tc.wk, tc.ck, tc.cap, 0.20); err != nil {
+			t.Fatalf("expected %s %s liveCap=%.2f to be accepted, got %v", tc.pool, tc.wk, tc.cap, err)
+		}
+	}
+
+	// Custom smaller refCap ($20 -> 25% = $5 floor).
+	cpSmall, _, err := st.CreateCarpool("自定义小参考池", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool small: %v", err)
+	}
+	if _, err := st.UpsertPoolSetting(cpSmall.ID, PoolSetting{
+		Pool: pricing.PoolClaudeGPT, Cap5hUSD: 10, Cap7dUSD: 20, Cap30dUSD: 80,
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting small: %v", err)
+	}
+	if err := st.RecordCalibratedPoolCap(cpSmall.ID, pricing.PoolClaudeGPT, "7d", "small-rej", 4.99, 0.20); err == nil {
+		t.Fatalf("expected custom refCap $20 floor ($5) to reject $4.99")
+	}
+	if err := st.RecordCalibratedPoolCap(cpSmall.ID, pricing.PoolClaudeGPT, "7d", "small-acc", 5.0, 0.20); err != nil {
+		t.Fatalf("expected custom refCap $20 floor ($5) to accept $5.00, got %v", err)
+	}
+
+	// Legacy dirty baseline self-heal: inject 5.97 directly via SQL, then new cycle records 40.30 at 10% sample.
+	cpHeal, _, err := st.CreateCarpool("脏基线自愈", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool heal: %v", err)
+	}
+	if _, err := st.db.Exec(`
+		UPDATE pool_settings
+		SET cap_7d_calibrated = 5.97, cap_7d_prev_calibrated = 0, cap_7d_calibrated_cycle = 'dirty-old-cycle'
+		WHERE carpool_id = ? AND pool = ?
+	`, cpHeal.ID, pricing.PoolClaudeGPT); err != nil {
+		t.Fatalf("inject dirty baseline: %v", err)
+	}
+	if err := st.RecordCalibratedPoolCap(cpHeal.ID, pricing.PoolClaudeGPT, "7d", "clean-new-cycle", 40.30, 0.10); err != nil {
+		t.Fatalf("RecordCalibratedPoolCap clean: %v", err)
+	}
+	rows, err := st.ListPoolSettings(cpHeal.ID)
+	if err != nil {
+		t.Fatalf("ListPoolSettings heal: %v", err)
+	}
+	var got PoolSetting
+	for _, r := range rows {
+		if r.Pool == pricing.PoolClaudeGPT {
+			got = r
+			break
+		}
+	}
+	if math.Abs(got.Cap7dCalibrated-40.30) > 1e-6 || got.Cap7dPrevCalibrated != 0 || got.Cap7dCalibratedCycle != "clean-new-cycle" {
+		t.Fatalf("expected dirty baseline 5.97 discarded and clean 40.30 stored with prev=0, got %+v", got)
+	}
+}
+
+func TestBlankResetAfterDeadlineOfficialRolloverAnchorAllSources(t *testing.T) {
+	st, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	oldReset := now.Add(-20 * time.Minute)
+	oldObs := now.Add(-2 * time.Hour)
+	newObs := now.Add(-5 * time.Minute)
+
+	sources := []struct {
+		src             string
+		wantNaturalRoll bool
+	}{
+		{QuotaSourceCLI, true},
+		{QuotaSourceManual, false},
+		{QuotaSourceTG, false},
+	}
+
+	for _, tc := range sources {
+		t.Run(tc.src, func(t *testing.T) {
+			cp, _, err := st.CreateCarpool("自然轮转-"+tc.src, 4)
+			if err != nil {
+				t.Fatalf("CreateCarpool: %v", err)
+			}
+			// Seed 7d & 5h snapshots from old cycle.
+			if _, err := st.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+				BucketID: "gemini-weekly", RemainingFraction: 0.30, ResetTime: oldReset.Format(time.RFC3339), ObservedAt: oldObs.Format(time.RFC3339),
+			}, QuotaSourceCLI, 0, QuotaSnapshotUpsertOptions{NowUTC: now}); err != nil {
+				t.Fatalf("seed weekly: %v", err)
+			}
+			if _, err := st.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+				BucketID: "gemini-5h", RemainingFraction: 0.45, ResetTime: now.Add(2 * time.Hour).Format(time.RFC3339), ObservedAt: oldObs.Format(time.RFC3339),
+			}, QuotaSourceCLI, 0, QuotaSnapshotUpsertOptions{NowUTC: now}); err != nil {
+				t.Fatalf("seed 5h: %v", err)
+			}
+
+			// Submit blank reset_time 100% snapshot after oldReset passed.
+			res, err := st.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+				BucketID: "gemini-weekly", RemainingFraction: 1.0, ObservedAt: newObs.Format(time.RFC3339),
+			}, tc.src, 0, QuotaSnapshotUpsertOptions{NowUTC: now})
+			if err != nil {
+				t.Fatalf("blank rollover upsert: %v", err)
+			}
+			if res.AutoResetTriggered {
+				t.Fatalf("blank rollover must not set AutoResetTriggered, got %+v", res)
+			}
+			if res.NaturalRollover != tc.wantNaturalRoll {
+				t.Fatalf("source %s: NaturalRollover=%v, want %v", tc.src, res.NaturalRollover, tc.wantNaturalRoll)
+			}
+			if res.DetectedResetAt != oldReset.Format(time.RFC3339Nano) || res.ResetReason != QuotaResetReasonOfficialRollover {
+				t.Fatalf("expected official_rollover anchor at oldReset=%s, got %+v", oldReset.Format(time.RFC3339Nano), res)
+			}
+
+			snaps, err := st.ListQuotaSnapshots(cp.ID)
+			if err != nil {
+				t.Fatalf("ListQuotaSnapshots: %v", err)
+			}
+			for _, sn := range snaps {
+				if sn.BucketID == "gemini-weekly" {
+					if sn.ResetReason != QuotaResetReasonOfficialRollover || math.Abs(sn.DetectedResetRemainingFraction-1.0) > 1e-9 {
+						t.Fatalf("unexpected weekly snapshot: %+v", sn)
+					}
+				}
+				if sn.BucketID == "gemini-5h" && (sn.DetectedResetAt != "" || sn.ResetReason != "") {
+					t.Fatalf("official_rollover must not cascade to 5h: %+v", sn)
+				}
+			}
+
+			psRows, err := st.ListPoolSettings(cp.ID)
+			if err != nil {
+				t.Fatalf("ListPoolSettings: %v", err)
+			}
+			for _, ps := range psRows {
+				if ps.Pool == pricing.PoolGemini && (ps.Reset30dAt != "" || ps.Reset30dReason != "") {
+					t.Fatalf("official_rollover must not touch 30d: %+v", ps)
+				}
+			}
+
+			// Next snapshot carrying a real new cycle reset_time clears official_rollover anchor.
+			nextObs := now.Add(-1 * time.Minute)
+			nextReset := oldReset.Add(7 * 24 * time.Hour)
+			resNext, err := st.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+				BucketID: "gemini-weekly", RemainingFraction: 0.98, ResetTime: nextReset.Format(time.RFC3339), ObservedAt: nextObs.Format(time.RFC3339),
+			}, QuotaSourceCLI, 0, QuotaSnapshotUpsertOptions{NowUTC: now})
+			if err != nil {
+				t.Fatalf("next cycle snapshot: %v", err)
+			}
+			if resNext.DetectedResetAt != "" || resNext.ResetReason != "" {
+				t.Fatalf("expected new cycle reset_time to clear official_rollover anchor, got %+v", resNext)
+			}
+		})
+	}
+}

@@ -41,8 +41,9 @@ const (
 	QuotaSourceTG     = "tg"
 
 	// 配额桶周期重置锚点原因常量。
-	QuotaResetReasonOfficialRefill = "official_refill"
-	QuotaResetReasonManual         = "manual_reset"
+	QuotaResetReasonOfficialRefill   = "official_refill"
+	QuotaResetReasonOfficialRollover = "official_rollover"
+	QuotaResetReasonManual           = "manual_reset"
 
 	// 官方重置自动检测阈值：剩余回升到 >= 95% 且单次跃升 >= 15 个百分点。
 	AutoResetMinRemainingFraction = 0.95
@@ -284,6 +285,8 @@ type QuotaSnapshotUpsertOptions struct {
 	Force5hCascade bool
 	// Skip5hCascade 在周池自动重置时跳过级联同池 5h（例如同批 5h 仍处于低位且未回升）。
 	Skip5hCascade bool
+	// NowUTC 可选的当前参考时间（零值时默认使用 time.Now().UTC()，便于单测时间推进）。
+	NowUTC time.Time
 }
 
 // QuotaSnapshotUpsertResult 返回快照写入后与周期重置锚点相关的诊断信息。
@@ -3981,21 +3984,26 @@ func (s *ServerStore) RecordCalibratedPoolCapContext(ctx context.Context, carpoo
 		return err
 	}
 
-	var curCal, curPrev float64
+	var refCap, curCal, curPrev float64
 	var curCycle string
 	if wk == "5h" {
 		err = tx.QueryRowContext(ctx, `
-			SELECT cap_5h_calibrated, cap_5h_prev_calibrated, cap_5h_calibrated_cycle
+			SELECT cap_5h_usd, cap_5h_calibrated, cap_5h_prev_calibrated, cap_5h_calibrated_cycle
 			FROM pool_settings WHERE carpool_id=? AND pool=?
-		`, carpoolID, p).Scan(&curCal, &curPrev, &curCycle)
+		`, carpoolID, p).Scan(&refCap, &curCal, &curPrev, &curCycle)
 	} else {
 		err = tx.QueryRowContext(ctx, `
-			SELECT cap_7d_calibrated, cap_7d_prev_calibrated, cap_7d_calibrated_cycle
+			SELECT cap_7d_usd, cap_7d_calibrated, cap_7d_prev_calibrated, cap_7d_calibrated_cycle
 			FROM pool_settings WHERE carpool_id=? AND pool=?
-		`, carpoolID, p).Scan(&curCal, &curPrev, &curCycle)
+		`, carpoolID, p).Scan(&refCap, &curCal, &curPrev, &curCycle)
 	}
 	if err != nil {
 		return err
+	}
+
+	minCap := minPersistedPoolCapUSD(wk, refCap)
+	if liveCap < minCap {
+		return fmt.Errorf("实测容量 %.2f 低于当前池合理下限 %.2f，拒绝持久化异常校准值", liveCap, minCap)
 	}
 
 	newPrev := curPrev
@@ -4003,6 +4011,10 @@ func (s *ServerStore) RecordCalibratedPoolCapContext(ctx context.Context, carpoo
 	if curCycle != ck {
 		newPrev = curCal
 		newCycle = ck
+	}
+	// 丢弃历史残留的极端失真基线，避免新周期 EMA 融合被旧脏值拉低。
+	if newPrev < minCap || newPrev > 1_000_000.0 {
+		newPrev = 0
 	}
 	var newCal float64
 	if newPrev > 0 {
@@ -4037,6 +4049,24 @@ func (s *ServerStore) RecordCalibratedPoolCapContext(ctx context.Context, carpoo
 		return err
 	}
 	return tx.Commit()
+}
+
+func minPersistedPoolCapUSD(windowKey string, refCap float64) float64 {
+	floor := 1.0
+	if refCap > 0 && !math.IsNaN(refCap) && !math.IsInf(refCap, 0) {
+		ratioFloor := refCap * 0.25
+		ceiling := 30.0
+		if strings.EqualFold(strings.TrimSpace(windowKey), "5h") {
+			ceiling = 10.0
+		}
+		if ratioFloor > ceiling {
+			ratioFloor = ceiling
+		}
+		if ratioFloor > floor {
+			floor = ratioFloor
+		}
+	}
+	return floor
 }
 
 // ClearPoolCalibratedCap 清除指定配额池的全部历史校准学习值与周期键。
@@ -4520,7 +4550,10 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 	if src != QuotaSourceCLI && src != QuotaSourceManual && src != QuotaSourceTG {
 		src = QuotaSourceManual
 	}
-	nowUTC := time.Now().UTC()
+	nowUTC := opts.NowUTC.UTC()
+	if nowUTC.IsZero() {
+		nowUTC = time.Now().UTC()
+	}
 	var obsTime time.Time
 	var err error
 	if strings.TrimSpace(rec.ObservedAt) == "" {
@@ -4644,7 +4677,7 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 	// 则在无回满跳变时仍清理旧锚点（保持既有行为），在满足 CLI 回满条件时允许触发 official_refill。
 	resetTimeAdvanced := hasReset && hasCurReset && resetTime.After(curResetTime.Add(ResetTimeAdvanceThreshold))
 	blankResetAfterDeadline := !hasReset && hasCurReset && !obsTime.Before(curResetTime)
-	oldCycleEnded := hasCurReset && !obsTime.Before(curResetTime)
+	oldCycleEnded := hasCurReset && !obsTime.Before(curResetTime.Add(-ResetTimeAdvanceThreshold))
 	baseStartPastCurObs := curObsErr == nil && baseStart.After(curObsTime)
 	midCycleResetShift := resetTimeAdvanced && !oldCycleEnded && !baseStartPastCurObs
 	trueRollover := blankResetAfterDeadline || (resetTimeAdvanced && !midCycleResetShift)
@@ -4652,6 +4685,14 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 		nextDetectedResetAt = ""
 		nextResetReason = ""
 		nextDetectedResetRF = -1.0
+	}
+	// 当旧周期已越过 curResetTime 且新快照因尚未消耗而不带 reset_time（如 100% 满额待启，含 CLI/手动/TG），
+	// 以旧周期截止时刻 curResetTime 作为新周期统计起点锚点（标记 official_rollover，不触发 5h/30d 级联或中段重置通知），
+	// 直到后续首笔消耗带上新 reset_time（其 baseStart >= curResetTime）后自动清除。
+	if blankResetAfterDeadline && !opts.ForceResetAnchor && curResetTime.After(baseStart) {
+		nextDetectedResetAt = curResetTime.Format(time.RFC3339Nano)
+		nextResetReason = QuotaResetReasonOfficialRollover
+		nextDetectedResetRF = 1.0
 	}
 	if nextDetectedResetAt != "" {
 		if detT, dErr := parseStrictRFC3339UTC(nextDetectedResetAt); dErr != nil || !detT.After(baseStart) {
@@ -4673,7 +4714,7 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 		naturalRollover = true
 		if hasCurReset && curResetTime.After(baseStart) && !curResetTime.After(obsTime) {
 			nextDetectedResetAt = curResetTime.Format(time.RFC3339Nano)
-			nextResetReason = QuotaResetReasonOfficialRefill
+			nextResetReason = QuotaResetReasonOfficialRollover
 			nextDetectedResetRF = 1.0
 		}
 		prevRF = -1.0

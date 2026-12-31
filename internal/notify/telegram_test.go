@@ -1223,6 +1223,10 @@ func TestCycleResetAnnotationsInTelegramCards(t *testing.T) {
 			"today": {Pool: "gemini", WindowKey: "today", SpentUSD: 20},
 		},
 		"claude_gpt": {
+			"5h": {
+				Pool: "claude_gpt", WindowKey: "5h", RemainingPct: 100, SpentUSD: 0, EffectiveCapUSD: 25,
+				CycleResetAt: refillISO, CycleResetReason: storage.QuotaResetReasonOfficialRollover,
+			},
 			"7d": {
 				Pool: "claude_gpt", WindowKey: "7d", RemainingPct: 80, SpentUSD: 10, EffectiveCapUSD: 50,
 				CycleStartIsOverride: true, EffectiveCycleStart: overrideISO,
@@ -1233,6 +1237,7 @@ func TestCycleResetAnnotationsInTelegramCards(t *testing.T) {
 	statusCard := tgRenderStatusPoolsCard(allSummaries, nowUTC, loc)
 	for _, want := range []string{
 		"🔄 已于 12/29 08:15 跟随官方重置",
+		"🔄 已于 12/29 08:15 自然重置",
 		"🔄 已于 12/29 10:30 手动归零",
 		"🔄 自 12/25 09:00 起算",
 	} {
@@ -1253,6 +1258,16 @@ func TestCycleResetAnnotationsInTelegramCards(t *testing.T) {
 		if strings.Count(shared, "<blockquote>") != strings.Count(shared, "</blockquote>") {
 			t.Fatalf("unbalanced blockquote in sharedCard(showToday=%v):\n%s", showToday, shared)
 		}
+	}
+
+	rolloverShared := tgRenderSharedPoolsCard([]guard.PoolSummary{allSummaries["claude_gpt"]["5h"]}, map[string]map[string]guard.PoolSummary{
+		"claude_gpt": {"7d": allSummaries["claude_gpt"]["5h"]},
+	}, false, nowUTC, loc)
+	if !strings.Contains(rolloverShared, "🔄 已于 12/29 08:15 自然重置") {
+		t.Fatalf("rolloverShared missing natural reset note:\n%s", rolloverShared)
+	}
+	if strings.Contains(rolloverShared, "手动归零") {
+		t.Fatalf("rolloverShared must not mislabel official_rollover as 手动归零:\n%s", rolloverShared)
 	}
 }
 
