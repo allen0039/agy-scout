@@ -2,7 +2,7 @@
 
 // Shared protocol helpers, normalization, masking, and JSON-RPC sanitization for the Cindy plugin.
 // Keep this exact declaration format so release.yml can stamp versions reliably.
-const PLUGIN_VERSION = '0.1.34';
+const PLUGIN_VERSION = '0.1.35';
 const MAX_SNAPSHOT_BYTES = 240 * 1024;
 
 const DEFAULT_SETTINGS = {
