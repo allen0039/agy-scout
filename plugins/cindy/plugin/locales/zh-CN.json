@@ -3,7 +3,7 @@
   "description": "监控 Antigravity 拼车车队额度、风控告警与官方重置倒计时，支持本机日志只读脱敏同步。",
   "whenToUse": "用户询问 AGY 或 Antigravity 拼车额度、剩余配额、全队用量排行、双池重置时间、风控规则告警、采集状态，或要同步本机用量和官方余量到 agy-scout 服务端时。",
   "mainView": {
-    "title": "AGY 额度"
+    "title": "AGY拼车面板"
   },
   "node": {
     "secretBindings": {
