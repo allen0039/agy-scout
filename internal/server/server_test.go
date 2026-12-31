@@ -567,6 +567,156 @@ func TestCarpoolRevealCodeEndpoint(t *testing.T) {
 	}
 }
 
+func TestCarpoolBackfillCodeEndpointAndAutoBackfill(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "backfill_srv.db")
+	store, err := storage.OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("agys_own_backfill_test")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	srv := New(store)
+
+	// 1. Unauthenticated -> 401
+	rUnauth := doJSONReq(srv, http.MethodPost, "/api/carpool/backfill-code", map[string]any{"code": boot.DefaultCarpoolCode}, nil, "")
+	if rUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated backfill-code expected 401, got %d", rUnauth.Code)
+	}
+
+	// 2. Viewer session -> 403
+	rEnter := doJSONReq(srv, http.MethodPost, "/api/carpool/enter", map[string]any{"code": boot.DefaultCarpoolCode}, nil, "")
+	var viewerCookie *http.Cookie
+	for _, c := range rEnter.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			viewerCookie = c
+		}
+	}
+	if viewerCookie == nil {
+		t.Fatalf("expected viewer cookie")
+	}
+	rViewer := doJSONReq(srv, http.MethodPost, "/api/carpool/backfill-code", map[string]any{"code": boot.DefaultCarpoolCode}, viewerCookie, "")
+	if rViewer.Code != http.StatusForbidden {
+		t.Fatalf("viewer backfill-code expected 403, got %d", rViewer.Code)
+	}
+
+	// 3. Owner login
+	rOwner := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "agys_own_backfill_test"}, nil, "")
+	var ownerCookie *http.Cookie
+	for _, c := range rOwner.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
+		}
+	}
+	if ownerCookie == nil {
+		t.Fatalf("expected owner cookie")
+	}
+
+	// 4. Cross-origin owner request -> 403
+	crossReq := httptest.NewRequest(http.MethodPost, "http://scout.local/api/carpool/backfill-code", strings.NewReader(`{"code":"`+boot.DefaultCarpoolCode+`"}`))
+	crossReq.Header.Set("Content-Type", "application/json")
+	crossReq.Header.Set("Origin", "https://evil.example")
+	crossReq.Header.Set("X-Requested-With", "agy-scout")
+	crossReq.AddCookie(ownerCookie)
+	crossRec := httptest.NewRecorder()
+	srv.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin owner backfill-code expected 403, got %d", crossRec.Code)
+	}
+
+	// 5. Simulate legacy default carpool (empty code_enc, old code_hint) -> reveal returns 409
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`UPDATE carpools SET code_enc='', code_hint='AGYS-****-OLD1' WHERE id=?`, boot.DefaultCarpool.ID); err != nil {
+		t.Fatalf("clear default code_enc: %v", err)
+	}
+	if r409 := doJSONReq(srv, http.MethodPost, "/api/carpool/reveal-code", nil, ownerCookie, ""); r409.Code != http.StatusConflict {
+		t.Fatalf("expected 409 before backfill, got %d body=%s", r409.Code, r409.Body.String())
+	}
+
+	// 6. Invalid format -> 400
+	if rBad := doJSONReq(srv, http.MethodPost, "/api/carpool/backfill-code", map[string]any{"code": "bad"}, ownerCookie, ""); rBad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid format backfill-code expected 400, got %d body=%s", rBad.Code, rBad.Body.String())
+	}
+
+	// 7. Wrong valid-format code -> 400
+	if rWrong := doJSONReq(srv, http.MethodPost, "/api/carpool/backfill-code", map[string]any{"code": "AGYS-AAAA-BBBB-CCCC"}, ownerCookie, ""); rWrong.Code != http.StatusBadRequest {
+		t.Fatalf("wrong code backfill-code expected 400, got %d body=%s", rWrong.Code, rWrong.Body.String())
+	}
+
+	// 8. Matching lowercase/no-hyphen code -> 200, no-store, no plaintext leak, unlocks reveal
+	compactLower := strings.ToLower(strings.ReplaceAll(strings.TrimPrefix(boot.DefaultCarpoolCode, "AGYS-"), "-", ""))
+	rBackfill := doJSONReq(srv, http.MethodPost, "/api/carpool/backfill-code", map[string]any{"code": compactLower}, ownerCookie, "")
+	if rBackfill.Code != http.StatusOK {
+		t.Fatalf("valid backfill-code expected 200, got %d body=%s", rBackfill.Code, rBackfill.Body.String())
+	}
+	if !strings.Contains(rBackfill.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("expected no-store header on backfill-code")
+	}
+	bodyStr := rBackfill.Body.String()
+	if strings.Contains(bodyStr, boot.DefaultCarpoolCode) || strings.Contains(bodyStr, "code_enc") {
+		t.Fatalf("backfill-code response leaked plaintext code or code_enc: %s", bodyStr)
+	}
+	var bfResp struct {
+		OK      bool            `json:"ok"`
+		Carpool storage.Carpool `json:"carpool"`
+	}
+	if err := json.Unmarshal(rBackfill.Body.Bytes(), &bfResp); err != nil {
+		t.Fatalf("decode backfill resp: %v", err)
+	}
+	if !bfResp.OK || !bfResp.Carpool.CanRevealCode {
+		t.Fatalf("unexpected backfill resp: %+v", bfResp)
+	}
+	rReveal := doJSONReq(srv, http.MethodPost, "/api/carpool/reveal-code", nil, ownerCookie, "")
+	if rReveal.Code != http.StatusOK {
+		t.Fatalf("reveal-code after backfill expected 200, got %d body=%s", rReveal.Code, rReveal.Body.String())
+	}
+	var revResp struct {
+		CarpoolCode string `json:"carpool_code"`
+	}
+	if err := json.Unmarshal(rReveal.Body.Bytes(), &revResp); err != nil || revResp.CarpoolCode != boot.DefaultCarpoolCode {
+		t.Fatalf("reveal-code after backfill got=%q err=%v want %q", revResp.CarpoolCode, err, boot.DefaultCarpoolCode)
+	}
+
+	// 9. Second carpool: clear code_enc -> 409 -> /api/carpool/enter triggers auto-backfill -> reveal 200
+	rCp2 := doJSONReq(srv, http.MethodPost, "/api/owner/carpools", map[string]any{"name": "自动回填车队"}, ownerCookie, "")
+	var cp2Resp struct {
+		Carpool     storage.Carpool `json:"carpool"`
+		CarpoolCode string          `json:"carpool_code"`
+	}
+	if err := json.Unmarshal(rCp2.Body.Bytes(), &cp2Resp); err != nil {
+		t.Fatalf("decode create carpool 2: %v", err)
+	}
+	_ = doJSONReq(srv, http.MethodPost, "/api/owner/switch-carpool", map[string]any{"carpool_id": cp2Resp.Carpool.ID}, ownerCookie, "")
+	if _, err := rawDB.Exec(`UPDATE carpools SET code_enc='' WHERE id=?`, cp2Resp.Carpool.ID); err != nil {
+		t.Fatalf("clear cp2 code_enc: %v", err)
+	}
+	if r409 := doJSONReq(srv, http.MethodPost, "/api/carpool/reveal-code", nil, ownerCookie, ""); r409.Code != http.StatusConflict {
+		t.Fatalf("expected 409 before auto-backfill, got %d", r409.Code)
+	}
+	rEnter2 := doJSONReq(srv, http.MethodPost, "/api/carpool/enter", map[string]any{"code": cp2Resp.CarpoolCode}, nil, "")
+	if rEnter2.Code != http.StatusOK {
+		t.Fatalf("enter cp2 expected 200, got %d body=%s", rEnter2.Code, rEnter2.Body.String())
+	}
+	rReveal2 := doJSONReq(srv, http.MethodPost, "/api/carpool/reveal-code", nil, ownerCookie, "")
+	if rReveal2.Code != http.StatusOK {
+		t.Fatalf("reveal cp2 after auto-backfill expected 200, got %d body=%s", rReveal2.Code, rReveal2.Body.String())
+	}
+	var rev2 struct {
+		CarpoolID   int64  `json:"carpool_id"`
+		CarpoolCode string `json:"carpool_code"`
+	}
+	if err := json.Unmarshal(rReveal2.Body.Bytes(), &rev2); err != nil || rev2.CarpoolID != cp2Resp.Carpool.ID || rev2.CarpoolCode != cp2Resp.CarpoolCode {
+		t.Fatalf("reveal cp2 after auto-backfill got=%+v err=%v want code %q", rev2, err, cp2Resp.CarpoolCode)
+	}
+}
+
 func TestCarpoolPlanNameSettingsAndDashboard(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "plan_srv.db")
 	store, err := storage.OpenServerStore(dbPath)

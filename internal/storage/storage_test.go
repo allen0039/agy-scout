@@ -429,6 +429,160 @@ PRAGMA user_version = 2;
 	}
 }
 
+func TestCarpoolCodeBackfillManualAndAuto(t *testing.T) {
+	t.Setenv("AGY_SCOUT_CODE_SECRET", "unit-test-backfill-secret-1")
+
+	dbPath := filepath.Join(t.TempDir(), "backfill.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	const legacyCode = "AGYS-2TLT-4QQ4-42U5"
+	legacyHash := HashSecret(legacyCode)
+	setupSQL := `
+CREATE TABLE carpools (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	code_hash TEXT NOT NULL UNIQUE,
+	code_hint TEXT NOT NULL,
+	max_seats INTEGER NOT NULL DEFAULT 0,
+	locked INTEGER NOT NULL DEFAULT 0,
+	bound_accounts TEXT NOT NULL DEFAULT '',
+	strict_account_match INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+INSERT INTO carpools(name, code_hash, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at)
+VALUES('旧车队', '` + legacyHash + `', 'AGYS-****-42U5', 0, 0, '', 1, '` + now + `', '` + now + `');
+PRAGMA user_version = 2;
+`
+	if _, err := rawDB.Exec(setupSQL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v2 db: %v", err)
+	}
+	_ = rawDB.Close()
+
+	store, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cps, err := store.ListCarpools()
+	if err != nil || len(cps) != 1 {
+		t.Fatalf("ListCarpools got %+v err=%v", cps, err)
+	}
+	cpID := cps[0].ID
+	if cps[0].CanRevealCode {
+		t.Fatalf("expected legacy carpool CanRevealCode=false")
+	}
+
+	// 1. Invalid format -> error, stays unavailable
+	if _, err := store.BackfillCarpoolCode(cpID, "not-a-valid-code"); err == nil {
+		t.Fatalf("expected error for invalid format")
+	}
+	// 2. Valid format but wrong code -> ErrCarpoolCodeMismatch, stays unavailable
+	if _, err := store.BackfillCarpoolCode(cpID, "AGYS-AAAA-BBBB-CCCC"); !errors.Is(err, ErrCarpoolCodeMismatch) {
+		t.Fatalf("expected ErrCarpoolCodeMismatch, got %v", err)
+	}
+	if cpCheck, _ := store.GetCarpoolByID(cpID); cpCheck == nil || cpCheck.CanRevealCode {
+		t.Fatalf("expected CanRevealCode still false after failed backfill")
+	}
+
+	// 3. Matching unnormalized code -> succeeds, keeps code_hash unchanged, unlocks reveal
+	backfilled, err := store.BackfillCarpoolCode(cpID, " 2tlt4qq442u5 ")
+	if err != nil {
+		t.Fatalf("BackfillCarpoolCode failed: %v", err)
+	}
+	if !backfilled.CanRevealCode || backfilled.CodeHint != "AGYS-2TLT-****-****" {
+		t.Fatalf("unexpected backfilled carpool: %+v", backfilled)
+	}
+	revealed, _, err := store.RevealCarpoolCode(cpID)
+	if err != nil || revealed != legacyCode {
+		t.Fatalf("RevealCarpoolCode got=%q err=%v want %q", revealed, err, legacyCode)
+	}
+	var dbHash string
+	if err := store.db.QueryRow(`SELECT code_hash FROM carpools WHERE id=?`, cpID).Scan(&dbHash); err != nil {
+		t.Fatalf("query code_hash: %v", err)
+	}
+	if dbHash != legacyHash {
+		t.Fatalf("code_hash must not change on backfill: got %q want %q", dbHash, legacyHash)
+	}
+
+	// 4. Secret change breaks reveal; manual backfill restores it without rotating
+	t.Setenv("AGY_SCOUT_CODE_SECRET", "unit-test-backfill-secret-2")
+	if _, _, err := store.RevealCarpoolCode(cpID); !errors.Is(err, ErrCarpoolCodeUnavailable) {
+		t.Fatalf("expected ErrCarpoolCodeUnavailable after secret change, got %v", err)
+	}
+	restored, err := store.BackfillCarpoolCode(cpID, legacyCode)
+	if err != nil || !restored.CanRevealCode {
+		t.Fatalf("BackfillCarpoolCode restore failed: cp=%+v err=%v", restored, err)
+	}
+	revealed2, _, err := store.RevealCarpoolCode(cpID)
+	if err != nil || revealed2 != legacyCode {
+		t.Fatalf("RevealCarpoolCode after restore got=%q err=%v want %q", revealed2, err, legacyCode)
+	}
+
+	clearCodeEnc := func(id int64) {
+		t.Helper()
+		if _, err := store.db.Exec(`UPDATE carpools SET code_enc='', code_hint='AGYS-****-42U5' WHERE id=?`, id); err != nil {
+			t.Fatalf("clear code_enc: %v", err)
+		}
+	}
+
+	// 5. Auto-backfill via GetCarpoolByCode
+	clearCodeEnc(cpID)
+	gotCP, err := store.GetCarpoolByCode(strings.ToLower(legacyCode))
+	if err != nil || gotCP == nil || !gotCP.CanRevealCode || gotCP.CodeHint != "AGYS-2TLT-****-****" {
+		t.Fatalf("GetCarpoolByCode auto-backfill failed: cp=%+v err=%v", gotCP, err)
+	}
+	if got, _, err := store.RevealCarpoolCode(cpID); err != nil || got != legacyCode {
+		t.Fatalf("RevealCarpoolCode after GetCarpoolByCode got=%q err=%v", got, err)
+	}
+
+	// 6. Auto-backfill via JoinCarpoolByCodeWithProof
+	clearCodeEnc(cpID)
+	joinRes, err := store.JoinCarpoolByCodeWithProof(legacyCode, "join-backfill@example.com", "Joiner", "cli", "dev-1", "mac", "darwin", "1.0.0", "", "")
+	if err != nil || joinRes == nil || !joinRes.Carpool.CanRevealCode {
+		t.Fatalf("JoinCarpoolByCodeWithProof auto-backfill failed: res=%+v err=%v", joinRes, err)
+	}
+	if got, _, err := store.RevealCarpoolCode(cpID); err != nil || got != legacyCode {
+		t.Fatalf("RevealCarpoolCode after Join got=%q err=%v", got, err)
+	}
+
+	// 7. Auto-backfill via BindMemberTGByCarpoolCodeContext
+	cpTG, plainTG, err := store.CreateCarpool("TG回填车队", 0)
+	if err != nil {
+		t.Fatalf("CreateCarpool cpTG: %v", err)
+	}
+	if _, _, err := store.CreateMember(cpTG.ID, "tg-backfill@example.com", "TGR", "", "", "member", 1, 0, 0); err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	clearCodeEnc(cpTG.ID)
+	boundCP, _, _, err := store.BindMemberTGByCarpoolCodeContext(context.Background(), plainTG, "tg-backfill@example.com", []int64{cpTG.ID}, "tg_user_backfill_1")
+	if err != nil || boundCP == nil || !boundCP.CanRevealCode {
+		t.Fatalf("BindMemberTGByCarpoolCodeContext auto-backfill failed: cp=%+v err=%v", boundCP, err)
+	}
+	if got, _, err := store.RevealCarpoolCode(cpTG.ID); err != nil || got != plainTG {
+		t.Fatalf("RevealCarpoolCode after TG bind got=%q err=%v want %q", got, err, plainTG)
+	}
+
+	// 8. Graceful no-op for legacy non-standard synthetic code (contains 0/1)
+	const synthCode = "AGYS-V10V-10V1-0V10"
+	synthHash := HashSecret(synthCode)
+	if _, err := store.db.Exec(`
+		INSERT INTO carpools(name, code_hash, code_hint, code_enc, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at)
+		VALUES('非标旧码车队', ?, 'AGYS-****-0V10', '', 0, 0, '', 1, ?, ?)
+	`, synthHash, now, now); err != nil {
+		t.Fatalf("insert synthetic carpool: %v", err)
+	}
+	synthCP, err := store.GetCarpoolByCode(synthCode)
+	if err != nil || synthCP == nil || synthCP.CanRevealCode {
+		t.Fatalf("expected graceful no-op for non-standard code: cp=%+v err=%v", synthCP, err)
+	}
+}
+
 func TestMigrateV3ToV4BackfillsOrchestratorPricing(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "v3-to-v4-pricing.db")
 	store1, err := OpenServerStore(dbPath)

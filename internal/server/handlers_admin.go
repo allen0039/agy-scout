@@ -212,6 +212,52 @@ func (s *Server) handleCarpoolRevealCode(w http.ResponseWriter, r *http.Request,
 	})
 }
 
+func (s *Server) handleCarpoolBackfillCode(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	rlKey, ok := s.checkActionRateLimit(w, r, "carpool_backfill")
+	if !ok {
+		return
+	}
+	var req struct {
+		Code        string `json:"code"`
+		CarpoolCode string `json:"carpool_code"`
+	}
+	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	raw := strings.TrimSpace(req.Code)
+	if raw == "" {
+		raw = strings.TrimSpace(req.CarpoolCode)
+	}
+	norm := storage.NormalizeCarpoolCode(raw)
+	if err := storage.ValidateCarpoolCodeFormat(norm); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cp, err := s.store.BackfillCarpoolCode(auth.CarpoolID, norm)
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrCarpoolNotFound):
+			writeError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, storage.ErrCarpoolCodeMismatch):
+			s.limiter.RecordFailure(rlKey, s.nowFunc())
+			writeError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "补录拼车码失败")
+		}
+		return
+	}
+	if cp == nil {
+		writeError(w, http.StatusNotFound, storage.ErrCarpoolNotFound.Error())
+		return
+	}
+	s.limiter.Clear(rlKey)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"carpool": cp,
+	})
+}
+
 // --- Members & Devices ---
 
 func (s *Server) handleAdminListMembers(w http.ResponseWriter, r *http.Request, auth *AuthContext) {

@@ -906,6 +906,7 @@
     });
 
     $("carpool-settings-form").addEventListener("submit", saveCarpoolSettings);
+    if ($("btn-backfill-code")) $("btn-backfill-code").addEventListener("click", openBackfillCarpoolCodeModal);
     $("btn-toggle-code").addEventListener("click", toggleRevealCarpoolCode);
     $("btn-copy-code").addEventListener("click", copyCarpoolCode);
     $("btn-create-carpool").addEventListener("click", openCreateCarpoolModal);
@@ -1917,12 +1918,17 @@
 
   function renderCarpoolCodeBar(cp) {
     const display = $("cp-code-display");
+    const backfillBtn = $("btn-backfill-code");
     const toggleBtn = $("btn-toggle-code");
     const copyBtn = $("btn-copy-code");
     const note = $("cp-code-note");
     if (!display || !toggleBtn || !copyBtn || !note) return;
     if (!cp) {
       display.textContent = "AGYS-****-****-****";
+      if (backfillBtn) {
+        backfillBtn.classList.add("hidden");
+        backfillBtn.disabled = true;
+      }
       toggleBtn.disabled = true;
       copyBtn.disabled = true;
       toggleBtn.textContent = "显示";
@@ -1934,12 +1940,20 @@
     const isRevealed = Boolean(!busy && state.revealedCode && state.revealedCarpoolId === cp.id);
     display.textContent = isRevealed ? state.revealedCode : (cp.code_hint || "AGYS-****-****-****");
     if (cp.can_reveal_code === false) {
+      if (backfillBtn) {
+        backfillBtn.classList.remove("hidden");
+        backfillBtn.disabled = busy;
+      }
       toggleBtn.disabled = true;
       copyBtn.disabled = true;
       toggleBtn.textContent = "显示";
-      note.textContent = "旧车队未保存可回显副本，点击「轮换拼车码」后即可随时查看与复制（已绑设备不受影响）";
+      note.textContent = "旧车队未保存可回显副本：可点击「补录原拼车码」在不换码的前提下启用显示与复制，或点击「轮换拼车码」生成新码（已绑设备均不受影响）";
       note.classList.remove("hidden");
     } else {
+      if (backfillBtn) {
+        backfillBtn.classList.add("hidden");
+        backfillBtn.disabled = true;
+      }
       toggleBtn.disabled = busy;
       copyBtn.disabled = busy;
       toggleBtn.textContent = isRevealed ? "隐藏" : "显示";
@@ -2015,6 +2029,74 @@
         btn.disabled = false;
       }
     }
+  }
+
+  function openBackfillCarpoolCodeModal() {
+    const cp = state.currentCarpool;
+    if (!cp || cp.can_reveal_code !== false || isCodeBarBusy()) return;
+    const tok = currentTokens();
+    const expectedCarpoolId = cp.id;
+    const hintText = cp.code_hint || "AGYS-****-****-****";
+    const input = U.el("input", {
+      type: "text",
+      class: "mono",
+      required: true,
+      autocomplete: "off",
+      spellcheck: "false",
+      placeholder: "AGYS-XXXX-XXXX-XXXX",
+    });
+    const errEl = U.el("p", { class: "error-text hidden" });
+    const submitBtn = U.el("button", { type: "submit", class: "btn primary", text: "校验并保存" });
+    const form = U.el("form", {
+      class: "stack",
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const raw = String(input.value || "").trim();
+        if (!raw) {
+          errEl.textContent = "请输入当前车队的原拼车码";
+          errEl.classList.remove("hidden");
+          return;
+        }
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+        submitBtn.disabled = true;
+        try {
+          const res = await scopedFetch("/api/carpool/backfill-code", { method: "POST", body: { code: raw } }, tok);
+          if (isStaleToken(tok) || !state.currentCarpool || state.currentCarpool.id !== expectedCarpoolId) {
+            return;
+          }
+          invalidateCodeOperations();
+          if (res && res.carpool) {
+            const idx = state.carpools.findIndex((c) => Number(c.id) === Number(res.carpool.id));
+            if (idx >= 0) {
+              state.carpools[idx] = Object.assign({}, state.carpools[idx], res.carpool);
+            }
+            syncTenantIdentityUI(res.carpool);
+          }
+          closeModal();
+          U.toast("已补录原拼车码，现在可以随时显示与复制");
+          await loadCarpools(tok);
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          if (!isStaleToken(tok)) {
+            errEl.textContent = (err && err.message) || "补录失败，请核对后重试";
+            errEl.classList.remove("hidden");
+          }
+        } finally {
+          submitBtn.disabled = false;
+        }
+      },
+    }, [
+      U.el("p", {
+        class: "hint",
+        text: "当前脱敏提示：" + hintText + "。仅校验与现有哈希匹配并保存加密副本，不会更换或失效原拼车码。",
+      }),
+      U.el("label", {}, ["原拼车码", input]),
+      errEl,
+      submitBtn,
+    ]);
+    openModal("补录原拼车码", form);
+    setTimeout(() => { try { input.focus(); } catch (_) {} }, 0);
   }
 
   function openCarpoolCodeModal(title, hint, fullCode, noteText) {

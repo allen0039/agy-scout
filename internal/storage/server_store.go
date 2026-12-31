@@ -100,7 +100,8 @@ var (
 	ErrInvalidRuleConfig       = errors.New("规则阈值配置无效")
 	ErrEnrollmentProofRequired = errors.New("该邮箱已在车队中注册，重新绑定或新增设备需提供现有设备 Bearer 凭据或管理员签发的一次性 enroll_token")
 	ErrInvalidEnrollGrant      = errors.New("enroll_token 无效、已过期或已被使用")
-	ErrCarpoolCodeUnavailable  = errors.New("该车队未保存可回显拼车码，请点击「轮换拼车码」生成新码（已绑定设备不受影响）")
+	ErrCarpoolCodeUnavailable  = errors.New("该车队未保存可回显拼车码，请点击「补录原拼车码」或「轮换拼车码」（已绑定设备不受影响）")
+	ErrCarpoolCodeMismatch     = errors.New("输入的拼车码与当前车队不匹配，请核对后重试")
 	ErrInvalidTGBindToken      = errors.New("Telegram 绑定码无效、已过期或已被使用")
 	ErrTGAlreadyBound          = errors.New("该成员已绑定其他 Telegram 账号，请先解绑或使用一次性绑定码换绑")
 	ErrTGUserInUse             = errors.New("当前 Telegram 账号已绑定到该车队的其他成员")
@@ -2232,7 +2233,13 @@ func (s *ServerStore) GetCarpoolByCode(rawCode string) (*Carpool, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return cp, err
+	if err != nil {
+		return nil, err
+	}
+	if !cp.CanRevealCode {
+		s.tryBackfillCarpoolCodeEnc(context.Background(), cp, hash, norm)
+	}
+	return cp, nil
 }
 
 func (s *ServerStore) UpdateCarpoolSettings(carpoolID int64, name string, maxSeats int, boundAccounts string, strict bool) (*Carpool, error) {
@@ -2381,6 +2388,121 @@ func (s *ServerStore) RevealCarpoolCode(carpoolID int64) (string, *Carpool, erro
 		return "", nil, ErrCarpoolNotFound
 	}
 	return plain, cp, nil
+}
+
+// tryBackfillCarpoolCodeEncTx 在现有事务内为旧车队幂等补写加密拼车码副本（不修改 code_hash）。
+func (s *ServerStore) tryBackfillCarpoolCodeEncTx(ctx context.Context, tx *sql.Tx, carpoolID int64, codeHash, normCode string) (bool, string) {
+	if carpoolID <= 0 || ValidateCarpoolCodeFormat(normCode) != nil {
+		return false, ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	encKey, err := s.getOrInitCodeEncKeyTx(tx)
+	if err != nil {
+		return false, ""
+	}
+	codeEnc, err := EncryptCarpoolCode(encKey, codeHash, normCode)
+	if err != nil {
+		return false, ""
+	}
+	hint := CarpoolCodeHint(normCode)
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := tx.ExecContext(ctx, `
+		UPDATE carpools SET code_enc=?, code_hint=?, updated_at=?
+		WHERE id=? AND code_hash=? AND code_enc=''
+	`, codeEnc, hint, now, carpoolID, codeHash)
+	if err != nil {
+		return false, ""
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, hint
+	}
+	return false, ""
+}
+
+// tryBackfillCarpoolCodeEnc 静默尝试回填旧车队拼车码密文副本，失败时不中断正常业务流程。
+func (s *ServerStore) tryBackfillCarpoolCodeEnc(ctx context.Context, cp *Carpool, codeHash, normCode string) {
+	if cp == nil || cp.CanRevealCode || ValidateCarpoolCodeFormat(normCode) != nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	updated, hint := s.tryBackfillCarpoolCodeEncTx(ctx, tx, cp.ID, codeHash, normCode)
+	if !updated {
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		return
+	}
+	cp.CanRevealCode = true
+	if hint != "" {
+		cp.CodeHint = hint
+	}
+}
+
+// BackfillCarpoolCode 校验原拼车码与现有 code_hash 匹配后，在不更换拼车码的前提下补写/重写 code_enc 加密副本。
+func (s *ServerStore) BackfillCarpoolCode(carpoolID int64, rawCode string) (*Carpool, error) {
+	norm := NormalizeCarpoolCode(rawCode)
+	if err := ValidateCarpoolCodeFormat(norm); err != nil {
+		return nil, err
+	}
+	inputHash := HashSecret(norm)
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var codeHash string
+	err = tx.QueryRow(`SELECT code_hash FROM carpools WHERE id=?`, carpoolID).Scan(&codeHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrCarpoolNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !ConstantTimeHashEqual(inputHash, codeHash) {
+		return nil, ErrCarpoolCodeMismatch
+	}
+	encKey, err := s.getOrInitCodeEncKeyTx(tx)
+	if err != nil {
+		return nil, err
+	}
+	codeEnc, err := EncryptCarpoolCode(encKey, codeHash, norm)
+	if err != nil {
+		return nil, err
+	}
+	hint := CarpoolCodeHint(norm)
+	res, err := tx.Exec(`
+		UPDATE carpools SET code_hint=?, code_enc=?, updated_at=?
+		WHERE id=? AND code_hash=?
+	`, hint, codeEnc, now, carpoolID, codeHash)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrCarpoolNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	cp, err := s.GetCarpoolByID(carpoolID)
+	if err != nil {
+		return nil, err
+	}
+	if cp == nil {
+		return nil, ErrCarpoolNotFound
+	}
+	return cp, nil
 }
 
 func (s *ServerStore) DeleteCarpool(carpoolID int64) error {
@@ -2763,11 +2885,12 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	codeHash := HashSecret(normCode)
 	cp, err := scanCarpool(tx.QueryRow(`
 		SELECT id, name, plan_name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
 		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
 		FROM carpools WHERE code_hash=?
-	`, HashSecret(normCode)))
+	`, codeHash))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrCarpoolNotFound
 	}
@@ -2936,6 +3059,15 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 				WHERE id=? AND carpool_id=?
 			`, hash, prefix, now, agentVersion, agentOS, memberID, cp.ID); err != nil {
 				return nil, err
+			}
+		}
+	}
+
+	if !cp.CanRevealCode {
+		if updated, hint := s.tryBackfillCarpoolCodeEncTx(context.Background(), tx, cp.ID, codeHash, normCode); updated {
+			cp.CanRevealCode = true
+			if hint != "" {
+				cp.CodeHint = hint
 			}
 		}
 	}
@@ -5184,11 +5316,12 @@ func (s *ServerStore) BindMemberTGByCarpoolCodeContext(ctx context.Context, code
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	codeHash := HashSecret(normCode)
 	cp, err := scanCarpool(tx.QueryRowContext(ctx, `
 		SELECT id, name, plan_name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
 		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
 		FROM carpools WHERE code_hash=?
-	`, HashSecret(normCode)))
+	`, codeHash))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, false, ErrCarpoolNotFound
 	}
@@ -5229,6 +5362,14 @@ func (s *ServerStore) BindMemberTGByCarpoolCodeContext(ctx context.Context, code
 	curTG = strings.TrimSpace(curTG)
 	if curTG != "" && curTG != uid {
 		return nil, nil, false, ErrTGAlreadyBound
+	}
+	if !cp.CanRevealCode {
+		if updated, hint := s.tryBackfillCarpoolCodeEncTx(ctx, tx, cp.ID, codeHash, normCode); updated {
+			cp.CanRevealCode = true
+			if hint != "" {
+				cp.CodeHint = hint
+			}
+		}
 	}
 	if curTG == uid {
 		if err := tx.Commit(); err != nil {
