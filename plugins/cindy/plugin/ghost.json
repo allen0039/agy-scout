@@ -14,7 +14,7 @@
     "zh-CN": "locales/zh-CN.json"
   },
   "version": "0.1.33",
-  "releaseNotes": "将简体中文界面下的左侧导航主视图标题由「AGY 额度」调整为「AGY拼车面板」，并同步更新状态栏弹层提示与中文介绍；权限和配置无变化。",
+  "releaseNotes": "相较已上架的 0.1.32：开启「自动同步官方余量」后，新增按服务端已知 reset_time 到点自动补查与空闲 60 分钟兜底检测，即使本机空闲也能及时捕捉到点或谷歌官方提前重置并驱动主控跟随归零；同步更新面板与设置页中的选项提示文案。权限和已有配置无变化，无需重新配置。",
   "minCindyVersion": "0.1.216",
   "entry": "main.js",
   "launch": "resident",
@@ -290,7 +290,7 @@
         {
           "id": "sync_official_quota",
           "title": "Auto-Sync Official Quota",
-          "description": "Periodically run read-only `agy usage --json` (at most every 30 min with new usage) and upload official remaining percentages.",
+          "description": "Periodically run read-only `agy usage --json` (≥30 min with new usage, auto-check after reset_time, 60 min idle fallback) and upload official remaining percentages and reset times.",
           "type": "boolean",
           "default": false
         }
