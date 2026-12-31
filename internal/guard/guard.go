@@ -94,6 +94,7 @@ type PoolSummary struct {
 	OfficialObservedAt   string  `json:"official_observed_at,omitempty"`
 	ResetTime            string  `json:"reset_time,omitempty"`
 	WindowStart          string  `json:"window_start"`
+	windowStartUTC       time.Time
 	WindowEnd            string  `json:"window_end"`
 	CycleStartOverride   string  `json:"cycle_start_override,omitempty"`
 	UnreportedGapPct     float64 `json:"unreported_gap_pct"`
@@ -457,13 +458,14 @@ func sumMemberWindowSpend(priced []pricedEvent, adjs []pricedAdjustment, memberI
 
 // PendingAlert 表示评估器产出的待发送告警。
 type PendingAlert struct {
-	CarpoolID int64
-	MemberID  int64
-	RuleKey   string
-	Severity  string // info | warn | critical
-	Title     string
-	Message   string
-	Cooldown  time.Duration
+	CarpoolID     int64
+	MemberID      int64
+	RuleKey       string
+	Severity      string // info | warn | critical
+	Title         string
+	Message       string
+	Cooldown      time.Duration
+	CooldownFloor time.Time
 }
 
 // AlertDispatcher 是通知模块实现的告警投递接口（区分 sent / skipped / err）。
@@ -1362,6 +1364,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				OfficialObservedAt:   offObs,
 				ResetTime:            resetStr,
 				WindowStart:          bounds.Start.UTC().Format(time.RFC3339),
+				windowStartUTC:       bounds.Start.UTC(),
 				WindowEnd:            bounds.End.UTC().Format(time.RFC3339),
 				CycleStartOverride:   ps.CycleStartOverride,
 				UnreportedGapPct:     round2(gapPct),
@@ -1877,7 +1880,10 @@ func eligiblePersonalRecipients(a PendingAlert, members []storage.Member) []stor
 		}
 		return nil
 
-	case strings.HasPrefix(rk, "pool_low_watermark:"):
+	case strings.HasPrefix(rk, "pool_low_watermark:"),
+		strings.HasPrefix(rk, "pool_official_reset:"),
+		strings.HasPrefix(rk, "pool_natural_reset:"),
+		strings.HasPrefix(rk, "pool_manual_reset:"):
 		var out []storage.Member
 		for _, m := range members {
 			if m.Enabled && strings.TrimSpace(m.TGUserID) != "" && m.TGNotifyPoolLow {
@@ -1891,9 +1897,27 @@ func eligiblePersonalRecipients(a PendingAlert, members []storage.Member) []stor
 	}
 }
 
+func poolCooldownFloor(ps PoolSummary) time.Time {
+	if ps.ResetTime != "" || ps.CycleResetAt != "" || ps.CycleStartIsOverride {
+		return ps.windowStartUTC
+	}
+	return time.Time{}
+}
+
 func (e *Engine) dispatchWithPolicy(carpoolID int64, tgCfg *storage.TelegramConfig, a PendingAlert, members []storage.Member, nowUTC time.Time) bool {
 	if e.dispatcher == nil || e.isRetired(carpoolID) {
 		return false
+	}
+
+	cooldownSince := nowUTC.Add(-a.Cooldown)
+	if !a.CooldownFloor.IsZero() {
+		floor := a.CooldownFloor.UTC()
+		if floor.After(nowUTC) {
+			floor = nowUTC
+		}
+		if floor.After(cooldownSince) {
+			cooldownSince = floor
+		}
 	}
 
 	// Lane A: Team channel
@@ -1908,7 +1932,7 @@ func (e *Engine) dispatchWithPolicy(carpoolID int64, tgCfg *storage.TelegramConf
 			Title:     a.Title,
 			Message:   a.Message,
 			SentAt:    nowUTC.Format(time.RFC3339Nano),
-		}, nowUTC.Add(-a.Cooldown))
+		}, cooldownSince)
 		if err == nil && claimed {
 			if rDisp, hasReceipts := e.dispatcher.(ReceiptAlertDispatcher); hasReceipts {
 				sentChats, skipped, sendErr := rDisp.SendAlertWithReceipts(a)
@@ -1978,7 +2002,7 @@ func (e *Engine) dispatchWithPolicy(carpoolID int64, tgCfg *storage.TelegramConf
 				Message:    a.Message,
 				TargetChat: "dm:" + uid,
 				SentAt:     nowUTC.Format(time.RFC3339Nano),
-			}, nowUTC.Add(-a.Cooldown))
+			}, cooldownSince)
 			if err != nil || !claimed {
 				continue
 			}
@@ -2071,7 +2095,8 @@ func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 			if q.WindowKey == "today" || q.WindowKey == "30d" {
 				continue
 			}
-			if ps, ok := report.AllPoolSummaries[q.Pool][q.WindowKey]; ok && ps.CapConfidence == "early" {
+			ps, hasPS := report.AllPoolSummaries[q.Pool][q.WindowKey]
+			if hasPS && ps.CapConfidence == "early" {
 				continue
 			}
 			if q.Status == "ok" {
@@ -2080,13 +2105,14 @@ func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 			sev := q.Status
 			ruleKey := fmt.Sprintf("member_window_quota:%d:%s:%s:%s", me.Member.ID, q.Pool, q.WindowKey, sev)
 			alerts = append(alerts, PendingAlert{
-				CarpoolID: carpoolID,
-				MemberID:  me.Member.ID,
-				RuleKey:   ruleKey,
-				Severity:  sev,
-				Title:     fmt.Sprintf("[%s] %s %s %s 配额%s", report.Carpool.Name, me.Member.Name, pricing.PoolDisplayName(q.Pool), q.WindowKey, sevLabel(sev)),
-				Message:   fmt.Sprintf("成员 %s 在 %s (%s) 已用 $%.2f / $%.2f (%.1f%%)", me.Member.Name, pricing.PoolDisplayName(q.Pool), q.WindowKey, q.SpentUSD, q.CapUSD, q.UsedPct),
-				Cooldown:  60 * time.Minute,
+				CarpoolID:     carpoolID,
+				MemberID:      me.Member.ID,
+				RuleKey:       ruleKey,
+				Severity:      sev,
+				Title:         fmt.Sprintf("[%s] %s %s %s 配额%s", report.Carpool.Name, me.Member.Name, pricing.PoolDisplayName(q.Pool), q.WindowKey, sevLabel(sev)),
+				Message:       fmt.Sprintf("成员 %s 在 %s (%s) 已用 $%.2f / $%.2f (%.1f%%)", me.Member.Name, pricing.PoolDisplayName(q.Pool), q.WindowKey, q.SpentUSD, q.CapUSD, q.UsedPct),
+				Cooldown:      60 * time.Minute,
+				CooldownFloor: poolCooldownFloor(ps),
 			})
 		}
 
@@ -2133,12 +2159,13 @@ func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 					topMembers := formatTopMembersForWindow(report.Members, pool, wk, 3)
 					ruleKey := fmt.Sprintf("pool_low_watermark:%s:%s:%.0f", pool, wk, th)
 					alerts = append(alerts, PendingAlert{
-						CarpoolID: carpoolID,
-						RuleKey:   ruleKey,
-						Severity:  sev,
-						Title:     fmt.Sprintf("[%s] %s (%s) 官方剩余 ≤ %.0f%%", report.Carpool.Name, pricing.PoolDisplayName(pool), wk, th),
-						Message:   fmt.Sprintf("当前剩余 %.1f%%，重置时间: %s%s", ps.OfficialRemainingPct, formatResetCountdown(ps.ResetTime, nowUTC), topMembers),
-						Cooldown:  6 * time.Hour,
+						CarpoolID:     carpoolID,
+						RuleKey:       ruleKey,
+						Severity:      sev,
+						Title:         fmt.Sprintf("[%s] %s (%s) 官方剩余 ≤ %.0f%%", report.Carpool.Name, pricing.PoolDisplayName(pool), wk, th),
+						Message:       fmt.Sprintf("当前剩余 %.1f%%，重置时间: %s%s", ps.OfficialRemainingPct, formatResetCountdown(ps.ResetTime, nowUTC), topMembers),
+						Cooldown:      6 * time.Hour,
+						CooldownFloor: poolCooldownFloor(ps),
 					})
 					break
 				}
@@ -2257,6 +2284,15 @@ func (e *Engine) NotifyMemberDeviceBound(carpoolID int64, member storage.Member,
 		fmt.Sprintf("成员 %s (%s) 通过 %s 客户端绑定/更新了设备。", member.Name, member.Email, clientType), 5*time.Minute)
 }
 
+// PoolResetNoticeKind 标识配额池重置通知的类型。
+type PoolResetNoticeKind string
+
+const (
+	PoolResetNoticeOfficialRefill  PoolResetNoticeKind = "official_refill"
+	PoolResetNoticeNaturalRollover PoolResetNoticeKind = "natural_rollover"
+	PoolResetNoticeManualReset     PoolResetNoticeKind = "manual_reset"
+)
+
 // officialResetBucketLabel 返回用于通知的配额桶友好名称。
 func officialResetBucketLabel(bucketID string) string {
 	switch strings.TrimSpace(bucketID) {
@@ -2264,23 +2300,37 @@ func officialResetBucketLabel(bucketID string) string {
 		return "Gemini 7d 周池"
 	case "gemini-5h":
 		return "Gemini 5h 池"
+	case "gemini-30d":
+		return "Gemini 30d 账单"
 	case "3p-weekly":
 		return "Claude/GPT 7d 周池"
 	case "3p-5h":
 		return "Claude/GPT 5h 池"
+	case "3p-30d":
+		return "Claude/GPT 30d 账单"
 	default:
 		return bucketID
 	}
 }
 
-// NotifyPoolOfficialReset 在检测到同周期官方配额回升后，向团队频道发送轻量重置提示（仅 Lane A）。
+// NotifyPoolOfficialReset 在检测到同周期官方配额回升后，向团队频道及开启低水位提醒的成员发送重置提示。
 func (e *Engine) NotifyPoolOfficialReset(carpoolID int64, bucketID string, prevRemPct, newRemPct float64, detectedResetAt string) {
-	e.NotifyPoolOfficialResetDetailed(carpoolID, bucketID, prevRemPct, newRemPct, detectedResetAt, false)
+	e.NotifyPoolReset(carpoolID, bucketID, PoolResetNoticeOfficialRefill, prevRemPct, newRemPct, detectedResetAt, false)
 }
 
-// NotifyPoolOfficialResetDetailed 在检测到同周期官方配额回升后，向团队频道发送轻量重置提示（仅 Lane A），并根据是否跳过 5h 级联调整文案。
+// NotifyPoolOfficialResetDetailed 在检测到同周期官方配额回升后，向团队频道及开启低水位提醒的成员发送重置提示，并根据是否跳过 5h 级联调整文案。
 func (e *Engine) NotifyPoolOfficialResetDetailed(carpoolID int64, bucketID string, prevRemPct, newRemPct float64, detectedResetAt string, cascade5hSkipped bool) {
-	if e == nil || carpoolID <= 0 {
+	e.NotifyPoolReset(carpoolID, bucketID, PoolResetNoticeOfficialRefill, prevRemPct, newRemPct, detectedResetAt, cascade5hSkipped)
+}
+
+// NotifyPoolManualReset 在站长手动归零周期计数后，向团队频道及开启低水位提醒的成员发送通知。
+func (e *Engine) NotifyPoolManualReset(carpoolID int64, bucketID, resetAt string) {
+	e.NotifyPoolReset(carpoolID, bucketID, PoolResetNoticeManualReset, 0, 0, resetAt, false)
+}
+
+// NotifyPoolReset 在官方中途回升、到点自然重置或站长手动归零后发送重置通知（Lane A 团队频道 + Lane B 个人 DM，复用 TGNotifyPoolLow）。
+func (e *Engine) NotifyPoolReset(carpoolID int64, bucketID string, kind PoolResetNoticeKind, prevRemPct, newRemPct float64, resetAt string, cascade5hSkipped bool) {
+	if e == nil || carpoolID <= 0 || e.dispatcher == nil {
 		return
 	}
 	// 与 CheckAndAlert 相同的活跃租约协议：通知期间阻止车队被回收，退役后不再发送。
@@ -2302,31 +2352,57 @@ func (e *Engine) NotifyPoolOfficialResetDetailed(carpoolID int64, bucketID strin
 	if err != nil || tgCfg == nil {
 		return
 	}
+	members, _ := e.store.ListMembers(carpoolID)
 	bucketID = strings.TrimSpace(bucketID)
 	bucketLabel := officialResetBucketLabel(bucketID)
-	resetDisplay := detectedResetAt
-	if t, pErr := parseRFC3339(detectedResetAt); pErr == nil {
+	resetDisplay := resetAt
+	if t, pErr := parseRFC3339(resetAt); pErr == nil {
 		resetDisplay = t.In(e.loc).Format("2006-01-02 15:04")
 	}
-	msg := fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 5h 统计起点对齐至 %s（7d/30d/今日历史账单不受影响）。",
-		prevRemPct, newRemPct, resetDisplay)
-	if strings.HasSuffix(bucketID, "-weekly") {
-		if cascade5hSkipped {
-			msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 7d 统计起点对齐至 %s（5h 未回满保持原统计，30d/今日历史账单完整保留）。",
-				prevRemPct, newRemPct, resetDisplay)
-		} else {
-			msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 7d 与 5h 统计起点对齐至 %s（30d/今日历史账单完整保留）。",
-				prevRemPct, newRemPct, resetDisplay)
+
+	var ruleKey, title, msg string
+	cooldown := 30 * time.Minute
+	switch kind {
+	case PoolResetNoticeNaturalRollover:
+		ruleKey = "pool_natural_reset:" + bucketID
+		title = fmt.Sprintf("[%s] %s已到点自然重置", cp.Name, bucketLabel)
+		msg = fmt.Sprintf("官方剩余从 %.1f%% 恢复至 %.1f%%，主控已自动按新周期起点 %s 重新计算用量（30d/今日历史账单完整保留）。",
+			prevRemPct, newRemPct, resetDisplay)
+	case PoolResetNoticeManualReset:
+		ruleKey = "pool_manual_reset:" + bucketID
+		title = fmt.Sprintf("[%s] %s已手动归零", cp.Name, bucketLabel)
+		cooldown = 1 * time.Minute
+		switch {
+		case strings.HasSuffix(bucketID, "-30d"):
+			msg = fmt.Sprintf("站长已手动将 30d 账单统计起点对齐至 %s（5h/7d/今日统计不受影响）。", resetDisplay)
+		case strings.HasSuffix(bucketID, "-weekly"):
+			msg = fmt.Sprintf("站长已手动将 7d 与 5h 统计起点对齐至 %s（30d/今日历史账单完整保留）。", resetDisplay)
+		default:
+			msg = fmt.Sprintf("站长已手动将 5h 统计起点对齐至 %s（7d/30d/今日历史账单不受影响）。", resetDisplay)
+		}
+	default:
+		ruleKey = "pool_official_reset:" + bucketID
+		title = fmt.Sprintf("[%s] %s检测到官方重置", cp.Name, bucketLabel)
+		msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 5h 统计起点对齐至 %s（7d/30d/今日历史账单不受影响）。",
+			prevRemPct, newRemPct, resetDisplay)
+		if strings.HasSuffix(bucketID, "-weekly") {
+			if cascade5hSkipped {
+				msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 7d 统计起点对齐至 %s（5h 未回满保持原统计，30d/今日历史账单完整保留）。",
+					prevRemPct, newRemPct, resetDisplay)
+			} else {
+				msg = fmt.Sprintf("官方剩余从 %.1f%% 回升至 %.1f%%，已自动将 7d 与 5h 统计起点对齐至 %s（30d/今日历史账单完整保留）。",
+					prevRemPct, newRemPct, resetDisplay)
+			}
 		}
 	}
 	e.dispatchWithPolicy(carpoolID, tgCfg, PendingAlert{
 		CarpoolID: carpoolID,
-		RuleKey:   "pool_official_reset:" + bucketID,
+		RuleKey:   ruleKey,
 		Severity:  "info",
-		Title:     fmt.Sprintf("[%s] %s检测到官方重置", cp.Name, bucketLabel),
+		Title:     title,
 		Message:   msg,
-		Cooldown:  30 * time.Minute,
-	}, nil, e.nowFunc().UTC())
+		Cooldown:  cooldown,
+	}, members, e.nowFunc().UTC())
 }
 
 func (e *Engine) notifyMemberEvent(carpoolID int64, member storage.Member, ruleKey, titleSuffix, msg string, cooldown time.Duration) {

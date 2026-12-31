@@ -715,7 +715,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
               ${uiState.syncingOfficial ? 'disabled' : ''}
             >${uiState.syncingOfficial ? '上传中…' : '上传官方余量'}</button>
           </div>
-          <div class="aq-field-hint">全车 4 人只需 1 人开启，默认关闭，≥30 分钟且有新用量时低频只读采集并上传官方剩余百分比与重置时间</div>
+          <div class="aq-field-hint">全车 4 人只需 1 人开启，默认关闭；有新用量 ≥30 分钟、reset_time 到点自动补查，空闲期 60 分钟兜底检测官方重置</div>
         </div>
 
         <div class="aq-form-actions">

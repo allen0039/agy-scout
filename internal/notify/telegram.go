@@ -1206,7 +1206,7 @@ func (n *Notifier) formatNotifyPanelWithNav(cp *storage.Carpool, m *storage.Memb
 		"<blockquote>",
 		fmt.Sprintf("• 个人告警（配额/规则/离线）：%s", tgSwitchLabel(m.TGNotifyAlerts)),
 		fmt.Sprintf("• 个人每日简报（仅含个人数据）：%s", tgSwitchLabel(m.TGNotifyDigest)),
-		fmt.Sprintf("• 共享池低水位预警：%s", tgSwitchLabel(m.TGNotifyPoolLow)),
+		fmt.Sprintf("• 共享池低水位与重置通知：%s", tgSwitchLabel(m.TGNotifyPoolLow)),
 		fmt.Sprintf("• 个人静音状态：<code>%s</code>", tgEsc(muteText)),
 		"</blockquote>",
 		"<i>点击下方按钮即时切换，也可使用 /notify alerts|digest|pool on|off 或 /notify mute 2h|off</i>",

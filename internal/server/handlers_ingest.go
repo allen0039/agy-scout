@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/allen0039/agy-scout/internal/guard"
 	"github.com/allen0039/agy-scout/internal/scanner"
@@ -23,6 +24,14 @@ func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, membe
 			}
 		}
 	}
+	officialResetTimes := make(map[string]string)
+	if snaps, err := s.store.ListQuotaSnapshotsContext(r.Context(), cp.ID); err == nil {
+		for _, sn := range snaps {
+			if rt := strings.TrimSpace(sn.ResetTime); rt != "" {
+				officialResetTimes[sn.BucketID] = rt
+			}
+		}
+	}
 	bound := scanner.ParseBoundAccounts(cp.BoundAccounts)
 	if member.Email != "" {
 		bound = []string{member.Email}
@@ -39,11 +48,13 @@ func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, membe
 		"member_email":              member.Email,
 		"member_quotas":             memberQuotas,
 		"rule_statuses":             ruleStatuses,
+		"official_reset_times":      officialResetTimes,
 	})
 }
 
 type pendingOfficialResetNotice struct {
 	bucketID         string
+	kind             guard.PoolResetNoticeKind
 	prevRemPct       float64
 	newRemPct        float64
 	detectedResetAt  string
@@ -120,6 +131,10 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 		}
 	}
 
+	if s.engine != nil && (len(fiveHQuotas) > 0 || len(weeklyQuotas) > 0) {
+		s.engine.SnapshotCalibratedCapsBeforeReset(cp.ID)
+	}
+
 	fiveHUpdated := make(map[string]bool, len(fiveHQuotas))
 	fiveHRefilled := make(map[string]bool, len(fiveHQuotas))
 	fiveHNotices := make([]pendingOfficialResetNotice, 0, len(fiveHQuotas))
@@ -132,14 +147,17 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 		quotasUpdated++
 		fiveHUpdated[bid] = true
 		refilled := res.AutoResetTriggered ||
+			res.NaturalRollover ||
 			res.NewRemainingFraction+1e-9 >= storage.AutoResetMinRemainingFraction ||
 			(res.HadPriorSnapshot && (res.NewRemainingFraction-res.PrevRemainingFraction)+1e-9 >= storage.AutoResetMinJumpFraction)
 		if refilled {
 			fiveHRefilled[bid] = true
 		}
+		// 5h 常规到点自然重置静默重算，不发 Bot 推送防刷屏；仅中途异常回升发通知。
 		if res.AutoResetTriggered {
 			fiveHNotices = append(fiveHNotices, pendingOfficialResetNotice{
 				bucketID:        bid,
+				kind:            guard.PoolResetNoticeOfficialRefill,
 				prevRemPct:      res.PrevRemainingFraction * 100.0,
 				newRemPct:       res.NewRemainingFraction * 100.0,
 				detectedResetAt: res.DetectedResetAt,
@@ -168,6 +186,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 		if res.AutoResetTriggered {
 			weeklyNotices = append(weeklyNotices, pendingOfficialResetNotice{
 				bucketID:         bid,
+				kind:             guard.PoolResetNoticeOfficialRefill,
 				prevRemPct:       res.PrevRemainingFraction * 100.0,
 				newRemPct:        res.NewRemainingFraction * 100.0,
 				detectedResetAt:  res.DetectedResetAt,
@@ -176,18 +195,46 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 			if hasFiveHPair && !res.Cascade5hSkipped {
 				suppressedFiveH[fiveH] = true
 			}
+		} else if res.NaturalRollover {
+			resetAt := strings.TrimSpace(res.DetectedResetAt)
+			if resetAt == "" {
+				if rtStr := strings.TrimSpace(q.ResetTime); rtStr != "" {
+					if rt, pErr := time.Parse(time.RFC3339Nano, rtStr); pErr == nil {
+						resetAt = rt.Add(-7 * 24 * time.Hour).UTC().Format(time.RFC3339)
+					} else if rt, pErr := time.Parse(time.RFC3339, rtStr); pErr == nil {
+						resetAt = rt.Add(-7 * 24 * time.Hour).UTC().Format(time.RFC3339)
+					}
+				}
+			}
+			if resetAt == "" {
+				if obsStr := strings.TrimSpace(q.ObservedAt); obsStr != "" {
+					resetAt = obsStr
+				} else {
+					resetAt = now.UTC().Format(time.RFC3339)
+				}
+			}
+			weeklyNotices = append(weeklyNotices, pendingOfficialResetNotice{
+				bucketID:        bid,
+				kind:            guard.PoolResetNoticeNaturalRollover,
+				prevRemPct:      res.PrevRemainingFraction * 100.0,
+				newRemPct:       res.NewRemainingFraction * 100.0,
+				detectedResetAt: resetAt,
+			})
+			if hasFiveHPair && fiveHRefilled[fiveH] {
+				suppressedFiveH[fiveH] = true
+			}
 		}
 	}
 
 	if s.engine != nil {
 		for _, n := range weeklyNotices {
-			go s.engine.NotifyPoolOfficialResetDetailed(cp.ID, n.bucketID, n.prevRemPct, n.newRemPct, n.detectedResetAt, n.cascade5hSkipped)
+			go s.engine.NotifyPoolReset(cp.ID, n.bucketID, n.kind, n.prevRemPct, n.newRemPct, n.detectedResetAt, n.cascade5hSkipped)
 		}
 		for _, n := range fiveHNotices {
 			if suppressedFiveH[n.bucketID] {
 				continue
 			}
-			go s.engine.NotifyPoolOfficialResetDetailed(cp.ID, n.bucketID, n.prevRemPct, n.newRemPct, n.detectedResetAt, false)
+			go s.engine.NotifyPoolReset(cp.ID, n.bucketID, n.kind, n.prevRemPct, n.newRemPct, n.detectedResetAt, false)
 		}
 	}
 

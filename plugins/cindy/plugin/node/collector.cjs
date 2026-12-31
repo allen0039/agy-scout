@@ -102,6 +102,10 @@ function createCollector(deps = {}) {
     Number.isFinite(deps.officialQuotaIntervalMs) && deps.officialQuotaIntervalMs > 0
       ? deps.officialQuotaIntervalMs
       : DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS;
+  const officialQuotaIdleIntervalMs =
+    Number.isFinite(deps.officialQuotaIdleIntervalMs) && deps.officialQuotaIdleIntervalMs > 0
+      ? deps.officialQuotaIdleIntervalMs
+      : 2 * officialQuotaIntervalMs;
   const sourceRoots = deps.sourceRoots || defaultSourceRoots();
   const accountResolver = new AccountResolver({
     appStoragePath: deps.appStoragePath,
@@ -135,6 +139,42 @@ function createCollector(deps = {}) {
   let dashboardError = '';
   let lastOfficialQuotaAttemptMs = 0;
   let officialHasNewUsage = false;
+  let knownOfficialResetTimes = {};
+
+  function replaceKnownOfficialResetTimes(raw) {
+    const next = {};
+    for (const [bucket, val] of Object.entries(raw)) {
+      const bid = String(bucket || '').trim();
+      const ms = Date.parse(String(val ?? '').trim());
+      if (bid && Number.isFinite(ms)) {
+        next[bid] = ms;
+      }
+    }
+    knownOfficialResetTimes = next;
+  }
+
+  function updateKnownOfficialResetTimesFromRecords(records) {
+    for (const r of records || []) {
+      const bid = String(r && r.bucket_id ? r.bucket_id : '').trim();
+      if (!bid) continue;
+      const ms = r.reset_time ? Date.parse(String(r.reset_time).trim()) : NaN;
+      if (Number.isFinite(ms)) {
+        knownOfficialResetTimes[bid] = ms;
+      } else {
+        delete knownOfficialResetTimes[bid];
+      }
+    }
+  }
+
+  function hasDueOfficialReset(now) {
+    const graceMs = officialQuotaIntervalMs < 60000 ? 0 : 60000;
+    for (const rtMs of Object.values(knownOfficialResetTimes)) {
+      if (rtMs > lastOfficialQuotaAttemptMs && now >= rtMs + graceMs) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   let syncInFlight = null;
   let pendingFollowUp = null;
@@ -288,6 +328,13 @@ function createCollector(deps = {}) {
 
   async function pullRemoteConfig() {
     const cfg = await apiClient.fetchAgentConfig(auth.serverUrl, auth.deviceToken);
+    if (
+      cfg.official_reset_times &&
+      typeof cfg.official_reset_times === 'object' &&
+      !Array.isArray(cfg.official_reset_times)
+    ) {
+      replaceKnownOfficialResetTimes(cfg.official_reset_times);
+    }
     const prevStrict = auth.strictAccountMatch;
     const prevBound = auth.boundAccounts.join(',');
     const nextEmail = normalizeEmail(cfg.member_email || auth.memberEmail || settings.email);
@@ -333,8 +380,12 @@ function createCollector(deps = {}) {
     const now = nowMs();
     const isFirst = lastOfficialQuotaAttemptMs === 0;
     if (!isFirst) {
-      if (now - lastOfficialQuotaAttemptMs < officialQuotaIntervalMs) return [];
-      if (!officialHasNewUsage) return [];
+      const elapsed = now - lastOfficialQuotaAttemptMs;
+      const resetMinIntervalMs = Math.min(5 * 60000, officialQuotaIntervalMs);
+      const dueByUsage = officialHasNewUsage && elapsed >= officialQuotaIntervalMs;
+      const dueByReset = hasDueOfficialReset(now) && elapsed >= resetMinIntervalMs;
+      const dueByIdle = elapsed >= officialQuotaIdleIntervalMs;
+      if (!dueByUsage && !dueByReset && !dueByIdle) return [];
     }
     lastOfficialQuotaAttemptMs = now;
     officialHasNewUsage = false;
@@ -348,6 +399,7 @@ function createCollector(deps = {}) {
     accountResolver.refresh(sourceRoots);
     const postCli = accountResolver.cliAccountEmail();
     if (!postCli || !matchesBoundAccounts(postCli, boundAccounts, true)) return [];
+    updateKnownOfficialResetTimesFromRecords(records);
     return records;
   }
 
@@ -711,6 +763,7 @@ function createCollector(deps = {}) {
           lastDashboardFetchedAt = null;
           lastDashboardFetchedWindow = null;
           lastDashboardFetchedPool = null;
+          knownOfficialResetTimes = {};
         }
       } catch (err) {
         connectionStatus = 'error';
@@ -768,6 +821,7 @@ function createCollector(deps = {}) {
     lastDashboardFetchedAt = null;
     lastDashboardFetchedWindow = null;
     lastDashboardFetchedPool = null;
+    knownOfficialResetTimes = {};
     connectionStatus = 'unconfigured';
     lastError = '';
     emitStateChange();
@@ -903,6 +957,7 @@ function createCollector(deps = {}) {
       const updatedCount = Number(resp.official_quotas_updated ?? 0);
       lastOfficialQuotaAttemptMs = now;
       officialHasNewUsage = false;
+      updateKnownOfficialResetTimesFromRecords(records);
       lastSyncAt = formatIsoNow(nowMs);
       connectionStatus = 'connected';
       lastError = '';

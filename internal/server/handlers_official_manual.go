@@ -66,22 +66,47 @@ func (s *Server) handleManualOfficialQuota(w http.ResponseWriter, r *http.Reques
 	if req.ResetCycle && auth.IsOwner && s.engine != nil {
 		s.engine.SnapshotCalibratedCapsBeforeReset(auth.CarpoolID)
 	}
+	type manualResetNotice struct {
+		bucketID string
+		resetAt  string
+	}
+	manualResets := make([]manualResetNotice, 0, len(records))
+	suppressedFiveH := make(map[string]bool)
 	updated := 0
 	for _, rec := range records {
-		if !scanner.IsAllowedOfficialBucket(strings.TrimSpace(rec.BucketID)) {
+		bid := strings.TrimSpace(rec.BucketID)
+		if !scanner.IsAllowedOfficialBucket(bid) {
 			continue
 		}
-		if _, err := s.store.UpsertQuotaSnapshotDetailedContext(r.Context(), auth.CarpoolID, rec, storage.QuotaSourceManual, reporterID, storage.QuotaSnapshotUpsertOptions{
+		res, err := s.store.UpsertQuotaSnapshotDetailedContext(r.Context(), auth.CarpoolID, rec, storage.QuotaSourceManual, reporterID, storage.QuotaSnapshotUpsertOptions{
 			ForceResetAnchor: req.ResetCycle && auth.IsOwner,
-		}); err != nil {
+		})
+		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		updated++
+		if req.ResetCycle && auth.IsOwner {
+			manualResets = append(manualResets, manualResetNotice{
+				bucketID: bid,
+				resetAt:  res.DetectedResetAt,
+			})
+			if fiveH, hasPair := fiveHBucketForWeekly(bid); hasPair {
+				suppressedFiveH[fiveH] = true
+			}
+		}
 	}
 	if updated == 0 {
 		writeError(w, http.StatusBadRequest, "未包含有效的官方配额桶（支持 gemini-5h/gemini-weekly/3p-5h/3p-weekly）")
 		return
+	}
+	if s.engine != nil && len(manualResets) > 0 {
+		for _, n := range manualResets {
+			if suppressedFiveH[n.bucketID] {
+				continue
+			}
+			go s.engine.NotifyPoolManualReset(auth.CarpoolID, n.bucketID, n.resetAt)
+		}
 	}
 
 	s.triggerAsyncCheck(auth.CarpoolID)

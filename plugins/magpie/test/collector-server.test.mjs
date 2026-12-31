@@ -2910,3 +2910,136 @@ test('Phase 3 DTO 透传 enabled / tg_bound / manual_adjustment_usd / per-pool r
   assert.ok(!bobCard.includes('member-cap'));
   assert.ok(!bobCard.includes('mc-ref-line'));
 });
+
+test('Magpie 自动官方余量采集支持 60m 空闲兜底与 official_reset_times 到点补查（防循环）', async () => {
+  let remoteResetTimes = {};
+  const mockServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/carpool/join') {
+        res.statusCode = 201;
+        res.end(JSON.stringify({
+          carpool: { name: '测试车队', strict_account_match: true },
+          member: { email: 'alice@gmail.com', name: 'Alice', role: 'member' },
+          device_token: 'agys_dev_magpie_reset_tok',
+        }));
+        return;
+      }
+      if (req.url === '/api/agent/config') {
+        res.end(JSON.stringify({
+          carpool_name: '测试车队',
+          member_name: 'Alice',
+          member_email: 'alice@gmail.com',
+          bound_accounts: ['alice@gmail.com'],
+          strict_account_match: true,
+          official_reset_times: remoteResetTimes,
+        }));
+        return;
+      }
+      if (req.url === '/api/ingest') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        res.end(JSON.stringify({
+          ok: true,
+          member_name: 'Alice',
+          official_quotas_updated: Array.isArray(body.official_quotas) ? body.official_quotas.length : 0,
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const addr = mockServer.address();
+  const remoteUrl = `http://127.0.0.1:${addr.port}`;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-magpie-reset-poll-'));
+  try {
+    const cliRoot = path.join(tmpDir, 'antigravity-cli');
+    const cliBrain = path.join(cliRoot, 'brain');
+    const cliLogDir = path.join(cliRoot, 'log');
+    fs.mkdirSync(cliBrain, { recursive: true });
+    fs.mkdirSync(cliLogDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cliLogDir, 'cli-20261230_000000.log'),
+      'I1230 00:00:00.000000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
+      'utf8',
+    );
+
+    let now = Date.UTC(2026, 11, 30, 0, 0, 0);
+    let runnerCalls = 0;
+    let returnedResetTime = '';
+    const inst = await plugin.server(
+      { directory: path.join(tmpDir, 'data') },
+      {
+        port: 0,
+        disableBackground: true,
+        serverUrl: remoteUrl,
+        carpoolCode: 'AGYS-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncOfficialQuota: true,
+        defaultRoots: [{ kind: 'agy_cli', label: 'AGY CLI', path: cliBrain }],
+        appStoragePath: path.join(tmpDir, 'missing-app.json'),
+        useUTCLogs: true,
+        nowFn: () => now,
+        officialQuotaIntervalMs: 30 * 60_000,
+        officialQuotaRunner: async () => {
+          runnerCalls += 1;
+          return JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              data: {
+                groups: [
+                  {
+                    buckets: [
+                      {
+                        id: 'gemini-5h',
+                        remaining_fraction: 1,
+                        ...(returnedResetTime ? { reset_time: returnedResetTime } : {}),
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        },
+      },
+    );
+
+    try {
+      await inst.collector.syncOnce();
+      assert.equal(runnerCalls, 1);
+
+      now += 35 * 60_000;
+      await inst.collector.syncOnce();
+      assert.equal(runnerCalls, 1);
+
+      now += 25 * 60_000;
+      await inst.collector.syncOnce();
+      assert.equal(runnerCalls, 2);
+
+      const dueReset = new Date(now + 10 * 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      remoteResetTimes = { 'gemini-5h': dueReset };
+      returnedResetTime = dueReset;
+      now += 11 * 60_000 + 30_000;
+      await inst.collector.syncOnce();
+      assert.equal(runnerCalls, 3);
+
+      now += 6 * 60_000;
+      await inst.collector.syncOnce();
+      assert.equal(runnerCalls, 3);
+
+      remoteResetTimes = { 'gemini-5h': new Date(now + 4 * 3600_000).toISOString().replace(/\.\d{3}Z$/, 'Z') };
+      now += 10 * 60_000;
+      await inst.collector.syncOnce();
+      assert.equal(runnerCalls, 3);
+    } finally {
+      await inst.stop();
+    }
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

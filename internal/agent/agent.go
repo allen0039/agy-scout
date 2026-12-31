@@ -44,10 +44,11 @@ type Options struct {
 	Logger         *log.Logger
 
 	// 可选官方共享池采集注入（用于测试或定制频率）
-	OfficialQuotaRunner   scanner.OfficialQuotaRunner
-	OfficialQuotaInterval time.Duration
-	NowFunc               func() time.Time
-	DeviceID              string
+	OfficialQuotaRunner       scanner.OfficialQuotaRunner
+	OfficialQuotaInterval     time.Duration
+	OfficialQuotaIdleInterval time.Duration
+	NowFunc                   func() time.Time
+	DeviceID                  string
 
 	// 可选 CLI 覆盖项（热加载配置文件时保持这些显式命令行参数优先生效）
 	OverrideServerURL   string
@@ -68,29 +69,31 @@ type Agent struct {
 	accountResolver *scanner.AccountResolver
 	httpClient            *http.Client
 	logger                *log.Logger
-	overrides             cliOverrides
-	officialQuotaRunner   scanner.OfficialQuotaRunner
-	officialQuotaInterval time.Duration
-	nowFunc               func() time.Time
-	deviceID              string
+	overrides                 cliOverrides
+	officialQuotaRunner       scanner.OfficialQuotaRunner
+	officialQuotaInterval     time.Duration
+	officialQuotaIdleInterval time.Duration
+	nowFunc                   func() time.Time
+	deviceID                  string
 
-	mu                     sync.RWMutex
-	cfg                    *config.AgentConfig
-	state                  *config.AgentState
-	cfgModTime             time.Time
-	cfgContentHash         string
-	legacyNoticeSent       bool
-	sourceStatuses         []scanner.SourceStatus
-	lastScanAt             string
-	lastSyncAt             string
-	lastSyncError          string
-	remoteConnected        bool
-	lastOfficialAttemptAt  time.Time
-	lastOfficialLogKey     string
-	pendingOfficialQuotas  []scanner.OfficialQuotaRecord
-	officialLoopRunning    bool
-	officialCollectRunning bool
-	officialHasNewUsage    bool
+	mu                      sync.RWMutex
+	cfg                     *config.AgentConfig
+	state                   *config.AgentState
+	cfgModTime              time.Time
+	cfgContentHash          string
+	legacyNoticeSent        bool
+	sourceStatuses          []scanner.SourceStatus
+	lastScanAt              string
+	lastSyncAt              string
+	lastSyncError           string
+	remoteConnected         bool
+	lastOfficialAttemptAt   time.Time
+	lastOfficialLogKey      string
+	pendingOfficialQuotas   []scanner.OfficialQuotaRecord
+	knownOfficialResetTimes map[string]time.Time
+	officialLoopRunning     bool
+	officialCollectRunning  bool
+	officialHasNewUsage     bool
 }
 
 type cliOverrides struct {
@@ -179,6 +182,10 @@ func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agen
 	if officialInterval <= 0 {
 		officialInterval = DefaultOfficialQuotaInterval
 	}
+	officialIdleInterval := opts.OfficialQuotaIdleInterval
+	if officialIdleInterval <= 0 {
+		officialIdleInterval = 2 * officialInterval
+	}
 	nowFunc := opts.NowFunc
 	if nowFunc == nil {
 		nowFunc = func() time.Time { return time.Now().UTC() }
@@ -198,12 +205,14 @@ func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agen
 			Location:       opts.LogLocation,
 			AppStoragePath: opts.AppStoragePath,
 		}),
-		httpClient:            &http.Client{Timeout: 15 * time.Second},
-		logger:                logger,
-		officialQuotaRunner:   opts.OfficialQuotaRunner,
-		officialQuotaInterval: officialInterval,
-		nowFunc:               nowFunc,
-		deviceID:              deviceID,
+		httpClient:                &http.Client{Timeout: 15 * time.Second},
+		logger:                    logger,
+		officialQuotaRunner:       opts.OfficialQuotaRunner,
+		officialQuotaInterval:     officialInterval,
+		officialQuotaIdleInterval: officialIdleInterval,
+		knownOfficialResetTimes:   make(map[string]time.Time),
+		nowFunc:                   nowFunc,
+		deviceID:                  deviceID,
 		overrides: cliOverrides{
 			serverURL:   strings.TrimSpace(opts.OverrideServerURL),
 			carpoolCode: strings.TrimSpace(opts.OverrideCarpoolCode),
@@ -328,7 +337,8 @@ func (a *Agent) StartBackground(ctx context.Context) {
 	}()
 }
 
-// runOfficialQuotaLoop 在用户显式开启 sync_official_quota=true 时，按 ≥30 分钟周期且仅在首次启动或有新增本地用量时异步只读采集官方共享池配额。
+// runOfficialQuotaLoop 在用户显式开启 sync_official_quota=true 时，按统一策略异步只读采集官方共享池配额：
+// 首次启动即采一次；有新用量按 activeInterval（默认 30m）、已知 reset_time 到点后自动补查（受 5m 防抖保护）、空闲期按 idleInterval（默认 60m）低频兜底。
 func (a *Agent) runOfficialQuotaLoop(ctx context.Context) {
 	defer func() {
 		a.mu.Lock()
@@ -340,20 +350,19 @@ func (a *Agent) runOfficialQuotaLoop(ctx context.Context) {
 	if interval <= 0 {
 		interval = DefaultOfficialQuotaInterval
 	}
+	checkInterval := interval
+	if checkInterval > time.Minute {
+		checkInterval = time.Minute
+	}
 
 	collectAndPush := func(isInitial bool) {
 		a.mu.RLock()
 		paused := a.cfg.Paused
 		enabled := a.cfg.SyncOfficialQuota
-		hasNewUsage := a.officialHasNewUsage
 		extraDirs := append([]string(nil), a.cfg.ExtraDirs...)
 		boundAccounts, _, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
 		a.mu.RUnlock()
 		if paused || !enabled {
-			return
-		}
-		if !isInitial && !hasNewUsage {
-			// 本周期内无任何新增本地用量，绝不空转轮询 agy CLI
 			return
 		}
 		serverURL, token := a.activeCredentials()
@@ -375,7 +384,7 @@ func (a *Agent) runOfficialQuotaLoop(ctx context.Context) {
 	// 显式开启后，启动时允许执行一次异步采集
 	collectAndPush(true)
 
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -444,6 +453,9 @@ func (a *Agent) ReloadConfigIfChanged() (bool, error) {
 	bindingParamChanged := oldServer != newCfg.ServerURL ||
 		oldEmail != newCfg.Email ||
 		oldCodeHash != config.HashCarpoolCode(newCfg.CarpoolCode)
+	if bindingParamChanged {
+		a.knownOfficialResetTimes = make(map[string]time.Time)
+	}
 	a.mu.Unlock()
 
 	if filterChanged {
@@ -813,19 +825,29 @@ func (a *Agent) pullRemoteConfigContext(ctx context.Context, serverURL, token st
 	}
 
 	var cfgResp struct {
-		CarpoolName             string   `json:"carpool_name"`
-		BoundAccounts           []string `json:"bound_accounts"`
-		BoundAccountsConfigured bool     `json:"bound_accounts_configured"`
-		StrictAccountMatch      bool     `json:"strict_account_match"`
-		UpdatedAt               string   `json:"updated_at"`
-		MemberName              string   `json:"member_name"`
-		MemberEmail             string   `json:"member_email"`
+		CarpoolName             string            `json:"carpool_name"`
+		BoundAccounts           []string          `json:"bound_accounts"`
+		BoundAccountsConfigured bool              `json:"bound_accounts_configured"`
+		StrictAccountMatch      bool              `json:"strict_account_match"`
+		UpdatedAt               string            `json:"updated_at"`
+		MemberName              string            `json:"member_name"`
+		MemberEmail             string            `json:"member_email"`
+		OfficialResetTimes      map[string]string `json:"official_reset_times"`
 	}
 	if err := json.Unmarshal(raw, &cfgResp); err != nil {
 		return fmt.Errorf("解析远端配置失败: %w", err)
 	}
 
 	a.mu.Lock()
+	if cfgResp.OfficialResetTimes != nil {
+		parsedResets := make(map[string]time.Time, len(cfgResp.OfficialResetTimes))
+		for bucket, rawRT := range cfgResp.OfficialResetTimes {
+			if rt, ok := parseOfficialResetTime(rawRT); ok {
+				parsedResets[strings.TrimSpace(bucket)] = rt
+			}
+		}
+		a.knownOfficialResetTimes = parsedResets
+	}
 	if a.state == nil {
 		a.state = &config.AgentState{}
 	}
@@ -1300,6 +1322,12 @@ func (a *Agent) SyncOfficialOnce(ctx context.Context) (OfficialSyncResult, error
 		return OfficialSyncResult{AgyCLIPath: binPath, Records: records, ServerUpdated: 0}, errors.New(detail)
 	}
 
+	a.mu.Lock()
+	a.lastOfficialAttemptAt = nowUTC
+	a.officialHasNewUsage = false
+	a.updateKnownOfficialResetTimesLocked(records)
+	a.mu.Unlock()
+
 	detail := fmt.Sprintf("手动单次上报 %d 个配额桶（服务端更新 %d/%d 个）", len(records), ingestRes.OfficialQuotasUpdated, len(records))
 	a.recordOfficialQuotaOutcome("ok", detail, ingestRes.OfficialQuotasUpdated, true)
 	return OfficialSyncResult{
@@ -1309,8 +1337,49 @@ func (a *Agent) SyncOfficialOnce(ctx context.Context) (OfficialSyncResult, error
 	}, nil
 }
 
-// collectOfficialQuotasIfDue 在显式开启 sync_official_quota=true 时，按 ≥30 分钟节流且仅首次启动或有新增本地用量时只读执行 `agy usage --json`，
-// 并强制校验本机活跃 AGY CLI 账号邮箱与用户绑定邮箱严格一致后才返回快照（防串号污染拼车共享池）。
+func parseOfficialResetTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func (a *Agent) updateKnownOfficialResetTimesLocked(records []scanner.OfficialQuotaRecord) {
+	if a.knownOfficialResetTimes == nil {
+		a.knownOfficialResetTimes = make(map[string]time.Time)
+	}
+	for _, r := range records {
+		bid := strings.TrimSpace(r.BucketID)
+		if bid == "" {
+			continue
+		}
+		if rt, ok := parseOfficialResetTime(r.ResetTime); ok {
+			a.knownOfficialResetTimes[bid] = rt
+		} else {
+			delete(a.knownOfficialResetTimes, bid)
+		}
+	}
+}
+
+func hasDueOfficialReset(known map[string]time.Time, lastAttempt, nowUTC time.Time, grace time.Duration) bool {
+	for _, rt := range known {
+		if rt.After(lastAttempt) && !nowUTC.Before(rt.Add(grace)) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectOfficialQuotasIfDue 在显式开启 sync_official_quota=true 时，按统一策略只读执行 `agy usage --json`：
+// 首次必采；有新用量 ≥activeInterval（30m）；已知 reset_time 到点（+1m 宽限，受 min(5m, activeInterval) 防抖）；空闲 ≥idleInterval（60m）低频兜底。
+// 强制校验本机活跃 AGY CLI 账号邮箱与用户绑定邮箱严格一致后才返回快照（防串号污染拼车共享池）。
 func (a *Agent) collectOfficialQuotasIfDue(ctx context.Context, extraDirs []string, boundAccounts []string, isInitial bool) []scanner.OfficialQuotaRecord {
 	if len(boundAccounts) == 0 {
 		return nil
@@ -1327,13 +1396,28 @@ func (a *Agent) collectOfficialQuotasIfDue(ctx context.Context, extraDirs []stri
 		return nil
 	}
 	isFirst := a.lastOfficialAttemptAt.IsZero()
-	if !isFirst {
-		if nowUTC.Sub(a.lastOfficialAttemptAt) < a.officialQuotaInterval {
-			a.mu.Unlock()
-			return nil
+	if !isFirst && !isInitial {
+		elapsed := nowUTC.Sub(a.lastOfficialAttemptAt)
+		activeInterval := a.officialQuotaInterval
+		if activeInterval <= 0 {
+			activeInterval = DefaultOfficialQuotaInterval
 		}
-		if !isInitial && !a.officialHasNewUsage {
-			// 本周期内无新增本地用量，绝不空转轮询
+		idleInterval := a.officialQuotaIdleInterval
+		if idleInterval <= 0 {
+			idleInterval = 2 * activeInterval
+		}
+		resetGrace := time.Minute
+		if activeInterval < time.Minute {
+			resetGrace = 0
+		}
+		resetMinInterval := 5 * time.Minute
+		if activeInterval < resetMinInterval {
+			resetMinInterval = activeInterval
+		}
+		dueByUsage := a.officialHasNewUsage && elapsed >= activeInterval
+		dueByReset := hasDueOfficialReset(a.knownOfficialResetTimes, a.lastOfficialAttemptAt, nowUTC, resetGrace) && elapsed >= resetMinInterval
+		dueByIdle := elapsed >= idleInterval
+		if !dueByUsage && !dueByReset && !dueByIdle {
 			a.mu.Unlock()
 			return nil
 		}
@@ -1378,6 +1462,9 @@ func (a *Agent) collectOfficialQuotasIfDue(ctx context.Context, extraDirs []stri
 		a.recordOfficialQuotaOutcome("skipped_account_mismatch", "本机 AGY CLI 活跃账号与绑定邮箱不一致（防串号跳过）", 0, false)
 		return nil
 	}
+	a.mu.Lock()
+	a.updateKnownOfficialResetTimesLocked(records)
+	a.mu.Unlock()
 	return records
 }
 

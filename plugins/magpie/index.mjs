@@ -43,6 +43,7 @@ export async function startPluginServer(input = {}, options = {}) {
     nowFn: options.nowFn,
     officialQuotaRunner: options.officialQuotaRunner,
     officialQuotaIntervalMs: options.officialQuotaIntervalMs,
+    officialQuotaIdleIntervalMs: options.officialQuotaIdleIntervalMs,
   });
 
   const httpHandle = await startHttpServer(collector, {

@@ -164,8 +164,13 @@ export class Collector {
       Number.isFinite(opts.officialQuotaIntervalMs) && opts.officialQuotaIntervalMs > 0
         ? opts.officialQuotaIntervalMs
         : DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS;
+    this.officialQuotaIdleIntervalMs =
+      Number.isFinite(opts.officialQuotaIdleIntervalMs) && opts.officialQuotaIdleIntervalMs > 0
+        ? opts.officialQuotaIdleIntervalMs
+        : 2 * this.officialQuotaIntervalMs;
     this._lastOfficialQuotaAttemptMs = 0;
     this._officialHasNewUsage = false;
+    this._knownOfficialResetTimes = {};
 
     this.accountResolver = new AccountResolver({
       appStoragePath: opts.appStoragePath,
@@ -270,7 +275,43 @@ export class Collector {
     this.state.auth.tokenPrefix = '';
     this.state.auth.bindKey = '';
     this.state.auth.remoteConfigSyncedAt = '';
+    this._knownOfficialResetTimes = {};
     this.remoteConnected = false;
+  }
+
+  _replaceKnownOfficialResetTimes(raw) {
+    const next = {};
+    for (const [bucket, val] of Object.entries(raw)) {
+      const bid = String(bucket || '').trim();
+      const ms = Date.parse(String(val ?? '').trim());
+      if (bid && Number.isFinite(ms)) {
+        next[bid] = ms;
+      }
+    }
+    this._knownOfficialResetTimes = next;
+  }
+
+  _updateKnownOfficialResetTimesFromRecords(records) {
+    for (const r of records || []) {
+      const bid = String(r?.bucket_id ?? '').trim();
+      if (!bid) continue;
+      const ms = r?.reset_time ? Date.parse(String(r.reset_time).trim()) : NaN;
+      if (Number.isFinite(ms)) {
+        this._knownOfficialResetTimes[bid] = ms;
+      } else {
+        delete this._knownOfficialResetTimes[bid];
+      }
+    }
+  }
+
+  _hasDueOfficialReset(nowMs) {
+    const graceMs = this.officialQuotaIntervalMs < 60000 ? 0 : 60000;
+    for (const rtMs of Object.values(this._knownOfficialResetTimes || {})) {
+      if (rtMs > this._lastOfficialQuotaAttemptMs && nowMs >= rtMs + graceMs) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -463,6 +504,7 @@ export class Collector {
         carpoolCode: '',
       });
       this.state.auth = createEmptyState().auth;
+      this._knownOfficialResetTimes = {};
       this.remoteConnected = false;
       this.lastSyncError = '';
       this._reevaluateAccountFilterLocked();
@@ -599,6 +641,7 @@ export class Collector {
       const updatedCount = Number(okResp?.official_quotas_updated ?? 0);
       this._lastOfficialQuotaAttemptMs = nowMs;
       this._officialHasNewUsage = false;
+      this._updateKnownOfficialResetTimesFromRecords(records);
       this._handleIngestSuccess(okResp);
       await this._saveStateAsync();
 
@@ -728,6 +771,13 @@ export class Collector {
     if (!serverUrl || !token) return;
 
     const res = await this._httpJson('GET', `${serverUrl}/api/agent/config`, { token });
+    if (
+      res?.official_reset_times &&
+      typeof res.official_reset_times === 'object' &&
+      !Array.isArray(res.official_reset_times)
+    ) {
+      this._replaceKnownOfficialResetTimes(res.official_reset_times);
+    }
     const prevEmail = this.state.auth.memberEmail;
     const prevStrict = this.state.auth.strictAccountMatch;
 
@@ -995,7 +1045,7 @@ export class Collector {
   }
 
   async _collectOfficialQuotasIfDueLocked(boundAccounts) {
-    // 默认关闭（对 Google 0 次额外请求）；仅在用户显式开启 syncOfficialQuota=true 时才于首次或有新增本地用量时低频（≥30m）采集
+    // 默认关闭（对 Google 0 次额外请求）；开启后有新用量 ≥30m、reset_time 到点自动补查、空闲期 ≥60m 低频兜底检测官方重置
     if (!this.config.syncOfficialQuota) {
       return [];
     }
@@ -1005,10 +1055,12 @@ export class Collector {
     const nowMs = this.nowFn();
     const isFirst = !this._lastOfficialQuotaAttemptMs;
     if (!isFirst) {
-      if (nowMs - this._lastOfficialQuotaAttemptMs < this.officialQuotaIntervalMs) {
-        return [];
-      }
-      if (!this._officialHasNewUsage) {
+      const elapsed = nowMs - this._lastOfficialQuotaAttemptMs;
+      const resetMinIntervalMs = Math.min(5 * 60 * 1000, this.officialQuotaIntervalMs);
+      const dueByUsage = this._officialHasNewUsage && elapsed >= this.officialQuotaIntervalMs;
+      const dueByReset = this._hasDueOfficialReset(nowMs) && elapsed >= resetMinIntervalMs;
+      const dueByIdle = elapsed >= this.officialQuotaIdleIntervalMs;
+      if (!dueByUsage && !dueByReset && !dueByIdle) {
         return [];
       }
     }
@@ -1033,6 +1085,7 @@ export class Collector {
     if (!postCli || !matchesBoundAccounts(postCli, boundAccounts, true)) {
       return [];
     }
+    this._updateKnownOfficialResetTimesFromRecords(records);
     return records;
   }
 

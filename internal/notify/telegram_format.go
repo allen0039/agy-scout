@@ -11,6 +11,7 @@ import (
 
 	"github.com/allen0039/agy-scout/internal/guard"
 	"github.com/allen0039/agy-scout/internal/pricing"
+	"github.com/allen0039/agy-scout/internal/storage"
 )
 
 var reHTMLTag = regexp.MustCompile(`<[^>]*>`)
@@ -150,7 +151,9 @@ func tgAlertCategoryIcon(ruleKey, severity string) string {
 			return "🚨"
 		}
 		return "⚠️"
-	case strings.HasPrefix(rk, "pool_official_reset:"):
+	case strings.HasPrefix(rk, "pool_official_reset:"),
+		strings.HasPrefix(rk, "pool_natural_reset:"),
+		strings.HasPrefix(rk, "pool_manual_reset:"):
 		return "🔄"
 	case strings.HasPrefix(rk, "unreported_gap:"):
 		return "📡"
@@ -634,6 +637,38 @@ func tgFindPoolSummary(pools []guard.PoolSummary, poolKey, wk string) (guard.Poo
 	return guard.PoolSummary{}, false
 }
 
+// tgFormatCycleResetNote 格式化配额池的重置锚点或周期起算覆写说明。
+func tgFormatCycleResetNote(p guard.PoolSummary, loc *time.Location) string {
+	if loc == nil {
+		loc = time.UTC
+	}
+	parseISO := func(raw string) (string, bool) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return "", false
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t.In(loc).Format("01/02 15:04"), true
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t.In(loc).Format("01/02 15:04"), true
+		}
+		return "", false
+	}
+	if ts, ok := parseISO(p.CycleResetAt); ok {
+		if p.CycleResetReason == storage.QuotaResetReasonOfficialRefill {
+			return "已于 " + ts + " 跟随官方重置"
+		}
+		return "已于 " + ts + " 手动归零"
+	}
+	if p.CycleStartIsOverride {
+		if ts, ok := parseISO(p.EffectiveCycleStart); ok {
+			return "自 " + ts + " 起算"
+		}
+	}
+	return ""
+}
+
 // tgRenderSharedPoolsCard 渲染双池共享水位卡片（含 <blockquote> 包裹）。
 // 缺失的窗口不会被伪造成 0/$0.00，而是显式标注“暂无数据”。
 func tgRenderSharedPoolsCard(pools []guard.PoolSummary, allSummaries map[string]map[string]guard.PoolSummary, showTodaySpend bool, nowUTC time.Time, loc *time.Location) string {
@@ -715,6 +750,9 @@ func tgRenderSharedPoolsCard(pools []guard.PoolSummary, allSummaries map[string]
 			} else {
 				b.WriteString(" · " + tgPoolRemainHint(remPct))
 			}
+			if note := tgFormatCycleResetNote(v.week, loc); note != "" {
+				b.WriteString("\n🔄 " + tgEsc(note))
+			}
 		} else {
 			if !v.hasWeek {
 				continue
@@ -737,6 +775,9 @@ func tgRenderSharedPoolsCard(pools []guard.PoolSummary, allSummaries map[string]
 				}
 			} else {
 				b.WriteString(" · " + tgPoolRemainHint(remPct))
+			}
+			if note := tgFormatCycleResetNote(v.week, loc); note != "" {
+				b.WriteString("\n🔄 " + tgEsc(note))
 			}
 		}
 	}
@@ -763,6 +804,9 @@ func tgRenderStatusPoolsCard(allSummaries map[string]map[string]guard.PoolSummar
 			}
 			if wk == "30d" {
 				b.WriteString(fmt.Sprintf("\n🧾 %s 累计 <b>%s</b>", tgWindowTag(wk), tgFormatUSD(p.SpentUSD)))
+				if note := tgFormatCycleResetNote(p, loc); note != "" {
+					b.WriteString("\n   🔄 " + tgEsc(note))
+				}
 				continue
 			}
 			remPct := p.RemainingPct
@@ -782,6 +826,9 @@ func tgRenderStatusPoolsCard(allSummaries map[string]map[string]guard.PoolSummar
 				} else if cd != "" {
 					line += fmt.Sprintf("\n   ⏱ %s重置", tgEsc(cd))
 				}
+			}
+			if note := tgFormatCycleResetNote(p, loc); note != "" {
+				line += "\n   🔄 " + tgEsc(note)
 			}
 			b.WriteString(line)
 		}

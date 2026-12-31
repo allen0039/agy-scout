@@ -69,6 +69,7 @@ export interface AgentConfigResponse {
   bound_accounts_configured: boolean
   strict_account_match: boolean
   updated_at: string
+  official_reset_times?: Record<string, string>
 }
 
 export interface IngestPayload {

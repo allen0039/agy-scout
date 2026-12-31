@@ -272,3 +272,132 @@ test('node/worker.cjs speaks newline-delimited JSON-RPC 2.0 and checks cindy.sec
     await new Promise((resolve) => child.once('exit', resolve));
   }
 });
+
+test('collector auto-polls official quota on 60m idle fallback and due official_reset_times without looping', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cindy-reset-poll-'));
+  try {
+    const cliDir = path.join(dir, 'antigravity-cli');
+    fs.mkdirSync(path.join(cliDir, 'brain'), { recursive: true });
+    fs.writeFileSync(
+      path.join(cliDir, 'cli.log'),
+      'I1230 00:00:00.000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
+      'utf8'
+    );
+
+    let now = Date.UTC(2026, 11, 30, 0, 0, 0);
+    let runnerCalls = 0;
+    let remoteResetTimes = {};
+    let returnedResetTime = '';
+    const transport = async (req) => {
+      if (req.url.endsWith('/api/carpool/join')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            carpool: { id: 1, name: 'Test Fleet', strict_account_match: true },
+            member: { id: 10, email: 'alice@gmail.com', name: 'Alice', role: 'member' },
+            device_token: 'agys_dev_cindy_reset_tok',
+          }),
+        };
+      }
+      if (req.url.endsWith('/api/agent/config')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            carpool_id: 1,
+            carpool_name: 'Test Fleet',
+            member_name: 'Alice',
+            member_email: 'alice@gmail.com',
+            member_role: 'member',
+            bound_accounts: ['alice@gmail.com'],
+            strict_account_match: true,
+            official_reset_times: { ...remoteResetTimes },
+          }),
+        };
+      }
+      if (req.url.endsWith('/api/ingest')) {
+        const body = JSON.parse(req.body);
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            usage_inserted: (body.usage || []).length,
+            official_quotas_updated: (body.official_quotas || []).length,
+            carpool_name: 'Test Fleet',
+            member_name: 'Alice',
+          }),
+        };
+      }
+      if (req.url.includes('/api/dashboard')) {
+        return { status: 200, body: JSON.stringify(makeDashboardRaw()) };
+      }
+      return { status: 404, body: '{}' };
+    };
+
+    const col = createCollector({
+      transport,
+      sourceRoots: [{ kind: 'agy_cli', label: 'CLI', path: path.join(cliDir, 'brain') }],
+      appStoragePath: path.join(dir, 'missing.json'),
+      stateFilePath: path.join(dir, 'cindy-state.json'),
+      authFilePath: path.join(dir, 'cindy-auth.json'),
+      tzOffsetMinutes: 0,
+      nowMs: () => now,
+      officialQuotaIntervalMs: 30 * 60_000,
+      autoStartBackground: false,
+      officialQuotaRunner: async () => {
+        runnerCalls += 1;
+        return JSON.stringify({
+          status: 'SUCCESS',
+          command: {
+            data: {
+              groups: [
+                {
+                  buckets: [
+                    {
+                      id: 'gemini-5h',
+                      remaining_fraction: 1,
+                      ...(returnedResetTime ? { reset_time: returnedResetTime } : {}),
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+      },
+    });
+
+    await col.joinWithCode(
+      { serverUrl: 'https://scout.example.com', email: 'alice@gmail.com', syncIntervalSec: 30, syncOfficialQuota: true },
+      'AGYS-AAAA-1111-2222'
+    );
+    assert.equal(runnerCalls, 1);
+
+    now += 35 * 60_000;
+    await col.syncNow();
+    assert.equal(runnerCalls, 1);
+
+    now += 25 * 60_000;
+    await col.syncNow();
+    assert.equal(runnerCalls, 2);
+
+    const dueReset = new Date(now + 10 * 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    remoteResetTimes = { 'gemini-5h': dueReset };
+    returnedResetTime = dueReset;
+    now += 11 * 60_000 + 30_000;
+    await col.syncNow();
+    assert.equal(runnerCalls, 3);
+
+    now += 6 * 60_000;
+    await col.syncNow();
+    assert.equal(runnerCalls, 3);
+
+    remoteResetTimes = { 'gemini-5h': new Date(now + 4 * 3600_000).toISOString().replace(/\.\d{3}Z$/, 'Z') };
+    now += 10 * 60_000;
+    await col.syncNow();
+    assert.equal(runnerCalls, 3);
+
+    col.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

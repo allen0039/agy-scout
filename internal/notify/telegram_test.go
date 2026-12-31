@@ -1177,19 +1177,82 @@ func TestTelegramRedesignedACTemplates(t *testing.T) {
 
 func TestFormatAlertHTMLPoolOfficialResetIcon(t *testing.T) {
 	loc := time.FixedZone("CST", 8*3600)
-	alert := guard.PendingAlert{
-		CarpoolID: 1,
-		RuleKey:   "pool_official_reset:gemini-weekly",
-		Severity:  "info",
-		Title:     "[测试车队] Gemini 7d 周池检测到官方重置",
-		Message:   "官方剩余从 26.0% 回升至 99.0%，已自动将 7d 与 5h 统计起点对齐至 2026-12-29 08:15（30d/今日历史账单完整保留）。",
+	for _, rk := range []string{
+		"pool_official_reset:gemini-weekly",
+		"pool_natural_reset:gemini-weekly",
+		"pool_manual_reset:gemini-30d",
+	} {
+		alert := guard.PendingAlert{
+			CarpoolID: 1,
+			RuleKey:   rk,
+			Severity:  "info",
+			Title:     "[测试车队] Gemini 7d 周池检测到官方重置",
+			Message:   "官方剩余从 26.0% 回升至 99.0%，已自动将 7d 与 5h 统计起点对齐至 2026-12-29 08:15（30d/今日历史账单完整保留）。",
+		}
+		out := formatAlertHTML(alert, time.Date(2026, 12, 29, 12, 0, 0, 0, loc))
+		if !strings.Contains(out, "🔄") {
+			t.Fatalf("expected reset icon 🔄 for %s, got:\n%s", rk, out)
+		}
+		if !strings.Contains(out, "检测到官方重置") {
+			t.Fatalf("expected reset title in output for %s, got:\n%s", rk, out)
+		}
 	}
-	out := formatAlertHTML(alert, time.Date(2026, 12, 29, 12, 0, 0, 0, loc))
-	if !strings.Contains(out, "🔄") {
-		t.Fatalf("expected official reset icon 🔄, got:\n%s", out)
+}
+
+func TestCycleResetAnnotationsInTelegramCards(t *testing.T) {
+	loc := guard.DefaultLocation()
+	nowUTC := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	refillISO := "2026-12-29T00:15:00Z" // 08:15 CST
+	manualISO := "2026-12-29T02:30:00Z" // 10:30 CST
+	overrideISO := "2026-12-25T01:00:00Z"
+
+	allSummaries := map[string]map[string]guard.PoolSummary{
+		"gemini": {
+			"5h": {
+				Pool: "gemini", WindowKey: "5h", RemainingPct: 90, SpentUSD: 10, EffectiveCapUSD: 100,
+				CycleResetAt: refillISO, CycleResetReason: storage.QuotaResetReasonOfficialRefill,
+			},
+			"7d": {
+				Pool: "gemini", WindowKey: "7d", RemainingPct: 95, SpentUSD: 50, EffectiveCapUSD: 1000,
+				CycleResetAt: refillISO, CycleResetReason: storage.QuotaResetReasonOfficialRefill,
+			},
+			"30d": {
+				Pool: "gemini", WindowKey: "30d", SpentUSD: 800,
+				CycleResetAt: manualISO, CycleResetReason: storage.QuotaResetReasonManual,
+			},
+			"today": {Pool: "gemini", WindowKey: "today", SpentUSD: 20},
+		},
+		"claude_gpt": {
+			"7d": {
+				Pool: "claude_gpt", WindowKey: "7d", RemainingPct: 80, SpentUSD: 10, EffectiveCapUSD: 50,
+				CycleStartIsOverride: true, EffectiveCycleStart: overrideISO,
+			},
+		},
 	}
-	if !strings.Contains(out, "检测到官方重置") {
-		t.Fatalf("expected reset title in output, got:\n%s", out)
+
+	statusCard := tgRenderStatusPoolsCard(allSummaries, nowUTC, loc)
+	for _, want := range []string{
+		"🔄 已于 12/29 08:15 跟随官方重置",
+		"🔄 已于 12/29 10:30 手动归零",
+		"🔄 自 12/25 09:00 起算",
+	} {
+		if !strings.Contains(statusCard, want) {
+			t.Fatalf("statusCard missing %q:\n%s", want, statusCard)
+		}
+	}
+
+	pools := []guard.PoolSummary{allSummaries["gemini"]["7d"], allSummaries["claude_gpt"]["7d"]}
+	for _, showToday := range []bool{true, false} {
+		shared := tgRenderSharedPoolsCard(pools, allSummaries, showToday, nowUTC, loc)
+		if !strings.Contains(shared, "🔄 已于 12/29 08:15 跟随官方重置") {
+			t.Fatalf("sharedCard(showToday=%v) missing refill note:\n%s", showToday, shared)
+		}
+		if !strings.Contains(shared, "🔄 自 12/25 09:00 起算") {
+			t.Fatalf("sharedCard(showToday=%v) missing override note:\n%s", showToday, shared)
+		}
+		if strings.Count(shared, "<blockquote>") != strings.Count(shared, "</blockquote>") {
+			t.Fatalf("unbalanced blockquote in sharedCard(showToday=%v):\n%s", showToday, shared)
+		}
 	}
 }
 

@@ -288,6 +288,7 @@ type QuotaSnapshotUpsertOptions struct {
 // QuotaSnapshotUpsertResult 返回快照写入后与周期重置锚点相关的诊断信息。
 type QuotaSnapshotUpsertResult struct {
 	AutoResetTriggered    bool
+	NaturalRollover       bool
 	DetectedResetAt       string
 	ResetReason           string
 	PrevRemainingFraction float64
@@ -4511,7 +4512,7 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 	// 则在无回满跳变时仍清理旧锚点（保持既有行为），在满足 CLI 回满条件时允许触发 official_refill。
 	resetTimeAdvanced := hasReset && hasCurReset && resetTime.After(curResetTime.Add(ResetTimeAdvanceThreshold))
 	blankResetAfterDeadline := !hasReset && hasCurReset && !obsTime.Before(curResetTime)
-	oldCycleEnded := hasCurReset && !obsTime.Before(curResetTime.Add(-ResetTimeAdvanceThreshold))
+	oldCycleEnded := hasCurReset && !obsTime.Before(curResetTime)
 	baseStartPastCurObs := curObsErr == nil && baseStart.After(curObsTime)
 	midCycleResetShift := resetTimeAdvanced && !oldCycleEnded && !baseStartPastCurObs
 	trueRollover := blankResetAfterDeadline || (resetTimeAdvanced && !midCycleResetShift)
@@ -4529,10 +4530,20 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 	}
 
 	autoReset := false
+	naturalRollover := false
 	if opts.ForceResetAnchor {
 		nextDetectedResetAt = obsTime.Format(time.RFC3339Nano)
 		nextResetReason = QuotaResetReasonManual
 		nextDetectedResetRF = normalizeResetBaselineFraction(rec.RemainingFraction)
+		prevRF = -1.0
+		prevObs = ""
+	} else if src == QuotaSourceCLI && hasExistingRow && trueRollover {
+		naturalRollover = true
+		if hasCurReset && curResetTime.After(baseStart) && !curResetTime.After(obsTime) {
+			nextDetectedResetAt = curResetTime.Format(time.RFC3339Nano)
+			nextResetReason = QuotaResetReasonOfficialRefill
+			nextDetectedResetRF = 1.0
+		}
 		prevRF = -1.0
 		prevObs = ""
 	} else if src == QuotaSourceCLI && hasExistingRow && curObsErr == nil &&
@@ -4566,6 +4577,7 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 	}
 	res.HadPriorSnapshot = hasExistingRow
 	res.AutoResetTriggered = autoReset
+	res.NaturalRollover = naturalRollover
 	res.DetectedResetAt = nextDetectedResetAt
 	res.ResetReason = nextResetReason
 	if !autoReset {

@@ -89,6 +89,7 @@ export interface WorkerDependencies {
   deviceId?: string
   officialQuotaRunner?: OfficialQuotaRunner
   officialQuotaIntervalMs?: number
+  officialQuotaIdleIntervalMs?: number
   /** 测试环境可设为 false 以手动驱动同步周期。 */
   autoStartBackground?: boolean
   /** 测试环境可覆写后台轮询毫秒间隔（未传则按 settings.syncIntervalSec * 1000）。 */
@@ -310,8 +311,47 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       deps.officialQuotaIntervalMs && deps.officialQuotaIntervalMs > 0
         ? deps.officialQuotaIntervalMs
         : DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS
+    const officialQuotaIdleIntervalMs =
+      deps.officialQuotaIdleIntervalMs && deps.officialQuotaIdleIntervalMs > 0
+        ? deps.officialQuotaIdleIntervalMs
+        : 2 * officialQuotaIntervalMs
     let lastOfficialQuotaAttemptMs = 0
     let officialHasNewUsage = false
+    let knownOfficialResetTimes: Record<string, number> = {}
+
+    function replaceKnownOfficialResetTimes(raw: Record<string, string>): void {
+      const next: Record<string, number> = {}
+      for (const [bucket, val] of Object.entries(raw)) {
+        const ms = Date.parse(String(val ?? '').trim())
+        if (bucket.trim() && Number.isFinite(ms)) {
+          next[bucket.trim()] = ms
+        }
+      }
+      knownOfficialResetTimes = next
+    }
+
+    function updateKnownOfficialResetTimesFromRecords(records: readonly OfficialQuotaWire[]): void {
+      for (const r of records) {
+        const bid = String(r.bucket_id ?? '').trim()
+        if (!bid) continue
+        const ms = r.reset_time ? Date.parse(String(r.reset_time).trim()) : NaN
+        if (Number.isFinite(ms)) {
+          knownOfficialResetTimes[bid] = ms
+        } else {
+          delete knownOfficialResetTimes[bid]
+        }
+      }
+    }
+
+    function hasDueOfficialReset(now: number): boolean {
+      const graceMs = officialQuotaIntervalMs < 60_000 ? 0 : 60_000
+      for (const rtMs of Object.values(knownOfficialResetTimes)) {
+        if (rtMs > lastOfficialQuotaAttemptMs && now >= rtMs + graceMs) {
+          return true
+        }
+      }
+      return false
+    }
     const sourceRoots = deps.sourceRoots ?? defaultSourceRoots()
     const accountResolver = new AccountResolver({
       appStoragePath: deps.appStoragePath,
@@ -626,6 +666,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         lastDashboardFetchedAt = null
         lastDashboardFetchedWindow = null
         lastDashboardFetchedPool = null
+        knownOfficialResetTimes = {}
       }
       return true
     }
@@ -633,6 +674,13 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     /** 拉取服务端车队配置，同步严格过滤开关与成员备注。 */
     async function pullRemoteConfig(): Promise<void> {
       const cfg = await apiClient.fetchAgentConfig(auth.serverUrl, auth.deviceToken)
+      if (
+        cfg.official_reset_times &&
+        typeof cfg.official_reset_times === 'object' &&
+        !Array.isArray(cfg.official_reset_times)
+      ) {
+        replaceKnownOfficialResetTimes(cfg.official_reset_times)
+      }
       const prevStrict = auth.strictAccountMatch
       const prevBound = auth.boundAccounts.join(',')
       const nextEmail = normalizeEmail(cfg.member_email || auth.memberEmail || settings.email)
@@ -710,7 +758,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       stateStore.saveIfDirty()
     }
 
-    /** 仅在用户显式开启 syncOfficialQuota=true 时，按 ≥30 分钟且仅首次或有新增本地用量时只读采集 `agy usage --json`，并严格防串号校验。 */
+    /** 仅在用户显式开启 syncOfficialQuota=true 时按统一策略只读采集 `agy usage --json`（有新用量 ≥30m、reset_time 到点自动补查、空闲 ≥60m 低频兜底），并严格防串号校验。 */
     async function collectOfficialQuotasIfDue(
       boundAccounts: readonly string[]
     ): Promise<OfficialQuotaWire[]> {
@@ -719,10 +767,12 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       const now = nowMs()
       const isFirst = lastOfficialQuotaAttemptMs === 0
       if (!isFirst) {
-        if (now - lastOfficialQuotaAttemptMs < officialQuotaIntervalMs) {
-          return []
-        }
-        if (!officialHasNewUsage) {
+        const elapsed = now - lastOfficialQuotaAttemptMs
+        const resetMinIntervalMs = Math.min(5 * 60_000, officialQuotaIntervalMs)
+        const dueByUsage = officialHasNewUsage && elapsed >= officialQuotaIntervalMs
+        const dueByReset = hasDueOfficialReset(now) && elapsed >= resetMinIntervalMs
+        const dueByIdle = elapsed >= officialQuotaIdleIntervalMs
+        if (!dueByUsage && !dueByReset && !dueByIdle) {
           return []
         }
       }
@@ -742,6 +792,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       if (!postCli || !matchesBoundAccounts(postCli, boundAccounts, true)) {
         return []
       }
+      updateKnownOfficialResetTimesFromRecords(records)
       return records
     }
 
@@ -1244,6 +1295,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         const updatedCount = Number(resp.official_quotas_updated ?? 0)
         lastOfficialQuotaAttemptMs = now
         officialHasNewUsage = false
+        updateKnownOfficialResetTimesFromRecords(records)
         lastSyncAt = formatIsoNow(nowMs)
         connectionStatus = 'connected'
         lastError = ''

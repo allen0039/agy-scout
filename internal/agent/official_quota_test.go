@@ -232,6 +232,8 @@ func TestAgentOfficialQuotaOptInThrottleAndNewUsageGate(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var mu sync.Mutex
+	var remoteResetTimes map[string]string
 	var ingested []map[string]any
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -243,14 +245,25 @@ func TestAgentOfficialQuotaOptInThrottleAndNewUsageGate(t *testing.T) {
 				"device_token": "agys_dev_optin_test_token",
 			})
 		case "/api/agent/config":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			mu.Lock()
+			hasRT := remoteResetTimes != nil
+			rtCopy := make(map[string]string, len(remoteResetTimes))
+			for k, v := range remoteResetTimes {
+				rtCopy[k] = v
+			}
+			mu.Unlock()
+			payload := map[string]any{
 				"carpool_name":              "家庭组",
 				"member_name":               "Alice",
 				"member_email":              "alice@gmail.com",
 				"bound_accounts":            []string{"alice@gmail.com"},
 				"bound_accounts_configured": true,
 				"strict_account_match":      true,
-			})
+			}
+			if hasRT {
+				payload["official_reset_times"] = rtCopy
+			}
+			_ = json.NewEncoder(w).Encode(payload)
 		case "/api/ingest":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -346,6 +359,50 @@ func TestAgentOfficialQuotaOptInThrottleAndNewUsageGate(t *testing.T) {
 	}
 	if runnerCalls != 2 {
 		t.Fatalf("expected 2nd runner call when new usage exists after 30m, got calls=%d", runnerCalls)
+	}
+
+	// 5. 空闲满 60 分钟且无任何新用量 -> 低频兜底检测官方重置
+	curNow = curNow.Add(60 * time.Minute)
+	if err := ag.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if runnerCalls != 3 {
+		t.Fatalf("expected 3rd runner call via 60m idle fallback, got calls=%d", runnerCalls)
+	}
+
+	// 6. 服务端下发即将到点的 official_reset_times -> 到点 +1m30s（>=5m 防抖）自动补查
+	dueReset := curNow.Add(10 * time.Minute)
+	mu.Lock()
+	remoteResetTimes = map[string]string{"gemini-5h": dueReset.Format(time.RFC3339)}
+	mu.Unlock()
+	sampleOut = []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1.0,"reset_time":"` + dueReset.Format(time.RFC3339) + `"}]}]}}}`)
+	curNow = dueReset.Add(90 * time.Second)
+	if err := ag.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if runnerCalls != 4 {
+		t.Fatalf("expected 4th runner call triggered by due reset_time, got calls=%d", runnerCalls)
+	}
+
+	// 7. 同一过期 reset_time 未变化 -> 不得死循环重采
+	curNow = curNow.Add(6 * time.Minute)
+	if err := ag.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if runnerCalls != 4 {
+		t.Fatalf("expected no loop when reset_time <= lastAttempt, got calls=%d", runnerCalls)
+	}
+
+	// 8. 队友已提前刷新 reset_time 至未来 -> 跳过冗余采集
+	mu.Lock()
+	remoteResetTimes = map[string]string{"gemini-5h": curNow.Add(4 * time.Hour).Format(time.RFC3339)}
+	mu.Unlock()
+	curNow = curNow.Add(10 * time.Minute)
+	if err := ag.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if runnerCalls != 4 {
+		t.Fatalf("expected skip when teammate already refreshed reset_time, got calls=%d", runnerCalls)
 	}
 }
 

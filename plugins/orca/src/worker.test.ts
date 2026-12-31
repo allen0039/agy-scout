@@ -1397,3 +1397,123 @@ test('4 个个人 Telegram RPC 处理器返回严格合法 JSON 并透传服务�
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('自动官方余量采集支持 60m 空闲兜底与 official_reset_times 到点补查（防循环）', async () => {
+  const dir = makeTempDir('agy-scout-reset-poll-')
+  try {
+    const cliRoot = path.join(dir, 'antigravity-cli')
+    const cliBrain = path.join(cliRoot, 'brain')
+    const cliLogDir = path.join(cliRoot, 'log')
+    fs.mkdirSync(cliBrain, { recursive: true })
+    fs.mkdirSync(cliLogDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(cliLogDir, 'cli-20261230_000000.log'),
+      'I1230 00:00:00.000000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
+      'utf8'
+    )
+
+    let now = Date.UTC(2026, 11, 30, 0, 0, 0)
+    let runnerCalls = 0
+    let remoteResetTimes: Record<string, string> = {}
+    let returnedResetTime = ''
+    const fakeBase = createFakeServer()
+    const transport: HttpTransport = async (req) => {
+      if (req.url.endsWith('/api/agent/config')) {
+        const baseResp = await fakeBase.transport(req)
+        const parsed = JSON.parse(baseResp.body)
+        parsed.official_reset_times = { ...remoteResetTimes }
+        return { status: baseResp.status, body: JSON.stringify(parsed) }
+      }
+      return fakeBase.transport(req)
+    }
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'https://quota.example.com',
+        carpoolCode: 'AGYS-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false,
+        syncOfficialQuota: true
+      }
+    })
+    const worker = await mountWorker(
+      {
+        default: createWorkerActivation({
+          transport,
+          sourceRoots: [{ kind: 'agy_cli', label: 'CLI', path: cliBrain }],
+          appStoragePath: path.join(dir, 'missing.json'),
+          stateFilePath: path.join(dir, 'state.json'),
+          tzOffsetMinutes: 0,
+          nowMs: () => now,
+          officialQuotaIntervalMs: 30 * 60_000,
+          officialQuotaRunner: async () => {
+            runnerCalls += 1
+            return JSON.stringify({
+              status: 'SUCCESS',
+              command: {
+                data: {
+                  groups: [
+                    {
+                      buckets: [
+                        {
+                          id: 'gemini-5h',
+                          remaining_fraction: 1,
+                          ...(returnedResetTime ? { reset_time: returnedResetTime } : {})
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            })
+          },
+          autoStartBackground: false
+        }),
+        deactivate
+      },
+      { host }
+    )
+
+    try {
+      // 1. Initial sync triggers call #1.
+      await worker.request('quota.syncNow')
+      assert.equal(runnerCalls, 1)
+
+      // 2. +35m idle (<60m) skips polling.
+      now += 35 * 60_000
+      await worker.request('quota.syncNow')
+      assert.equal(runnerCalls, 1)
+
+      // 3. +60m idle triggers fallback call #2.
+      now += 25 * 60_000
+      await worker.request('quota.syncNow')
+      assert.equal(runnerCalls, 2)
+
+      // 4. Server sends due reset_time (+10m); at +11m30s auto-checks call #3.
+      const dueReset = new Date(now + 10 * 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+      remoteResetTimes = { 'gemini-5h': dueReset }
+      returnedResetTime = dueReset
+      now += 11 * 60_000 + 30_000
+      await worker.request('quota.syncNow')
+      assert.equal(runnerCalls, 3)
+
+      // 5. Same expired reset_time must not loop.
+      now += 6 * 60_000
+      await worker.request('quota.syncNow')
+      assert.equal(runnerCalls, 3)
+
+      // 6. Teammate refreshes reset_time into future -> stays skipped.
+      remoteResetTimes = { 'gemini-5h': new Date(now + 4 * 3600_000).toISOString().replace(/\.\d{3}Z$/, 'Z') }
+      now += 10 * 60_000
+      await worker.request('quota.syncNow')
+      assert.equal(runnerCalls, 3)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

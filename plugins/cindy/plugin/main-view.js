@@ -1013,7 +1013,7 @@
               </label>
               <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="sync-official" data-focus-key="config:sync-official" ${state.syncingOfficial ? 'disabled' : ''}>${esc(state.syncingOfficial ? (zh ? '上传中…' : 'Syncing…') : (zh ? '上传官方余量' : 'Sync now'))}</button>
             </div>
-            <div class="aq-field-hint">${esc(zh ? '全车只需 1 人开启，默认关闭，≥30 分钟且有新用量时只读采集上传' : 'Default off; ≥30 min interval when new usage arrives')}</div>
+            <div class="aq-field-hint">${esc(zh ? '全车只需 1 人开启，默认关闭；有新用量 ≥30 分钟、reset_time 到点自动补查，空闲 60 分钟兜底检测重置' : 'Default off; ≥30m on usage, auto-check on reset_time, 60m idle fallback')}</div>
           </div>
 
           <div class="aq-form-actions">

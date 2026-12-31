@@ -2106,3 +2106,171 @@ func TestQuotaAllocationSummaryAndNonBlockingWarnings(t *testing.T) {
 		t.Fatalf("expected 2 summaries for all/7d, got %+v", dashAllResp.QuotaAllocationSummary)
 	}
 }
+
+type resetNoticeCapture struct {
+	mu     sync.Mutex
+	alerts []guard.PendingAlert
+}
+
+func (c *resetNoticeCapture) SendAlert(alert guard.PendingAlert) (bool, bool, error) {
+	if strings.HasPrefix(alert.RuleKey, "pool_official_reset:") ||
+		strings.HasPrefix(alert.RuleKey, "pool_natural_reset:") ||
+		strings.HasPrefix(alert.RuleKey, "pool_manual_reset:") {
+		c.mu.Lock()
+		c.alerts = append(c.alerts, alert)
+		c.mu.Unlock()
+	}
+	return true, false, nil
+}
+
+func (c *resetNoticeCapture) snapshot() []guard.PendingAlert {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]guard.PendingAlert, len(c.alerts))
+	copy(out, c.alerts)
+	return out
+}
+
+func TestAgentConfigOfficialResetTimesAndNaturalVsManualResetNotices(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("owner-reset-all-secret")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp := boot.DefaultCarpool
+	alice, tokAlice, err := store.CreateMember(cp.ID, "rall@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:          true,
+		BotToken:         "123:TOK",
+		AdminChatID:      "77",
+		NotifyWarnTarget: "admin",
+		SilentStartHour:  0,
+		SilentEndHour:    0,
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+
+	srv := New(store)
+	capDisp := &resetNoticeCapture{}
+	srv.engine.SetDispatcher(capDisp)
+	now := time.Now().UTC().Truncate(time.Second)
+	srv.nowFunc = func() time.Time { return now }
+	srv.engine.SetNowFunc(func() time.Time { return now })
+
+	rLogin := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "owner-reset-all-secret"}, nil, "")
+	if rLogin.Code != http.StatusOK {
+		t.Fatalf("owner login failed: %d", rLogin.Code)
+	}
+	ownerCookie := rLogin.Result().Cookies()[0]
+
+	if rPrice := doJSONReq(srv, http.MethodPost, "/api/admin/pricing", map[string]any{
+		"model_pattern": "gemini-roll-100", "match_type": "exact", "pool": "gemini",
+		"output_price": 100, "enabled": true,
+	}, ownerCookie, ""); rPrice.Code != http.StatusOK {
+		t.Fatalf("upsert pricing failed: %d", rPrice.Code)
+	}
+
+	oldReset := now.Add(-1 * time.Hour)
+	oldObs := now.Add(-2 * time.Hour)
+	newObs := now.Add(-10 * time.Second)
+	if _, err := store.InsertUsageEvents(cp.ID, alice.ID, []scanner.UsageRecord{
+		{SessionHash: "natroll000000001", StepIndex: 1, CreatedAt: now.Add(-90 * time.Minute).Format(time.RFC3339), Model: "gemini-roll-100", OutputTokens: 1_000_000},
+	}, now); err != nil {
+		t.Fatalf("insert old usage: %v", err)
+	}
+	for _, rec := range []scanner.OfficialQuotaRecord{
+		{BucketID: "gemini-weekly", RemainingFraction: 0.25, ResetTime: oldReset.Format(time.RFC3339), ObservedAt: oldObs.Format(time.RFC3339)},
+		{BucketID: "gemini-5h", RemainingFraction: 0.30, ResetTime: oldReset.Format(time.RFC3339), ObservedAt: oldObs.Format(time.RFC3339)},
+	} {
+		if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, rec, storage.QuotaSourceCLI, alice.ID); err != nil {
+			t.Fatalf("seed %s: %v", rec.BucketID, err)
+		}
+	}
+
+	// 1. /api/agent/config exposes official_reset_times.
+	rCfg := doJSONReq(srv, http.MethodGet, "/api/agent/config", nil, nil, tokAlice)
+	if rCfg.Code != http.StatusOK {
+		t.Fatalf("agent config failed: %d body=%s", rCfg.Code, rCfg.Body.String())
+	}
+	var cfgResp struct {
+		OfficialResetTimes map[string]string `json:"official_reset_times"`
+	}
+	if err := json.Unmarshal(rCfg.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatalf("decode agent config: %v", err)
+	}
+	if cfgResp.OfficialResetTimes["gemini-weekly"] == "" || cfgResp.OfficialResetTimes["gemini-5h"] == "" {
+		t.Fatalf("expected official_reset_times for gemini-weekly & gemini-5h, got %+v", cfgResp.OfficialResetTimes)
+	}
+
+	// 2. Natural rollover: 5h stays silent, 7d blank reset_time anchors to oldReset (0 spend) and sends notification.
+	rIngest := doJSONReq(srv, http.MethodPost, "/api/ingest", map[string]any{
+		"official_quotas": []map[string]any{
+			{"bucket_id": "gemini-5h", "remaining_fraction": 1.0, "reset_time": oldReset.Add(5 * time.Hour).Format(time.RFC3339), "observed_at": newObs.Format(time.RFC3339)},
+			{"bucket_id": "gemini-weekly", "remaining_fraction": 1.0, "observed_at": newObs.Format(time.RFC3339)},
+		},
+	}, nil, tokAlice)
+	if rIngest.Code != http.StatusOK {
+		t.Fatalf("ingest natural rollover failed: %d body=%s", rIngest.Code, rIngest.Body.String())
+	}
+	rDash := doJSONReq(srv, http.MethodGet, "/api/dashboard?window=7d&pool=gemini", nil, ownerCookie, "")
+	var dashResp struct {
+		Pools []struct {
+			Pool     string  `json:"pool"`
+			SpentUSD float64 `json:"spent_usd"`
+		} `json:"pools"`
+	}
+	if err := json.Unmarshal(rDash.Body.Bytes(), &dashResp); err != nil {
+		t.Fatalf("decode dash: %v", err)
+	}
+	if len(dashResp.Pools) != 1 || dashResp.Pools[0].SpentUSD > 0.01 {
+		t.Fatalf("expected 7d spend zeroed after post-deadline blank reset_time, got %+v", dashResp.Pools)
+	}
+
+	// 3. Manual resets (30d endpoint + manual official batch dedup).
+	if r := doJSONReq(srv, http.MethodPost, "/api/admin/pools/gemini/reset-cycle", map[string]any{"window": "30d"}, ownerCookie, ""); r.Code != http.StatusOK {
+		t.Fatalf("30d manual reset failed: %d body=%s", r.Code, r.Body.String())
+	}
+	if r := doJSONReq(srv, http.MethodPost, "/api/official-quotas/manual", map[string]any{
+		"reset_cycle": true,
+		"buckets": []map[string]any{
+			{"bucket_id": "3p-weekly", "remaining_fraction": 1.0, "observed_at": now.Format(time.RFC3339)},
+			{"bucket_id": "3p-5h", "remaining_fraction": 1.0, "observed_at": now.Format(time.RFC3339)},
+		},
+	}, ownerCookie, ""); r.Code != http.StatusOK {
+		t.Fatalf("manual batch reset failed: %d body=%s", r.Code, r.Body.String())
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(capDisp.snapshot()) >= 3 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	seen := map[string]int{}
+	for _, a := range capDisp.snapshot() {
+		seen[a.RuleKey]++
+	}
+	if seen["pool_natural_reset:gemini-weekly"] != 1 {
+		t.Fatalf("expected 1 pool_natural_reset:gemini-weekly, got %+v", seen)
+	}
+	if seen["pool_natural_reset:gemini-5h"] != 0 {
+		t.Fatalf("5h natural rollover must stay silent, got %+v", seen)
+	}
+	if seen["pool_manual_reset:gemini-30d"] != 1 {
+		t.Fatalf("expected 1 pool_manual_reset:gemini-30d, got %+v", seen)
+	}
+	if seen["pool_manual_reset:3p-weekly"] != 1 || seen["pool_manual_reset:3p-5h"] != 0 {
+		t.Fatalf("expected deduplicated manual batch reset notice on 3p-weekly only, got %+v", seen)
+	}
+}

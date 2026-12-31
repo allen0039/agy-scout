@@ -1575,13 +1575,32 @@ func TestNotifyPoolOfficialResetLaneAOnlyAndCooldown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateCarpool: %v", err)
 	}
-	if _, _, err := store.CreateMember(cp.ID, "resetdm@example.com", "Alice", "", "1001", storage.RoleMember, 1, -1, -1); err != nil {
-		t.Fatalf("CreateMember: %v", err)
+	alice, _, err := store.CreateMember(cp.ID, "resetdm@example.com", "Alice", "", "1001", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember alice: %v", err)
+	}
+	bob, _, err := store.CreateMember(cp.ID, "resetoff@example.com", "Bob", "", "1002", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember bob: %v", err)
+	}
+	adminM, _, err := store.CreateMember(cp.ID, "admin@example.com", "Admin", "", "77", storage.RoleAdmin, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember admin: %v", err)
+	}
+	if _, err := store.UpdateMemberTGPrefsContext(context.Background(), cp.ID, alice.ID, true, true, true, nil); err != nil {
+		t.Fatalf("UpdateMemberTGPrefs alice: %v", err)
+	}
+	if _, err := store.UpdateMemberTGPrefsContext(context.Background(), cp.ID, bob.ID, true, true, false, nil); err != nil {
+		t.Fatalf("UpdateMemberTGPrefs bob: %v", err)
+	}
+	if _, err := store.UpdateMemberTGPrefsContext(context.Background(), cp.ID, adminM.ID, true, true, true, nil); err != nil {
+		t.Fatalf("UpdateMemberTGPrefs admin: %v", err)
 	}
 	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
-		Enabled:     true,
-		BotToken:    "123:TOK",
-		AdminChatID: "77",
+		Enabled:          true,
+		BotToken:         "123:TOK",
+		AdminChatID:      "77",
+		NotifyWarnTarget: "admin",
 	}); err != nil {
 		t.Fatalf("UpdateTelegramConfig: %v", err)
 	}
@@ -1598,14 +1617,160 @@ func TestNotifyPoolOfficialResetLaneAOnlyAndCooldown(t *testing.T) {
 	if disp.teamAlerts[0].RuleKey != "pool_official_reset:gemini-weekly" || disp.teamAlerts[0].Severity != "info" {
 		t.Fatalf("unexpected alert: %+v", disp.teamAlerts[0])
 	}
-	if len(disp.personalAlerts) != 0 {
-		t.Fatalf("pool official reset must not send personal DMs, got %d", len(disp.personalAlerts))
+	// Only Alice receives personal DM; Bob opted out (TGNotifyPoolLow=false), Admin deduplicated with AdminChatID.
+	if len(disp.personalAlerts) != 1 || disp.personalAlerts[0].member.ID != alice.ID {
+		t.Fatalf("expected exactly 1 personal DM to Alice, got %+v", disp.personalAlerts)
 	}
 
-	// Second call within 30m cooldown must be suppressed.
+	// Second call within 30m cooldown must be suppressed on both lanes.
 	eng.NotifyPoolOfficialReset(cp.ID, "gemini-weekly", 26.0, 99.0, now.Add(-time.Minute).Format(time.RFC3339Nano))
-	if len(disp.teamAlerts) != 1 {
-		t.Fatalf("expected cooldown suppression, got %d team alerts", len(disp.teamAlerts))
+	if len(disp.teamAlerts) != 1 || len(disp.personalAlerts) != 1 {
+		t.Fatalf("expected cooldown suppression, got team=%d dm=%d", len(disp.teamAlerts), len(disp.personalAlerts))
+	}
+
+	// Natural rollover and manual reset emit distinct rule keys and reuse TGNotifyPoolLow.
+	eng.NotifyPoolReset(cp.ID, "gemini-weekly", PoolResetNoticeNaturalRollover, 15.0, 100.0, now.Format(time.RFC3339), false)
+	eng.NotifyPoolManualReset(cp.ID, "gemini-30d", now.Format(time.RFC3339))
+	if len(disp.teamAlerts) != 3 {
+		t.Fatalf("expected 3 team alerts (official+natural+manual), got %+v", disp.teamAlerts)
+	}
+	if disp.teamAlerts[1].RuleKey != "pool_natural_reset:gemini-weekly" || disp.teamAlerts[2].RuleKey != "pool_manual_reset:gemini-30d" {
+		t.Fatalf("unexpected reset rule keys: %+v", disp.teamAlerts)
+	}
+	if len(disp.personalAlerts) != 3 {
+		t.Fatalf("expected 3 personal DMs to Alice across reset kinds, got %d", len(disp.personalAlerts))
+	}
+}
+
+func TestCooldownIsolationAcrossCycleResets(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("冷却隔离车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m1, _, err := store.CreateMember(cp.ID, "c1@example.com", "M1", "", "2001", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m1: %v", err)
+	}
+	m2, _, err := store.CreateMember(cp.ID, "c2@example.com", "M2", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m2: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "gemini-cd-100",
+		MatchType:    "exact",
+		Pool:         pricing.PoolGemini,
+		OutputPrice:  100,
+		Enabled:      true,
+	}); err != nil {
+		t.Fatalf("UpsertPricing: %v", err)
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:           true,
+		BotToken:          "123:TOK",
+		AdminChatID:       "88",
+		NotifyWarnTarget:  "admin",
+		PoolLowThresholds: "50,20,10",
+		SilentStartHour:   0,
+		SilentEndHour:     0,
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	t0 := now.Add(-30 * time.Minute)
+	disp := &personalCaptureDispatcher{}
+	eng := New(store, DefaultLocation(), disp)
+	eng.SetNowFunc(func() time.Time { return t0 })
+
+	// Cycle 1: spend $400 (m1) + $100 (m2) = $500, remaining 20% -> effCap $625, m1 cap $312.50 (128% critical).
+	if _, err := store.InsertUsageEvents(cp.ID, m1.ID, []scanner.UsageRecord{
+		{SessionHash: "cool000000000001", StepIndex: 1, CreatedAt: t0.Add(-5 * time.Minute).Format(time.RFC3339), Model: "gemini-cd-100", OutputTokens: 4_000_000},
+	}, t0); err != nil {
+		t.Fatalf("insert m1 cycle1: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cp.ID, m2.ID, []scanner.UsageRecord{
+		{SessionHash: "cool000000000002", StepIndex: 1, CreatedAt: t0.Add(-5 * time.Minute).Format(time.RFC3339), Model: "gemini-cd-100", OutputTokens: 1_000_000},
+	}, t0); err != nil {
+		t.Fatalf("insert m2 cycle1: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-5h",
+		RemainingFraction: 0.20,
+		ResetTime:         t0.Add(2 * time.Hour).Format(time.RFC3339),
+		ObservedAt:        t0.Add(-1 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m1.ID); err != nil {
+		t.Fatalf("seed cycle1 snapshot: %v", err)
+	}
+
+	if _, err := eng.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("CheckAndAlert cycle1: %v", err)
+	}
+	wantLowKey := "pool_low_watermark:gemini:5h:20"
+	wantQuotaKey := fmt.Sprintf("member_window_quota:%d:gemini:5h:critical", m1.ID)
+	countKey := func(k string) int {
+		n := 0
+		for _, a := range disp.teamAlerts {
+			if a.RuleKey == k {
+				n++
+			}
+		}
+		return n
+	}
+	if countKey(wantLowKey) != 1 || countKey(wantQuotaKey) != 1 {
+		t.Fatalf("expected both alerts once in cycle1, got %+v", disp.teamAlerts)
+	}
+
+	// Same cycle 10m later: cooldown must suppress both alerts.
+	t1 := t0.Add(10 * time.Minute)
+	eng.SetNowFunc(func() time.Time { return t1 })
+	if _, err := eng.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("CheckAndAlert cycle1 repeat: %v", err)
+	}
+	if countKey(wantLowKey) != 1 || countKey(wantQuotaKey) != 1 {
+		t.Fatalf("expected cooldown suppression in same cycle, got %+v", disp.teamAlerts)
+	}
+
+	// Cycle 2 (only 20m after cycle 1, well inside 6h/60m cooldowns): reset anchor + new low snapshot + spend must re-alert!
+	t2 := t0.Add(20 * time.Minute)
+	eng.SetNowFunc(func() time.Time { return t2 })
+	if _, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-5h",
+		RemainingFraction: 1.0,
+		ResetTime:         t2.Add(5 * time.Hour).Format(time.RFC3339),
+		ObservedAt:        t2.Add(-2 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceManual, 0, storage.QuotaSnapshotUpsertOptions{ForceResetAnchor: true}); err != nil {
+		t.Fatalf("reset cycle2 anchor: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cp.ID, m1.ID, []scanner.UsageRecord{
+		{SessionHash: "cool000000000003", StepIndex: 1, CreatedAt: t2.Add(-90 * time.Second).Format(time.RFC3339), Model: "gemini-cd-100", OutputTokens: 4_000_000},
+	}, t2); err != nil {
+		t.Fatalf("insert m1 cycle2: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cp.ID, m2.ID, []scanner.UsageRecord{
+		{SessionHash: "cool000000000004", StepIndex: 1, CreatedAt: t2.Add(-90 * time.Second).Format(time.RFC3339), Model: "gemini-cd-100", OutputTokens: 1_000_000},
+	}, t2); err != nil {
+		t.Fatalf("insert m2 cycle2: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-5h",
+		RemainingFraction: 0.20,
+		ResetTime:         t2.Add(5 * time.Hour).Format(time.RFC3339),
+		ObservedAt:        t2.Add(-1 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m1.ID); err != nil {
+		t.Fatalf("seed cycle2 snapshot: %v", err)
+	}
+	if _, err := eng.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("CheckAndAlert cycle2: %v", err)
+	}
+	if countKey(wantLowKey) != 2 || countKey(wantQuotaKey) != 2 {
+		t.Fatalf("expected cycle2 alerts to bypass cycle1 cooldown, got low=%d quota=%d alerts=%+v",
+			countKey(wantLowKey), countKey(wantQuotaKey), disp.teamAlerts)
 	}
 }
 

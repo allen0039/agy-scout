@@ -486,6 +486,9 @@ func (s *Server) handleAdminResetPoolCycle(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		s.triggerAsyncCheck(auth.CarpoolID)
+		if s.engine != nil {
+			go s.engine.NotifyPoolManualReset(auth.CarpoolID, pool+"-30d", ps.Reset30dAt)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                true,
 			"bucket_id":         pool + "-30d",
@@ -512,6 +515,9 @@ func (s *Server) handleAdminResetPoolCycle(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.triggerAsyncCheck(auth.CarpoolID)
+	if s.engine != nil {
+		go s.engine.NotifyPoolManualReset(auth.CarpoolID, bucket, snap.DetectedResetAt)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
 		"bucket_id":         bucket,
