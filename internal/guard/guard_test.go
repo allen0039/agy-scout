@@ -1738,11 +1738,12 @@ func TestCooldownIsolationAcrossCycleResets(t *testing.T) {
 
 	// Cycle 2 (only 20m after cycle 1, well inside 6h/60m cooldowns): reset anchor + new low snapshot + spend must re-alert!
 	t2 := t0.Add(20 * time.Minute)
+	cycle2Reset := t2.Add(4*time.Hour + 50*time.Minute)
 	eng.SetNowFunc(func() time.Time { return t2 })
 	if _, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
 		BucketID:          "gemini-5h",
 		RemainingFraction: 1.0,
-		ResetTime:         t2.Add(5 * time.Hour).Format(time.RFC3339),
+		ResetTime:         cycle2Reset.Format(time.RFC3339),
 		ObservedAt:        t2.Add(-2 * time.Minute).Format(time.RFC3339),
 	}, storage.QuotaSourceManual, 0, storage.QuotaSnapshotUpsertOptions{ForceResetAnchor: true}); err != nil {
 		t.Fatalf("reset cycle2 anchor: %v", err)
@@ -1760,7 +1761,7 @@ func TestCooldownIsolationAcrossCycleResets(t *testing.T) {
 	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
 		BucketID:          "gemini-5h",
 		RemainingFraction: 0.20,
-		ResetTime:         t2.Add(5 * time.Hour).Format(time.RFC3339),
+		ResetTime:         cycle2Reset.Format(time.RFC3339),
 		ObservedAt:        t2.Add(-1 * time.Minute).Format(time.RFC3339),
 	}, storage.QuotaSourceCLI, m1.ID); err != nil {
 		t.Fatalf("seed cycle2 snapshot: %v", err)
