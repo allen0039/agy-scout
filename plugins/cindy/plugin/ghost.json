@@ -13,7 +13,7 @@
     "en": "locales/en.json",
     "zh-CN": "locales/zh-CN.json"
   },
-  "version": "0.1.35",
+  "version": "0.1.36",
   "releaseNotes": "相较已上架的 0.1.32：开启「自动同步官方余量」后，新增按服务端已知 reset_time 到点自动补查与空闲 60 分钟兜底检测，即使本机空闲也能及时捕捉到点或谷歌官方提前重置并驱动主控跟随归零；同步更新面板与设置页中的选项提示文案。权限和已有配置无变化，无需重新配置。",
   "minCindyVersion": "0.1.216",
   "entry": "main.js",
