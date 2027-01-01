@@ -3043,3 +3043,54 @@ test('Magpie 自动官方余量采集支持 60m 空闲兜底与 official_reset_t
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Magpie 与 Web 成员卡片进度条使用 subgrid 自适应右列与防遮挡兜底', () => {
+  const magpieCss = fs.readFileSync(new URL('../page/style.css', import.meta.url), 'utf8');
+  const webCss = fs.readFileSync(new URL('../../../web/static/css/style.css', import.meta.url), 'utf8');
+
+  // Magpie
+  const mpSupportsIdx = magpieCss.indexOf('@supports (grid-template-columns: subgrid)');
+  assert.ok(mpSupportsIdx > 0, 'Magpie 应包含 @supports (grid-template-columns: subgrid)');
+  const mpBeforeSupports = magpieCss.slice(0, mpSupportsIdx);
+  const mpMediaIdx = mpBeforeSupports.lastIndexOf('@media (max-width: 519px)');
+  const mpContainerIdx = mpBeforeSupports.lastIndexOf('@container (max-width: 319px)');
+  assert.ok(mpMediaIdx >= 0 && mpContainerIdx >= 0 && mpSupportsIdx > mpMediaIdx && mpSupportsIdx > mpContainerIdx,
+    'Magpie @supports subgrid 必须位于 @media (max-width: 519px) 与 @container (max-width: 319px) 之后');
+  const mpMediaBlock = mpBeforeSupports.slice(mpMediaIdx, mpContainerIdx > mpMediaIdx ? mpContainerIdx : undefined);
+  const mpContainerBlock = mpBeforeSupports.slice(mpContainerIdx, mpMediaIdx > mpContainerIdx ? mpMediaIdx : undefined);
+  assert.match(mpMediaBlock, /\.mc-hrow\s*\{[^}]*grid-template-columns:\s*42px\s+minmax\(0,\s*1fr\)\s+56px;[^}]*gap:\s*6px;/s);
+  assert.match(mpMediaBlock, /\.mc-hrow-cap\s*\{[^}]*display:\s*none;/s);
+  assert.match(mpContainerBlock, /\.mc-hrow\s*\{[^}]*grid-template-columns:\s*42px\s+minmax\(0,\s*1fr\)\s+56px;[^}]*gap:\s*6px;/s);
+  assert.match(mpContainerBlock, /\.mc-hrow-cap\s*\{[^}]*display:\s*none;/s);
+  const mpSupportsBlock = magpieCss.slice(mpSupportsIdx);
+  assert.match(mpSupportsBlock, /\.mc-rows\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*48px\s+minmax\(0,\s*1fr\)\s+max-content;/s);
+  assert.match(mpSupportsBlock, /\.mc-hrow\s*\{[^}]*grid-column:\s*1\s*\/\s*-1;[^}]*grid-template-columns:\s*subgrid;[^}]*column-gap:\s*inherit;/s);
+  assert.match(mpSupportsBlock, /@media\s*\(max-width:\s*519px\)\s*\{\s*\.mc-rows\s*\{[^}]*grid-template-columns:\s*42px\s+minmax\(0,\s*1fr\)\s+max-content;[^}]*column-gap:\s*6px;/s);
+  assert.match(mpSupportsBlock, /@container\s*\(max-width:\s*319px\)\s*\{\s*\.mc-rows\s*\{[^}]*grid-template-columns:\s*42px\s+minmax\(0,\s*1fr\)\s+max-content;[^}]*column-gap:\s*6px;/s);
+  assert.match(magpieCss, /\.mc-hrow\s*\{[^}]*grid-template-columns:\s*48px\s+minmax\(0,\s*1fr\)\s+168px;/s);
+  assert.doesNotMatch(magpieCss, /\.mc-hrow\s*\{[^}]*128px;/s);
+  assert.match(magpieCss, /\.mc-hrow-val\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*1;/s);
+  assert.match(magpieCss, /\.progress-track\s*\{[^}]*min-width:\s*0;/s);
+
+  // Web
+  const webSupportsIdx = webCss.indexOf('@supports (grid-template-columns: subgrid)');
+  assert.ok(webSupportsIdx > 0, 'Web 应包含 @supports (grid-template-columns: subgrid)');
+  const webBeforeSupports = webCss.slice(0, webSupportsIdx);
+  const webMediaIdx = webBeforeSupports.lastIndexOf('@media (max-width: 440px)');
+  const webContainerIdx = webBeforeSupports.lastIndexOf('@container (max-width: 240px)');
+  assert.ok(webMediaIdx >= 0 && webContainerIdx >= 0 && webSupportsIdx > webMediaIdx && webSupportsIdx > webContainerIdx,
+    'Web @supports subgrid 必须位于 @media (max-width: 440px) 与 @container (max-width: 240px) 之后');
+  const webSupportsBlock = webCss.slice(webSupportsIdx);
+  assert.match(webSupportsBlock, /\.mcard-bars\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*74px\s+minmax\(0,\s*1fr\)\s+max-content;/s);
+  assert.match(webSupportsBlock, /\.mbar-row\s*\{[^}]*grid-column:\s*1\s*\/\s*-1;[^}]*grid-template-columns:\s*subgrid;[^}]*column-gap:\s*inherit;/s);
+  assert.match(webSupportsBlock, /@media\s*\(max-width:\s*440px\)\s*\{\s*\.mcard-bars\s*\{[^}]*grid-template-columns:\s*64px\s+minmax\(0,\s*1fr\)\s+max-content;[^}]*column-gap:\s*6px;/s);
+  assert.match(webSupportsBlock, /@container\s*\(max-width:\s*240px\)\s*\{\s*\.mcard-bars\s*\{[^}]*grid-template-columns:\s*52px\s+minmax\(0,\s*1fr\)\s+max-content;[^}]*column-gap:\s*6px;/s);
+  assert.match(webCss, /\.mbar-row\s*\{[^}]*grid-template-columns:\s*74px\s+minmax\(0,\s*1fr\)\s+132px;/s);
+  assert.match(webCss, /\.mbar-row\s*\{[^}]*grid-template-columns:\s*64px\s+minmax\(0,\s*1fr\)\s+128px;/s);
+  const webContainerBlock = webBeforeSupports.slice(webContainerIdx);
+  assert.match(webContainerBlock, /\.mbar-row\s*\{[^}]*grid-template-columns:\s*52px\s+minmax\(0,\s*1fr\)\s+56px;[^}]*gap:\s*6px;/s);
+  assert.match(webContainerBlock, /\.mbar-cap\s*\{[^}]*display:\s*none;/s);
+  assert.doesNotMatch(webCss, /\.mbar-row\s*\{[^}]*(?:72px|62px|116px|104px);/s);
+  assert.match(webCss, /\.mbar-val\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*1;/s);
+  assert.match(webCss, /\.mbar-track\s*\{[^}]*min-width:\s*0;/s);
+});

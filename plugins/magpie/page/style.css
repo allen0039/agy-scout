@@ -1085,6 +1085,7 @@ code {
 .progress-track {
   position: relative;
   height: 6px;
+  min-width: 0;
   border-radius: 999px;
   background: var(--track);
   overflow: hidden;
@@ -1405,7 +1406,7 @@ code {
 
 .mc-hrow {
   display: grid;
-  grid-template-columns: 48px minmax(0, 1fr) 128px;
+  grid-template-columns: 48px minmax(0, 1fr) 168px;
   align-items: center;
   gap: 8px;
   font-size: 11px;
@@ -1419,6 +1420,8 @@ code {
 }
 
 .mc-hrow-val {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: baseline;
   justify-content: flex-end;
@@ -1448,11 +1451,50 @@ code {
 
 @media (max-width: 519px) {
   .mc-hrow {
-    grid-template-columns: 42px minmax(0, 1fr) 96px;
+    grid-template-columns: 42px minmax(0, 1fr) 56px;
     gap: 6px;
   }
   .mc-hrow-cap {
     display: none;
+  }
+}
+
+@container (max-width: 319px) {
+  .mc-hrow {
+    grid-template-columns: 42px minmax(0, 1fr) 56px;
+    gap: 6px;
+  }
+  .mc-hrow-cap {
+    display: none;
+  }
+}
+
+@supports (grid-template-columns: subgrid) {
+  .mc-rows {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr) max-content;
+    row-gap: 6px;
+    column-gap: 8px;
+  }
+
+  .mc-hrow {
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    column-gap: inherit;
+  }
+
+  @media (max-width: 519px) {
+    .mc-rows {
+      grid-template-columns: 42px minmax(0, 1fr) max-content;
+      column-gap: 6px;
+    }
+  }
+
+  @container (max-width: 319px) {
+    .mc-rows {
+      grid-template-columns: 42px minmax(0, 1fr) max-content;
+      column-gap: 6px;
+    }
   }
 }
 

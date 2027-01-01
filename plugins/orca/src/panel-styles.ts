@@ -1174,6 +1174,7 @@ button, input, select {
 .aq-bar-track {
   position: relative;
   width: 100%;
+  min-width: 0;
   height: 4px;
   border-radius: 999px;
   background: var(--aq-track);
@@ -1678,7 +1679,7 @@ button, input, select {
 
 .aq-mc-hrow {
   display: grid;
-  grid-template-columns: 46px minmax(0, 1fr) 104px;
+  grid-template-columns: 46px minmax(0, 1fr) 126px;
   align-items: center;
   gap: 8px;
   font-size: 10.5px;
@@ -1692,6 +1693,8 @@ button, input, select {
 }
 
 .aq-mc-hrow-val {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: baseline;
   justify-content: flex-end;
@@ -1745,13 +1748,25 @@ button, input, select {
   }
 }
 
-@container (max-width: 270px) {
-  .aq-mc-hrow {
-    grid-template-columns: 42px minmax(0, 1fr) 56px;
-    gap: 6px;
+@supports (grid-template-columns: subgrid) {
+  .aq-mc-rows {
+    display: grid;
+    grid-template-columns: 46px minmax(0, 1fr) max-content;
+    row-gap: 5.5px;
+    column-gap: 8px;
   }
-  .aq-mc-hrow-cap {
-    display: none;
+
+  .aq-mc-hrow {
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    column-gap: inherit;
+  }
+
+  @container (max-width: 319px) {
+    .aq-mc-rows {
+      grid-template-columns: 42px minmax(0, 1fr) max-content;
+      column-gap: 6px;
+    }
   }
 }
 

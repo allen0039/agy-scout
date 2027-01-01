@@ -144,3 +144,23 @@ test('sandbox HTML/JS files follow CSP and security red lines', () => {
   assert.ok(mvJs.includes("'/secrets/carpool_code'"));
   assert.ok(mvJs.includes("'/secrets/enroll_token'"));
 });
+
+test('Cindy 成员卡片进度条使用 subgrid 自适应右列与防遮挡兜底', () => {
+  const css = readText('main-view.css');
+  const supportsIdx = css.indexOf('@supports (grid-template-columns: subgrid)');
+  assert.ok(supportsIdx > 0, 'main-view.css 应包含 @supports (grid-template-columns: subgrid)');
+  const beforeSupports = css.slice(0, supportsIdx);
+  const fallbackContainerIdx = beforeSupports.lastIndexOf('@container (max-width: 319px)');
+  assert.ok(fallbackContainerIdx >= 0 && supportsIdx > fallbackContainerIdx, 'main-view.css @supports subgrid 必须位于窄容器兜底 @container (max-width: 319px) 之后');
+  const fallbackContainerBlock = beforeSupports.slice(fallbackContainerIdx);
+  assert.match(fallbackContainerBlock, /\.aq-mc-hrow\s*\{[^}]*grid-template-columns:\s*42px\s+minmax\(0,\s*1fr\)\s+56px;[^}]*gap:\s*6px;/s);
+  assert.match(fallbackContainerBlock, /\.aq-mc-hrow-cap\s*\{[^}]*display:\s*none;/s);
+  const supportsBlock = css.slice(supportsIdx);
+  assert.match(supportsBlock, /\.aq-mc-rows\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*46px\s+minmax\(0,\s*1fr\)\s+max-content;/s);
+  assert.match(supportsBlock, /\.aq-mc-hrow\s*\{[^}]*grid-column:\s*1\s*\/\s*-1;[^}]*grid-template-columns:\s*subgrid;[^}]*column-gap:\s*inherit;/s);
+  assert.match(supportsBlock, /@container\s*\(max-width:\s*319px\)\s*\{\s*\.aq-mc-rows\s*\{[^}]*grid-template-columns:\s*42px\s+minmax\(0,\s*1fr\)\s+max-content;[^}]*column-gap:\s*6px;/s);
+  assert.match(css, /\.aq-mc-hrow\s*\{[^}]*grid-template-columns:\s*46px\s+minmax\(0,\s*1fr\)\s+126px;/s);
+  assert.doesNotMatch(css, /\.aq-mc-hrow\s*\{[^}]*104px;/s);
+  assert.match(css, /\.aq-mc-hrow-val\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*1;/s);
+  assert.match(css, /\.aq-bar-track\s*\{[^}]*min-width:\s*0;/s);
+});
