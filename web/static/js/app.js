@@ -2498,24 +2498,24 @@
           openModal(m.name + " 的个人 Telegram 绑定码", U.el("div", { class: "stack" }, items));
         } catch (err) { if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message); }
       }}),
-      U.el("button", { type: "button", class: "btn sm primary", text: "签发一次性绑定码 (enroll_token)", onclick: async () => {
+      U.el("button", { type: "button", class: "btn sm primary", text: "签发设备授权码 (enroll_token)", onclick: async () => {
         try {
           const res = await scopedFetch("/api/admin/members/" + m.id + "/enroll-grant", { method: "POST" }, tok);
           if (isStaleToken(tok)) return;
-          openModal(m.name + " 的一次性绑定码", U.el("div", { class: "stack" }, [
-            U.el("p", { class: "hint", text: "有效期至：" + res.expires_at + "（仅可使用一次）" }),
+          openModal(m.name + " 的一次性设备授权码", U.el("div", { class: "stack" }, [
+            U.el("p", { class: "hint", text: "有效期至：" + res.expires_at + "（仅限客户端新增或重绑设备使用一次，不能用于 Telegram /bind）" }),
             U.el("input", { value: res.enroll_token, readonly: true }),
           ]));
         } catch (err) { if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message); }
       }}),
       U.el("button", { type: "button", class: "btn sm ghost", text: "重置该成员全部 Token", onclick: async () => {
-        if (!confirm("将吊销全部旧设备 Token 与未使用的旧绑定码，确认继续？")) return;
+        if (!confirm("将吊销全部旧设备 Token 与未使用的旧设备授权码，确认继续？")) return;
         try {
           const res = await scopedFetch("/api/admin/members/" + m.id + "/reset-token", { method: "POST" }, tok);
           if (isStaleToken(tok)) return;
-          U.toast("已重置，新绑定码已签发");
+          U.toast("已重置，新设备授权码已签发");
           openModal(m.name + " 已重置凭据", U.el("div", { class: "stack" }, [
-            U.el("p", { class: "hint", text: "请把以下一次性 enroll_token 发给成员重新绑定（仅展示一次）：" }),
+            U.el("p", { class: "hint", text: "请把以下一次性设备授权码（enroll_token）发给成员在客户端重新绑定设备（仅展示一次）：" }),
             U.el("input", { value: res.enroll_token || res.device_token, readonly: true }),
           ]));
         } catch (err) { if (!(err && err.name === "AbortError")) U.toast("失败: " + err.message); }

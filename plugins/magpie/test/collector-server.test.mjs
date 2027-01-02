@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import vm from 'node:vm';
 import plugin from '../index.mjs';
+import { Collector } from '../src/collector.mjs';
 import {
   loadAndMergeConfig,
   normalizeCarpoolCode,
@@ -3464,4 +3465,200 @@ test('Magpie 设备授权码竞态：连接切换期间禁发请求、延迟响�
   });
   await pAffirmative;
   assert.equal(grantBtn.disabled, false);
+});
+
+test('Magpie Collector 真实 _requestMemberJson 走 fetchImpl 覆盖 Telegram 与设备管理接口', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-member-api-'));
+  try {
+    const recorded = [];
+    let nextHandler = () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true }),
+    });
+    const fetchImpl = async (url, init = {}) => {
+      recorded.push({
+        url,
+        method: init.method,
+        headers: init.headers || {},
+        body: init.body,
+      });
+      return nextHandler(url, init);
+    };
+
+    const collector = new Collector({
+      configPath: path.join(tmp, 'config.json'),
+      statePath: path.join(tmp, 'state.json'),
+      options: {
+        serverUrl: 'https://scout.example.com',
+        carpoolCode: 'AGYS-2345-6789-ABCD',
+        email: 'alice@gmail.com',
+      },
+      defaultRoots: [],
+      appStoragePath: path.join(tmp, 'missing-app-storage.json'),
+      fetchImpl,
+    });
+
+    // 未连接车队（无 deviceToken）时应直接返回 400，不发出网络请求
+    await assert.rejects(
+      () => collector.getTelegramStatus(),
+      (err) => err?.status === 400 && /请先连接车队/.test(err.message),
+    );
+    await assert.rejects(
+      () => collector.listMemberDevices(),
+      (err) => err?.status === 400 && /请先连接车队/.test(err.message),
+    );
+    assert.equal(recorded.length, 0);
+
+    // 注入有效设备凭据，覆盖全部 7 个成员接口
+    collector.state.auth.deviceToken = 'agys_dev_test_token';
+
+    nextHandler = () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, bot_enabled: true, bound: false }),
+    });
+    const tgStatus = await collector.getTelegramStatus();
+    assert.equal(tgStatus.bot_enabled, true);
+
+    nextHandler = () => ({
+      ok: true,
+      status: 201,
+      text: async () => JSON.stringify({ ok: true, bind_token: 'TGB_TEST1234', manual_command: '/bind TGB_TEST1234' }),
+    });
+    const tgTok = await collector.createTelegramBindToken();
+    assert.equal(tgTok.bind_token, 'TGB_TEST1234');
+
+    nextHandler = () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, prefs: { notify_alerts: false, muted_until: '2027-01-02T12:00:00Z' } }),
+    });
+    const tgPrefs = await collector.updateTelegramPrefs({ notify_alerts: false, mute_duration: '2h' });
+    assert.equal(tgPrefs.prefs.notify_alerts, false);
+
+    nextHandler = () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, bound: false }),
+    });
+    const tgUnbind = await collector.unbindTelegram();
+    assert.equal(tgUnbind.bound, false);
+
+    nextHandler = () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, allow_member_self_enroll: true, devices: [{ id: 42 }] }),
+    });
+    const devList = await collector.listMemberDevices();
+    assert.equal(devList.devices.length, 1);
+
+    nextHandler = () => ({
+      ok: true,
+      status: 201,
+      text: async () => JSON.stringify({ ok: true, enroll_token: 'agys_enr_TEST1234' }),
+    });
+    const grant = await collector.createMemberEnrollGrant();
+    assert.equal(grant.enroll_token, 'agys_enr_TEST1234');
+
+    nextHandler = () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, deleted_token_id: 42 }),
+    });
+    const revoked = await collector.revokeMemberDevice(42);
+    assert.equal(revoked.deleted_token_id, 42);
+
+    assert.equal(recorded.length, 7);
+    const expectAuth = 'Bearer agys_dev_test_token';
+    assert.deepEqual(
+      recorded.map((r) => ({
+        url: r.url,
+        method: r.method,
+        auth: r.headers.Authorization,
+        contentType: r.headers['Content-Type'],
+        body: r.body,
+      })),
+      [
+        {
+          url: 'https://scout.example.com/api/member/telegram',
+          method: 'GET',
+          auth: expectAuth,
+          contentType: undefined,
+          body: undefined,
+        },
+        {
+          url: 'https://scout.example.com/api/member/telegram/bind-token',
+          method: 'POST',
+          auth: expectAuth,
+          contentType: 'application/json',
+          body: '{}',
+        },
+        {
+          url: 'https://scout.example.com/api/member/telegram/prefs',
+          method: 'PUT',
+          auth: expectAuth,
+          contentType: 'application/json',
+          body: JSON.stringify({ notify_alerts: false, mute_duration: '2h' }),
+        },
+        {
+          url: 'https://scout.example.com/api/member/telegram',
+          method: 'DELETE',
+          auth: expectAuth,
+          contentType: undefined,
+          body: undefined,
+        },
+        {
+          url: 'https://scout.example.com/api/member/devices',
+          method: 'GET',
+          auth: expectAuth,
+          contentType: undefined,
+          body: undefined,
+        },
+        {
+          url: 'https://scout.example.com/api/member/enroll-grant',
+          method: 'POST',
+          auth: expectAuth,
+          contentType: 'application/json',
+          body: '{}',
+        },
+        {
+          url: 'https://scout.example.com/api/member/devices/42',
+          method: 'DELETE',
+          auth: expectAuth,
+          contentType: undefined,
+          body: undefined,
+        },
+      ],
+    );
+
+    // 非法设备 ID 应在本地被拒绝，不发出请求
+    await assert.rejects(
+      () => collector.revokeMemberDevice(0),
+      (err) => err?.status === 400,
+    );
+    assert.equal(recorded.length, 7);
+
+    // 远端 403 拒绝应透传状态码与错误文案
+    nextHandler = () => ({
+      ok: false,
+      status: 403,
+      text: async () => JSON.stringify({ error: '当前车队已关闭成员自助签发授权码' }),
+    });
+    await assert.rejects(
+      () => collector.createMemberEnrollGrant(),
+      (err) => err?.status === 403 && err.message === '当前车队已关闭成员自助签发授权码',
+    );
+
+    // 网络异常应包装为 502
+    nextHandler = async () => {
+      throw new Error('ECONNRESET');
+    };
+    await assert.rejects(
+      () => collector.getTelegramStatus(),
+      (err) => err?.status === 502 && /ECONNRESET/.test(err.message),
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

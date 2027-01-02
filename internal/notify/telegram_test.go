@@ -501,10 +501,16 @@ func TestMemberPersonalBindingNotifyCallbacksDigestAndGetMe(t *testing.T) {
 		t.Fatalf("expected group /bind rejection, got %q", rep)
 	}
 
-	// 3. Deep-link /start bind_<token> & cross-bot rejection
+	// 3. Deep-link /start bind_<token>, enroll_token mistake guidance & cross-bot rejection
 	bindTok, _, err := store.CreateTGBindTokenContext(ctx, cp.ID, m1.ID, storage.DefaultTGBindTTL)
 	if err != nil {
 		t.Fatalf("CreateTGBindTokenContext: %v", err)
+	}
+	if rep := n.HandleCommandText(ctx, botTok, "501", "private", "501", "/bind agys_enr_0123456789abcdef"); !strings.Contains(rep, "绑定失败") || !strings.Contains(rep, "设备授权码") || !strings.Contains(rep, "TGB_") {
+		t.Fatalf("expected enroll_token mistake guidance, got %q", rep)
+	}
+	if rep := n.HandleCommandText(ctx, botTok, "501", "private", "501", "/bind Agys_enr_0123456789abcdef"); !strings.Contains(rep, "设备授权码") || !strings.Contains(rep, "TGB_") {
+		t.Fatalf("expected case-insensitive enroll_token mistake guidance, got %q", rep)
 	}
 	if rep := n.HandleCommandText(ctx, otherTok, "501", "private", "501", "/start bind_"+bindTok); !strings.Contains(rep, "失败") {
 		t.Fatalf("expected cross-bot bind rejection, got %q", rep)

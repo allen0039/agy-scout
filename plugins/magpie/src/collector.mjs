@@ -1184,7 +1184,7 @@ export class Collector {
 
     if (!resp.ok) {
       const errMsg = parsed?.error || `远端服务端返回状态码 ${resp.status}`;
-      throw createHttpError(resp.status, errMsg);
+      throw createHttpError(resp.status || 502, errMsg);
     }
     return parsed;
   }
@@ -1302,38 +1302,18 @@ export class Collector {
     const serverUrl = this.config.serverUrl;
     const token = this.state.auth.deviceToken;
     if (!serverUrl || !token) {
-      throw createHttpError(400, '请先连接车队后再管理个人 Telegram 推送');
+      throw createHttpError(400, '请先连接车队后再执行此操作');
     }
     return { serverUrl, token };
   }
 
   async _requestMemberJson(method, apiPath, bodyObj = null) {
     const { serverUrl, token } = this._requireMemberAuth();
-    const headers = {
-      Accept: 'application/json',
-      Authorization: `Bearer ${token}`,
-    };
-    const init = {
-      method,
-      headers,
-      signal: AbortSignal.timeout(15000),
-    };
-    if (bodyObj !== null) {
-      headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(bodyObj);
+    const opts = { token };
+    if (bodyObj !== null && bodyObj !== undefined) {
+      opts.body = bodyObj;
     }
-    const resp = await this.fetchFn(`${serverUrl}${apiPath}`, init);
-    const text = await resp.text();
-    let parsed = null;
-    try {
-      parsed = text.trim() ? JSON.parse(text) : {};
-    } catch {
-      parsed = null;
-    }
-    if (!resp.ok) {
-      throw createHttpError(resp.status || 502, parsed?.error || `服务端返回 HTTP ${resp.status}`);
-    }
-    return parsed || {};
+    return (await this._httpJson(method, `${serverUrl}${apiPath}`, opts)) || {};
   }
 
   async getTelegramStatus() {

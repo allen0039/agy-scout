@@ -1540,8 +1540,12 @@ func (n *Notifier) handleBindToken(ctx context.Context, botToken, fromID, rawTok
 	if !n.checkBindRateLimit(fromID) {
 		return "失败次数过多，请 15 分钟后再试。", nil
 	}
+	trimmed := strings.TrimSpace(rawToken)
+	if strings.HasPrefix(strings.ToLower(trimmed), "agys_enr_") {
+		return "绑定失败：你输入的是「设备授权码（agys_enr_...）」，仅用于客户端新增或重绑设备，不能用于绑定 Telegram。\n\n请改用 <code>TGB_</code> 开头的 <b>Telegram 一次性绑定码</b>（在已登录客户端的「个人 Telegram 推送」点击「生成绑定链接」，或请管理员在后台点击「签发个人 Telegram 绑定码」），也可以私聊发送 <code>/bind &lt;拼车码&gt; &lt;邮箱&gt;</code>。", nil
+	}
 	allowedIDs := n.listEnabledCarpoolIDsForBot(ctx, botToken)
-	cp, m, err := n.store.ConsumeTGBindTokenContext(ctx, rawToken, allowedIDs, fromID)
+	cp, m, err := n.store.ConsumeTGBindTokenContext(ctx, trimmed, allowedIDs, fromID)
 	if err != nil {
 		n.recordBindFailure(fromID)
 		return "绑定失败: " + tgEsc(err.Error()), nil
