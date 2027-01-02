@@ -372,6 +372,42 @@ export interface MemberTelegramBindToken {
   manual_command: string
 }
 
+export interface MemberDevice {
+  id: number
+  member_id: number
+  carpool_id: number
+  token_prefix: string
+  client_type: string
+  label: string
+  device_id: string
+  account_match: string
+  last_usage_at: string
+  agent_os: string
+  agent_version: string
+  created_at: string
+  last_used_at: string
+  is_current: boolean
+}
+
+export interface MemberDevicesStatus {
+  ok: boolean
+  allow_member_self_enroll: boolean
+  max_member_devices: number
+  device_count: number
+  current_token_id: number
+  devices: MemberDevice[]
+}
+
+export interface MemberEnrollGrant {
+  ok: boolean
+  enroll_token: string
+  expires_at: string
+  ttl_seconds: number
+  device_count: number
+  max_member_devices: number
+  at_device_limit: boolean
+}
+
 /**
  * 规范化拼车服务端地址：
  * - 去除首尾空白；

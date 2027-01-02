@@ -387,6 +387,30 @@
           </div>
         </div>
       </div>
+
+      <div id="member-devices-card" class="card tg-card">
+        <div class="card-header">
+          <div class="card-head-left">
+            <h2 class="card-title">我的设备与新设备授权码</h2>
+            <span class="card-subtitle">已上车设备可自助生成 15 分钟一次性授权码用于新增设备，也可随时解绑旧设备</span>
+          </div>
+          <span id="dev-count-pill" class="badge badge-neutral num">未加载</span>
+        </div>
+        <div class="tg-actions-row">
+          <button id="btn-dev-grant" class="btn btn-sm btn-primary" type="button" disabled>生成 15 分钟授权码</button>
+          <button id="btn-dev-refresh" class="btn btn-sm" type="button">刷新设备列表</button>
+        </div>
+        <div id="dev-self-enroll-hint" class="card-subtitle hidden">站长已关闭成员自助签发授权码，请联系管理员获取。</div>
+        <div id="dev-enroll-result" class="tg-bind-box hidden">
+          <div class="card-subtitle">一次性新设备授权码（15 分钟有效，仅内存展示，退出车队自动清空）：</div>
+          <div class="tg-bind-line">
+            <code id="dev-enroll-code" class="tg-cmd"></code>
+            <button id="btn-dev-copy" class="btn btn-xs" type="button">复制授权码</button>
+          </div>
+          <div id="dev-enroll-meta" class="card-subtitle"></div>
+        </div>
+        <div id="member-devices-list" class="dev-list"></div>
+      </div>
     </section>
   </main>
 

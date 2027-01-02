@@ -58,6 +58,9 @@
     openingDashboard: false,
     reloadingForToken: false,
     lastStatusOk: false,
+    lastStatus: null,
+    lastMemberIdentityKey: '',
+    connectionTransitioning: false,
   };
 
   function sleep(ms) {
@@ -737,6 +740,9 @@
       cfgPanel.classList.toggle('hidden', isDash);
     }
 
+    if (!isDash && state.configured) {
+      void refreshMemberDevices();
+    }
     if (!isDash && opts.focusInput) {
       const serverInput = byId('input-server-url');
       const codeInput = byId('input-carpool-code');
@@ -786,11 +792,23 @@
 
   function renderStatus(status) {
     state.lastStatusOk = true;
+    state.lastStatus = status;
     const cfg = status.config || {};
     const auth = status.auth || {};
     const rt = status.runtime || {};
     const acct = status.accountStatus || {};
     const stats = status.syncStats || {};
+
+    const nextIdentityKey = status.configured
+      ? `${String(cfg.serverUrl || '').trim()}|${String(cfg.email || '').trim().toLowerCase()}|${String(auth.tokenPrefix || '').trim()}`
+      : '';
+    if (nextIdentityKey !== state.lastMemberIdentityKey) {
+      state.lastMemberIdentityKey = nextIdentityKey;
+      cancelPendingDeviceOps();
+      clearMemberDevicesUI();
+      cancelPendingTelegramOps();
+      clearTelegramBindBox();
+    }
 
     state.configured = Boolean(status.configured);
     state.paused = Boolean(cfg.paused);
@@ -1864,7 +1882,7 @@
   }
 
   async function handleSaveConfig() {
-    if (state.savingConfig) return;
+    if (isConnectionTransitioning()) return;
     const errEl = byId('form-error');
     const btn = byId('btn-save-config');
     const codeEl = byId('input-carpool-code');
@@ -1891,6 +1909,7 @@
       return;
     }
 
+    beginConnectionTransition();
     state.savingConfig = true;
     btn.disabled = true;
     btn.textContent = '保存并上车中...';
@@ -1918,6 +1937,7 @@
       errEl.classList.remove('hidden');
     } finally {
       state.savingConfig = false;
+      endConnectionTransition();
       btn.disabled = false;
       btn.textContent = '保存并上车';
     }
@@ -2127,34 +2147,38 @@
     });
 
     byId('btn-disconnect').addEventListener('click', async () => {
-      cancelPendingTelegramOps();
-      clearTelegramBindBox();
+      if (isConnectionTransitioning()) return;
+      beginConnectionTransition();
       try {
         await apiFetch('/api/disconnect', { method: 'POST', body: '{}' }, ACTION_TIMEOUT_MS);
         state.formHydrated = false;
         cancelPendingTelegramOps();
         clearTelegramBindBox();
+        cancelPendingDeviceOps();
+        clearMemberDevicesUI();
         renderTelegramStatus({ bot_enabled: false, bound: false, tg_user_id_mask: '', prefs: { notify_alerts: true, notify_digest: true, notify_pool_low: true } });
         showToast('已退出当前车队，可重新填写拼车码上车');
         await refreshAll();
       } catch (err) {
         if (err?.tokenReloadTriggered) return;
         showToast(err?.message || '退出车队失败', true);
+      } finally {
+        endConnectionTransition();
       }
     });
 
     const rebindBtn = byId('btn-rebind-grant');
     if (rebindBtn) {
       rebindBtn.addEventListener('click', async () => {
+        if (isConnectionTransitioning()) return;
         const input = byId('input-enroll-token');
         const grantToken = input ? input.value.trim() : '';
         if (!grantToken) {
-          showToast('请先输入管理员签发的一次性授权码', true);
+          showToast('请先输入管理员或本人生成的一次性授权码', true);
           return;
         }
         if (input) input.value = '';
-        cancelPendingTelegramOps();
-        clearTelegramBindBox();
+        beginConnectionTransition();
         rebindBtn.disabled = true;
         rebindBtn.textContent = '重绑中…';
         try {
@@ -2168,6 +2192,7 @@
           if (err?.tokenReloadTriggered) return;
           showToast(err?.message || '授权码重绑失败', true);
         } finally {
+          endConnectionTransition();
           rebindBtn.disabled = false;
           rebindBtn.textContent = '使用授权码重绑';
         }
@@ -2206,6 +2231,7 @@
     }
 
     bindTelegramEvents();
+    bindMemberDevicesEvents();
   }
 
   const TG_DEEP_LINK_RE = /^https:\/\/t\.me\/[A-Za-z0-9_]{3,64}\?start=bind_[A-Za-z0-9_-]{8,64}$/;
@@ -2218,10 +2244,32 @@
   let tgOpGeneration = 0;
   let tgAbortController = null;
 
+  function isConnectionTransitioning() {
+    return Boolean(state.savingConfig || state.connectionTransitioning);
+  }
+
+  function beginConnectionTransition() {
+    state.connectionTransitioning = true;
+    cancelPendingTelegramOps();
+    clearTelegramBindBox();
+    cancelPendingDeviceOps();
+    clearMemberDevicesUI();
+  }
+
+  function endConnectionTransition() {
+    state.connectionTransitioning = false;
+    resetDeviceControlsEnabled();
+    resetTelegramControlsEnabled();
+    if (state.configured) {
+      void refreshMemberDevices();
+    }
+  }
+
   function resetTelegramControlsEnabled() {
-    for (const id of ['btn-tg-bind', 'btn-tg-unbind', 'tg-pref-alerts', 'tg-pref-digest', 'tg-pref-pool-low']) {
+    const blocked = isConnectionTransitioning();
+    for (const id of ['btn-tg-bind', 'btn-tg-refresh', 'btn-tg-unbind', 'tg-pref-alerts', 'tg-pref-digest', 'tg-pref-pool-low']) {
       const el = byId(id);
-      if (el) el.disabled = false;
+      if (el) el.disabled = blocked;
     }
   }
 
@@ -2245,7 +2293,7 @@
   }
 
   function isTelegramOpStale(gen) {
-    return gen !== tgOpGeneration || Boolean(state.lastStatusOk && state.lastStatus && !state.lastStatus.configured);
+    return gen !== tgOpGeneration || isConnectionTransitioning() || Boolean(state.lastStatusOk && state.lastStatus && !state.lastStatus.configured);
   }
 
   function clearTelegramBindBox() {
@@ -2290,6 +2338,7 @@
   }
 
   async function refreshTelegramStatus() {
+    if (isConnectionTransitioning()) return;
     const { gen, signal } = startTelegramOp();
     try {
       const data = await apiFetch('/api/telegram/status', { method: 'GET', signal }, ACTION_TIMEOUT_MS);
@@ -2313,6 +2362,7 @@
 
     if (bindBtn) {
       bindBtn.addEventListener('click', async () => {
+        if (isConnectionTransitioning()) return;
         const { gen, signal } = startTelegramOp();
         bindBtn.disabled = true;
         try {
@@ -2345,6 +2395,7 @@
 
     if (refreshBtn) {
       refreshBtn.addEventListener('click', async () => {
+        if (isConnectionTransitioning()) return;
         await refreshTelegramStatus();
         showToast('已刷新 Telegram 绑定状态');
       });
@@ -2352,6 +2403,7 @@
 
     if (unbindBtn) {
       unbindBtn.addEventListener('click', async () => {
+        if (isConnectionTransitioning()) return;
         const { gen, signal } = startTelegramOp();
         unbindBtn.disabled = true;
         try {
@@ -2399,6 +2451,7 @@
     const wirePref = (el, key) => {
       if (!el) return;
       el.addEventListener('change', async () => {
+        if (isConnectionTransitioning()) return;
         const { gen, signal } = startTelegramOp();
         try {
           const data = await apiFetch('/api/telegram/prefs', {
@@ -2419,6 +2472,224 @@
     wirePref(aEl, 'notify_alerts');
     wirePref(dEl, 'notify_digest');
     wirePref(pEl, 'notify_pool_low');
+  }
+
+  let currentEnrollToken = '';
+  let lastSelfEnrollAllowed = false;
+  let devPolicyConfirmed = false;
+  let devOpGeneration = 0;
+  let devAbortController = null;
+
+  function isGrantButtonAllowed() {
+    return Boolean(devPolicyConfirmed && lastSelfEnrollAllowed && !isConnectionTransitioning());
+  }
+
+  function resetDeviceControlsEnabled() {
+    const blocked = isConnectionTransitioning();
+    for (const id of ['btn-dev-grant', 'btn-dev-refresh']) {
+      const el = byId(id);
+      if (el) el.disabled = id === 'btn-dev-grant' ? !isGrantButtonAllowed() : blocked;
+    }
+    const listEl = byId('member-devices-list');
+    if (listEl && typeof listEl.querySelectorAll === 'function') {
+      listEl.querySelectorAll('button[data-dev-revoke]').forEach((b) => {
+        b.disabled = blocked;
+      });
+    }
+  }
+
+  function cancelPendingDeviceOps() {
+    devOpGeneration += 1;
+    if (devAbortController) {
+      try {
+        devAbortController.abort();
+      } catch (_) {}
+      devAbortController = null;
+    }
+    resetDeviceControlsEnabled();
+  }
+
+  function startDeviceOp() {
+    cancelPendingDeviceOps();
+    const gen = devOpGeneration;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    devAbortController = ctrl;
+    return { gen, signal: ctrl ? ctrl.signal : undefined };
+  }
+
+  function isDeviceOpStale(gen) {
+    return gen !== devOpGeneration || isConnectionTransitioning() || Boolean(state.lastStatusOk && state.lastStatus && !state.lastStatus.configured);
+  }
+
+  function clearMemberDevicesUI() {
+    currentEnrollToken = '';
+    lastSelfEnrollAllowed = false;
+    devPolicyConfirmed = false;
+    const box = byId('dev-enroll-result');
+    const codeEl = byId('dev-enroll-code');
+    const metaEl = byId('dev-enroll-meta');
+    const listEl = byId('member-devices-list');
+    const pillEl = byId('dev-count-pill');
+    const hintEl = byId('dev-self-enroll-hint');
+    if (codeEl) codeEl.textContent = '';
+    if (metaEl) metaEl.textContent = '';
+    if (box) box.classList.add('hidden');
+    if (listEl) listEl.innerHTML = '';
+    if (hintEl) hintEl.classList.add('hidden');
+    if (pillEl) {
+      pillEl.textContent = '未加载';
+      pillEl.className = 'badge badge-neutral num';
+    }
+    resetDeviceControlsEnabled();
+  }
+
+  function renderMemberDevices(data) {
+    const pillEl = byId('dev-count-pill');
+    const grantBtn = byId('btn-dev-grant');
+    const hintEl = byId('dev-self-enroll-hint');
+    const listEl = byId('member-devices-list');
+    const devices = Array.isArray(data?.devices) ? data.devices : [];
+    const count = Number(data?.device_count ?? devices.length);
+    const maxDev = Number(data?.max_member_devices ?? 0);
+    const hasPolicy = typeof data?.allow_member_self_enroll === 'boolean';
+    const allowed = data?.allow_member_self_enroll === true;
+    devPolicyConfirmed = hasPolicy;
+    lastSelfEnrollAllowed = allowed;
+
+    if (pillEl) {
+      pillEl.textContent = maxDev > 0 ? `${count} / ${maxDev} 台` : `${count} 台`;
+      pillEl.className = `badge num ${maxDev > 0 && count >= maxDev ? 'badge-warn' : 'badge-ok'}`;
+    }
+    const blocked = isConnectionTransitioning();
+    if (grantBtn) grantBtn.disabled = !isGrantButtonAllowed();
+    const refreshBtn = byId('btn-dev-refresh');
+    if (refreshBtn) refreshBtn.disabled = blocked;
+    if (hintEl) hintEl.classList.toggle('hidden', !(hasPolicy && !allowed));
+    if (!listEl) return;
+
+    if (devices.length === 0) {
+      listEl.innerHTML = '<div class="card-subtitle">暂无已绑定设备。</div>';
+      return;
+    }
+    listEl.innerHTML = devices
+      .map((d) => {
+        const osPart = d.agent_os ? ` · ${escapeHTML(d.agent_os)}` : '';
+        const prefix = escapeHTML(d.token_prefix || `#${d.id}`);
+        const client = escapeHTML(d.client_type || 'client');
+        const lastUsed = d.last_used_at ? ` · ${escapeHTML(String(d.last_used_at).slice(0, 16).replace('T', ' '))}` : '';
+        const curBadge = d.is_current ? '<span class="badge badge-ok">当前设备</span>' : '';
+        const revokeBtn = d.is_current
+          ? ''
+          : `<button type="button" class="btn btn-xs btn-ghost-danger" data-dev-revoke="${escapeHTML(d.id)}"${blocked ? ' disabled' : ''}>解绑</button>`;
+        return `<div class="dev-row">
+          <div class="dev-meta">
+            <div class="dev-title"><span>${client}${osPart}</span>${curBadge}</div>
+            <div class="card-subtitle num">${prefix}${lastUsed}</div>
+          </div>
+          ${revokeBtn}
+        </div>`;
+      })
+      .join('');
+  }
+
+  async function refreshMemberDevices() {
+    if (isConnectionTransitioning()) return;
+    const { gen, signal } = startDeviceOp();
+    try {
+      const data = await apiFetch('/api/devices', { method: 'GET', signal }, ACTION_TIMEOUT_MS);
+      if (isDeviceOpStale(gen)) return;
+      renderMemberDevices(data);
+    } catch (err) {
+      if (err?.name === 'AbortError' || isDeviceOpStale(gen)) return;
+      // 未配置车队时保持静默
+    }
+  }
+
+  function bindMemberDevicesEvents() {
+    const grantBtn = byId('btn-dev-grant');
+    const refreshBtn = byId('btn-dev-refresh');
+    const copyBtn = byId('btn-dev-copy');
+    const listEl = byId('member-devices-list');
+    resetDeviceControlsEnabled();
+
+    if (grantBtn) {
+      grantBtn.addEventListener('click', async () => {
+        if (!isGrantButtonAllowed()) return;
+        const { gen, signal } = startDeviceOp();
+        grantBtn.disabled = true;
+        try {
+          const res = await apiFetch('/api/devices/enroll-grant', { method: 'POST', body: '{}', signal }, ACTION_TIMEOUT_MS);
+          if (isDeviceOpStale(gen)) return;
+          currentEnrollToken = String(res?.enroll_token || '');
+          const box = byId('dev-enroll-result');
+          const codeEl = byId('dev-enroll-code');
+          const metaEl = byId('dev-enroll-meta');
+          if (codeEl) codeEl.textContent = currentEnrollToken;
+          if (metaEl) {
+            const limitStr = Number(res?.max_member_devices || 0) > 0 ? `${res.max_member_devices} 台` : '不限';
+            metaEl.textContent = `当前设备：${Number(res?.device_count || 0)} / ${limitStr}${res?.at_device_limit ? ' · 已达上限，请先解绑旧设备后再绑定新设备' : ''}`;
+          }
+          if (box) box.classList.remove('hidden');
+          showToast('已生成 15 分钟一次性授权码');
+        } catch (err) {
+          if (err?.name === 'AbortError' || isDeviceOpStale(gen) || err?.tokenReloadTriggered) return;
+          if (err?.status === 403) {
+            devPolicyConfirmed = true;
+            lastSelfEnrollAllowed = false;
+            const hintEl = byId('dev-self-enroll-hint');
+            if (hintEl) hintEl.classList.remove('hidden');
+            showToast(err?.message || '当前车队不允许自助签发授权码', true);
+            void refreshMemberDevices();
+            return;
+          }
+          showToast(err?.message || '生成授权码失败', true);
+        } finally {
+          if (gen === devOpGeneration) grantBtn.disabled = !isGrantButtonAllowed();
+        }
+      });
+    }
+
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', async () => {
+        if (isConnectionTransitioning()) return;
+        await refreshMemberDevices();
+        showToast('已刷新设备列表');
+      });
+    }
+
+    if (copyBtn) {
+      copyBtn.addEventListener('click', async () => {
+        if (!currentEnrollToken) return;
+        try {
+          await navigator.clipboard.writeText(currentEnrollToken);
+          showToast('已复制一次性授权码');
+        } catch (_) {
+          showToast('复制失败，请手动复制授权码', true);
+        }
+      });
+    }
+
+    if (listEl) {
+      listEl.addEventListener('click', async (e) => {
+        if (isConnectionTransitioning()) return;
+        const btn = e.target?.closest?.('button[data-dev-revoke]');
+        if (!btn) return;
+        const tokenId = Number(btn.getAttribute('data-dev-revoke') || 0);
+        if (!Number.isSafeInteger(tokenId) || tokenId <= 0) return;
+        const { gen, signal } = startDeviceOp();
+        btn.disabled = true;
+        try {
+          await apiFetch(`/api/devices/${tokenId}`, { method: 'DELETE', signal }, ACTION_TIMEOUT_MS);
+          if (isDeviceOpStale(gen)) return;
+          showToast('已解绑设备并立即吊销凭据');
+          await refreshMemberDevices();
+        } catch (err) {
+          if (err?.name === 'AbortError' || isDeviceOpStale(gen) || err?.tokenReloadTriggered) return;
+          showToast(err?.message || '解绑设备失败', true);
+          btn.disabled = false;
+        }
+      });
+    }
   }
 
   function refreshPoolMetaCountdowns() {
@@ -2528,6 +2799,13 @@
     clearTelegramBindBox,
     renderTelegramStatus,
     refreshTelegramStatus,
+    bindMemberDevicesEvents,
+    beginConnectionTransition,
+    endConnectionTransition,
+    cancelPendingDeviceOps,
+    clearMemberDevicesUI,
+    renderMemberDevices,
+    refreshMemberDevices,
   };
 
   if (typeof globalThis !== 'undefined') {

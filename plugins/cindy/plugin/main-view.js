@@ -63,11 +63,19 @@
     syncing: false,
     syncingOfficial: false,
     saving: false,
+    connectionTransitioning: false,
     notice: null,
+    lastConnKey: '',
     tgStatus: null,
     tgBindToken: null,
     tgBusy: false,
     tgLoadedFor: '',
+    tgOpGen: 0,
+    devStatus: null,
+    devEnrollGrant: null,
+    devBusy: false,
+    devLoadedFor: '',
+    devOpGen: 0,
   };
 
   function isZh() {
@@ -678,6 +686,26 @@
     return callBrain({ type: 'rpc', method, params: params || {} }, timeoutMs);
   }
 
+  function isTransitioning() {
+    return Boolean(state.saving || state.connectionTransitioning);
+  }
+
+  function resetTelegramState() {
+    state.tgOpGen += 1;
+    state.tgStatus = null;
+    state.tgBindToken = null;
+    state.tgBusy = false;
+    state.tgLoadedFor = '';
+  }
+
+  function resetMemberDeviceState() {
+    state.devOpGen += 1;
+    state.devStatus = null;
+    state.devEnrollGrant = null;
+    state.devBusy = false;
+    state.devLoadedFor = '';
+  }
+
   function applyIncoming(data) {
     if (!data) return;
     if (data.locale) state.locale = data.locale;
@@ -689,14 +717,27 @@
       if (!state.configTouched && conn.status === 'unconfigured') {
         state.configOpen = true;
       }
-      const connKey = `${conn.status}|${conn.serverUrl}|${conn.memberEmail}|${conn.tokenPrefix}`;
-      if (conn.status === 'connected' && state.configOpen && state.tgLoadedFor !== connKey) {
-        state.tgLoadedFor = connKey;
-        void loadTelegramStatus();
-      } else if (conn.status !== 'connected') {
-        state.tgStatus = null;
-        state.tgBindToken = null;
-        state.tgLoadedFor = '';
+      const connKey = `${conn.status}|${conn.serverUrl || ''}|${conn.memberEmail || ''}|${conn.tokenPrefix || ''}`;
+      const identityChanged = Boolean(state.lastConnKey && connKey !== state.lastConnKey);
+      state.lastConnKey = connKey;
+      if (conn.status !== 'connected') {
+        resetTelegramState();
+        resetMemberDeviceState();
+      } else {
+        if (identityChanged) {
+          resetTelegramState();
+          resetMemberDeviceState();
+        }
+        if (!isTransitioning()) {
+          if (state.configOpen && state.tgLoadedFor !== connKey) {
+            state.tgLoadedFor = connKey;
+            void loadTelegramStatus();
+          }
+          if (state.configOpen && state.devLoadedFor !== connKey) {
+            state.devLoadedFor = connKey;
+            void loadMemberDevices();
+          }
+        }
       }
     }
     state.loading = false;
@@ -774,12 +815,103 @@
   }
 
   async function loadTelegramStatus() {
+    if (isTransitioning()) return;
+    const gen = state.tgOpGen;
     try {
-      state.tgStatus = await rpc('telegram/status', {}, 15000);
+      const res = await rpc('telegram/status', {}, 15000);
+      if (gen !== state.tgOpGen || isTransitioning()) return;
+      state.tgStatus = res;
       render();
     } catch {
       // Non-fatal
     }
+  }
+
+  async function loadMemberDevices() {
+    if (isTransitioning()) return;
+    const gen = state.devOpGen;
+    try {
+      const res = await rpc('devices/list', {}, 15000);
+      if (gen !== state.devOpGen || isTransitioning()) return;
+      state.devStatus = res;
+      render();
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  function renderMemberDevicesCard() {
+    const zh = isZh();
+    const ds = state.devStatus;
+    const devices = ds && Array.isArray(ds.devices) ? ds.devices : [];
+    const count = ds ? Number(ds.device_count || devices.length) : 0;
+    const maxDev = ds ? Number(ds.max_member_devices || 0) : 0;
+    const badgeText = !ds
+      ? (zh ? '未加载' : 'Not loaded')
+      : maxDev > 0
+        ? `${count} / ${maxDev}`
+        : (zh ? `${count} 台` : `${count}`);
+    const badgeTone = !ds ? 'tone-muted' : maxDev > 0 && count >= maxDev ? 'tone-warn' : 'tone-ok';
+    const policyConfirmed = typeof ds?.allow_member_self_enroll === 'boolean';
+    const allowSelfEnroll = ds?.allow_member_self_enroll === true;
+    const grant = state.devEnrollGrant;
+    const devDisabled = state.devBusy || state.busy || isTransitioning();
+
+    const rowsHtml = devices
+      .map((d) => {
+        const osPart = d.agent_os ? ` · ${d.agent_os}` : '';
+        const lastPart = d.last_used_at ? formatRelativeTime(d.last_used_at) : '';
+        return `<div class="aq-dev-row">
+          <div class="aq-dev-meta">
+            <div class="aq-dev-title">
+              <span>${esc(d.client_type || 'client')}${esc(osPart)}</span>
+              ${d.is_current ? `<span class="aq-mini-pill tone-ok">${esc(zh ? '当前' : 'Current')}</span>` : ''}
+            </div>
+            <div class="aq-field-hint aq-num">${esc(d.token_prefix || `#${d.id}`)}${lastPart ? ` · ${esc(lastPart)}` : ''}</div>
+          </div>
+          ${
+            d.is_current
+              ? ''
+              : `<button type="button" class="aq-btn-ghost aq-btn-xs tone-danger" data-action="dev-revoke" data-token-id="${esc(d.id)}" data-focus-key="dev:revoke:${esc(d.id)}" ${devDisabled ? 'disabled' : ''}>${esc(zh ? '解绑' : 'Revoke')}</button>`
+          }
+        </div>`;
+      })
+      .join('');
+
+    return `
+      <div class="aq-tg-card aq-dev-card">
+        <div class="aq-tg-head">
+          <span class="aq-tg-title">${esc(zh ? '我的设备与新设备授权码' : 'My Devices & Enroll Grant')}</span>
+          <span class="aq-mini-pill ${badgeTone} aq-num">${esc(badgeText)}</span>
+        </div>
+        <div class="aq-tg-actions">
+          <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="dev-grant" data-focus-key="dev:grant" ${devDisabled || !allowSelfEnroll ? 'disabled' : ''}>${esc(zh ? '生成 15 分钟授权码' : 'Generate 15m code')}</button>
+          <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="dev-refresh" data-focus-key="dev:refresh" ${devDisabled ? 'disabled' : ''}>${esc(zh ? '刷新设备' : 'Refresh')}</button>
+        </div>
+        ${
+          policyConfirmed && !allowSelfEnroll
+            ? `<div class="aq-field-hint">${esc(zh ? '站长已关闭成员自助签发授权码，请联系管理员获取。' : 'Self-service enroll grants are disabled by the admin.')}</div>`
+            : ''
+        }
+        ${
+          grant
+            ? `<div class="aq-tg-token-box">
+                 <div class="aq-field-hint">${esc(zh ? '一次性授权码（15 分钟有效，仅内存展示）：' : 'One-time enroll code (15 min, in-memory only):')}</div>
+                 <code class="aq-tg-cmd">${esc(grant.enroll_token)}</code>
+                 ${grant.at_device_limit ? `<div class="aq-field-hint aq-dev-warn">${esc(zh ? '已达单成员设备上限，请先解绑一台旧设备后再使用此授权码。' : 'Device limit reached; revoke an old device before binding a new one.')}</div>` : ''}
+                 <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="dev-copy" data-focus-key="dev:copy">${esc(zh ? '复制授权码' : 'Copy code')}</button>
+               </div>`
+            : ''
+        }
+        ${
+          devices.length > 0
+            ? `<div class="aq-dev-list">${rowsHtml}</div>`
+            : ds
+              ? `<div class="aq-field-hint">${esc(zh ? '暂无其他已绑定设备。' : 'No other bound devices.')}</div>`
+              : ''
+        }
+      </div>
+    `;
   }
 
   function renderTopBar(snap) {
@@ -890,6 +1022,7 @@
         ? state.tgBindToken.deep_link
         : '';
 
+    const tgDisabled = state.tgBusy || state.busy || isTransitioning();
     return `
       <div class="aq-tg-card">
         <div class="aq-tg-head">
@@ -898,22 +1031,22 @@
         </div>
         <div class="aq-tg-toggles">
           <label class="aq-check-label">
-            <input type="checkbox" data-tg-pref="notify_alerts" ${prefs.notify_alerts ? 'checked' : ''} ${state.tgBusy ? 'disabled' : ''} />
+            <input type="checkbox" data-tg-pref="notify_alerts" ${prefs.notify_alerts ? 'checked' : ''} ${tgDisabled ? 'disabled' : ''} />
             <span>${esc(zh ? '个人告警' : 'Alerts')}</span>
           </label>
           <label class="aq-check-label">
-            <input type="checkbox" data-tg-pref="notify_digest" ${prefs.notify_digest ? 'checked' : ''} ${state.tgBusy ? 'disabled' : ''} />
+            <input type="checkbox" data-tg-pref="notify_digest" ${prefs.notify_digest ? 'checked' : ''} ${tgDisabled ? 'disabled' : ''} />
             <span>${esc(zh ? '个人日报' : 'Digest')}</span>
           </label>
           <label class="aq-check-label">
-            <input type="checkbox" data-tg-pref="notify_pool_low" ${prefs.notify_pool_low ? 'checked' : ''} ${state.tgBusy ? 'disabled' : ''} />
+            <input type="checkbox" data-tg-pref="notify_pool_low" ${prefs.notify_pool_low ? 'checked' : ''} ${tgDisabled ? 'disabled' : ''} />
             <span>${esc(zh ? '共享池低水位' : 'Pool low')}</span>
           </label>
         </div>
         <div class="aq-tg-actions">
-          <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-bind" data-focus-key="tg:bind" ${state.tgBusy ? 'disabled' : ''}>${esc(bound ? (zh ? '换绑 TG' : 'Rebind TG') : (zh ? '生成绑定链接' : 'Generate link'))}</button>
-          <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-refresh" data-focus-key="tg:refresh" ${state.tgBusy ? 'disabled' : ''}>${esc(zh ? '刷新状态' : 'Refresh')}</button>
-          ${bound ? `<button type="button" class="aq-btn-ghost aq-btn-xs tone-danger" data-action="tg-unbind" data-focus-key="tg:unbind" ${state.tgBusy ? 'disabled' : ''}>${esc(zh ? '解绑' : 'Unbind')}</button>` : ''}
+          <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-bind" data-focus-key="tg:bind" ${tgDisabled ? 'disabled' : ''}>${esc(bound ? (zh ? '换绑 TG' : 'Rebind TG') : (zh ? '生成绑定链接' : 'Generate link'))}</button>
+          <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="tg-refresh" data-focus-key="tg:refresh" ${tgDisabled ? 'disabled' : ''}>${esc(zh ? '刷新状态' : 'Refresh')}</button>
+          ${bound ? `<button type="button" class="aq-btn-ghost aq-btn-xs tone-danger" data-action="tg-unbind" data-focus-key="tg:unbind" ${tgDisabled ? 'disabled' : ''}>${esc(zh ? '解绑' : 'Unbind')}</button>` : ''}
         </div>
         ${
           state.tgBindToken
@@ -1043,6 +1176,7 @@
               : 'Read-only local scan: uploads anonymized token counts only—never prompts, paths, or other accounts.')}
           </div>
           ${conn.status !== 'unconfigured' ? renderMemberTelegramCard() : ''}
+          ${conn.status !== 'unconfigured' ? renderMemberDevicesCard() : ''}
         </form>
       </section>
     `;
@@ -1661,7 +1795,14 @@
           state.configTouched = true;
           state.configOpen = !state.configOpen;
           if (state.configOpen && state.snapshot && state.snapshot.connection && state.snapshot.connection.status === 'connected') {
-            void loadTelegramStatus();
+            if (state.tgLoadedFor !== state.lastConnKey) {
+              state.tgLoadedFor = state.lastConnKey;
+              void loadTelegramStatus();
+            }
+            if (state.devLoadedFor !== state.lastConnKey) {
+              state.devLoadedFor = state.lastConnKey;
+              void loadMemberDevices();
+            }
           }
           render();
         } else if (act === 'sync-now') void runSync(false);
@@ -1673,6 +1814,13 @@
         else if (act === 'tg-bind') void runTgBind();
         else if (act === 'tg-refresh') void loadTelegramStatus();
         else if (act === 'tg-unbind') void runTgUnbind();
+        else if (act === 'dev-grant') void runDevEnrollGrant();
+        else if (act === 'dev-refresh') void loadMemberDevices();
+        else if (act === 'dev-copy') void copyDevEnrollGrant();
+        else if (act === 'dev-revoke') {
+          const tid = Number(btn.getAttribute('data-token-id') || 0);
+          if (Number.isSafeInteger(tid) && tid > 0) void runDevRevoke(tid);
+        }
       });
     });
 
@@ -1770,6 +1918,7 @@
   }
 
   async function runSaveConfig() {
+    if (state.busy || isTransitioning()) return;
     const zh = isZh();
     const rawServer = (document.getElementById('mv-serverUrl')?.value || '').trim();
     const serverUrl = rawServer
@@ -1788,6 +1937,10 @@
       return;
     }
 
+    resetTelegramState();
+    resetMemberDeviceState();
+    state.lastConnKey = '';
+    state.connectionTransitioning = true;
     state.saving = true;
     state.busy = true;
     render();
@@ -1818,25 +1971,38 @@
       });
       const res = await callBrain({ type: 'config-updated', triggerJoin: true }, 30000);
       state.draftDirty = false;
+      state.connectionTransitioning = false;
+      state.saving = false;
       applyIncoming(res);
       state.configOpen = false;
       showNotice(zh ? '配置已保存并自动上车。' : 'Settings saved and connected.', 'ok');
     } catch (err) {
       showNotice(err.message, 'err');
     } finally {
+      state.connectionTransitioning = false;
       state.saving = false;
       state.busy = false;
+      if (state.configOpen && state.snapshot?.connection?.status === 'connected' && !state.devStatus) {
+        void loadMemberDevices();
+      }
       render();
     }
   }
 
   async function runRebind() {
+    if (state.busy || isTransitioning()) return;
     const zh = isZh();
-    const token = (document.getElementById('mv-enrollToken')?.value || '').trim();
+    const tokenInput = document.getElementById('mv-enrollToken');
+    const token = (tokenInput ? tokenInput.value : '').trim();
     if (!token) {
       showNotice(zh ? '请先输入一次性授权码（agys_enr_...）。' : 'Enter the one-time enroll token.', 'err');
       return;
     }
+    if (tokenInput) tokenInput.value = '';
+    resetTelegramState();
+    resetMemberDeviceState();
+    state.lastConnKey = '';
+    state.connectionTransitioning = true;
     state.busy = true;
     render();
     let staged = false;
@@ -1853,6 +2019,7 @@
       staged = true;
       const res = await callBrain({ type: 'config-updated', triggerRebind: true }, 30000);
       state.draftDirty = false;
+      state.connectionTransitioning = false;
       applyIncoming(res);
       showNotice(zh ? '设备重绑成功。' : 'Device rebound successfully.', 'ok');
     } catch (err) {
@@ -1861,65 +2028,151 @@
       if (staged) {
         await fetch('/secrets/enroll_token', { method: 'DELETE' }).catch(() => {});
       }
+      state.connectionTransitioning = false;
       state.busy = false;
+      if (state.configOpen && state.snapshot?.connection?.status === 'connected' && !state.devStatus) {
+        void loadMemberDevices();
+      }
       render();
     }
   }
 
   async function runDisconnect() {
+    if (state.busy || isTransitioning()) return;
+    resetTelegramState();
+    resetMemberDeviceState();
+    state.lastConnKey = '';
+    state.connectionTransitioning = true;
     state.busy = true;
     render();
     try {
       await fetch('/secrets/carpool_code', { method: 'DELETE' }).catch(() => {});
-      state.snapshot = await rpc('auth/disconnect', {}, 15000);
+      const nextSnap = await rpc('auth/disconnect', {}, 15000);
+      state.connectionTransitioning = false;
+      applyIncoming({ snapshot: nextSnap });
       state.secretStatus.carpool_code = { saved: false, tail: '' };
       state.draftDirty = false;
       showNotice(isZh() ? '已清除凭据并断开连接。' : 'Secret cleared and disconnected.', 'ok');
     } catch (err) {
       showNotice(err.message, 'err');
     } finally {
+      state.connectionTransitioning = false;
       state.busy = false;
+      if (state.configOpen && state.snapshot?.connection?.status === 'connected' && !state.devStatus) {
+        void loadMemberDevices();
+      }
       render();
     }
   }
 
   async function runTgBind() {
+    if (isTransitioning()) return;
+    const gen = state.tgOpGen;
     state.tgBusy = true;
     render();
     try {
-      state.tgBindToken = await rpc('telegram/bindToken', {}, 15000);
+      const res = await rpc('telegram/bindToken', {}, 15000);
+      if (gen !== state.tgOpGen || isTransitioning()) return;
+      state.tgBindToken = res;
     } catch (err) {
+      if (gen !== state.tgOpGen || isTransitioning()) return;
       showNotice(err.message, 'err');
     } finally {
+      if (gen !== state.tgOpGen) return;
       state.tgBusy = false;
       render();
     }
   }
 
   async function runTgPref(key, value) {
+    if (isTransitioning()) return;
+    const gen = state.tgOpGen;
     state.tgBusy = true;
     render();
     try {
-      state.tgStatus = await rpc('telegram/updatePrefs', { [key]: Boolean(value) }, 15000);
+      const res = await rpc('telegram/updatePrefs', { [key]: Boolean(value) }, 15000);
+      if (gen !== state.tgOpGen || isTransitioning()) return;
+      state.tgStatus = res;
     } catch (err) {
+      if (gen !== state.tgOpGen || isTransitioning()) return;
       showNotice(err.message, 'err');
     } finally {
+      if (gen !== state.tgOpGen) return;
       state.tgBusy = false;
       render();
     }
   }
 
   async function runTgUnbind() {
+    if (isTransitioning()) return;
+    const gen = state.tgOpGen;
     state.tgBusy = true;
     render();
     try {
       await rpc('telegram/unbind', {}, 15000);
+      if (gen !== state.tgOpGen || isTransitioning()) return;
       state.tgBindToken = null;
       await loadTelegramStatus();
     } catch (err) {
+      if (gen !== state.tgOpGen || isTransitioning()) return;
       showNotice(err.message, 'err');
     } finally {
+      if (gen !== state.tgOpGen) return;
       state.tgBusy = false;
+      render();
+    }
+  }
+
+  async function runDevEnrollGrant() {
+    if (isTransitioning() || state.devStatus?.allow_member_self_enroll !== true) return;
+    const gen = state.devOpGen;
+    state.devBusy = true;
+    render();
+    try {
+      const res = await rpc('devices/enrollGrant', {}, 15000);
+      if (gen !== state.devOpGen || isTransitioning()) return;
+      state.devEnrollGrant = res;
+      showNotice(isZh() ? '已生成 15 分钟一次性授权码' : '15-min enroll code generated', 'ok');
+    } catch (err) {
+      if (gen !== state.devOpGen || isTransitioning()) return;
+      showNotice(err.message, 'err');
+      void loadMemberDevices();
+    } finally {
+      if (gen !== state.devOpGen) return;
+      state.devBusy = false;
+      render();
+    }
+  }
+
+  async function copyDevEnrollGrant() {
+    const code = (state.devEnrollGrant && state.devEnrollGrant.enroll_token) || '';
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      showNotice(isZh() ? '已复制一次性授权码' : 'Enroll code copied', 'ok');
+    } catch {
+      showNotice(isZh() ? '复制失败，请手动复制授权码' : 'Copy failed; copy manually', 'err');
+    }
+  }
+
+  async function runDevRevoke(tokenId) {
+    if (isTransitioning()) return;
+    const gen = state.devOpGen;
+    state.devBusy = true;
+    render();
+    try {
+      await rpc('devices/revoke', { tokenId }, 15000);
+      if (gen !== state.devOpGen || isTransitioning()) return;
+      const next = await rpc('devices/list', {}, 15000);
+      if (gen !== state.devOpGen || isTransitioning()) return;
+      state.devStatus = next;
+      showNotice(isZh() ? '已解绑该设备并立即吊销凭据' : 'Device revoked', 'ok');
+    } catch (err) {
+      if (gen !== state.devOpGen || isTransitioning()) return;
+      showNotice(err.message, 'err');
+    } finally {
+      if (gen !== state.devOpGen) return;
+      state.devBusy = false;
       render();
     }
   }
@@ -1961,6 +2214,20 @@
     state.loading = false;
     render();
     startCountdownTicker();
+  }
+
+  if (typeof globalThis !== 'undefined') {
+    globalThis.__agyScoutCindyMainView = {
+      state,
+      applyIncoming,
+      render,
+      runSaveConfig,
+      runRebind,
+      runDisconnect,
+      runDevEnrollGrant,
+      runDevRevoke,
+      loadMemberDevices,
+    };
   }
 
   void init();

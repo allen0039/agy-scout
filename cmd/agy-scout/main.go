@@ -40,6 +40,10 @@ func main() {
 		runInit(os.Args[2:])
 	case "rebind":
 		runRebind(os.Args[2:])
+	case "enroll-grant":
+		runEnrollGrant(os.Args[2:])
+	case "devices":
+		runDevices(os.Args[2:])
 	case "agent":
 		runAgent(os.Args[2:])
 	case "status":
@@ -67,6 +71,8 @@ func printUsage() {
   agy-scout init          [选项]   快速生成极简 3 参数客户端配置文件（域名、拼车码、邮箱）
   agy-scout agent         [选项]   启动纯后台只读采集器（默认 0 CLI 调用，零本地端口占用）
   agy-scout sync-official [选项]   手动单次只读同步官方 agy usage --json 剩余比例并立刻退出
+  agy-scout enroll-grant  [选项]   凭当前已上车设备自助生成 15 分钟一次性新设备授权码
+  agy-scout devices       [选项]   查看本人已绑定设备列表（支持 --revoke <ID> 解绑旧设备）
   agy-scout status        [选项]   只读查看当前配置、绑定状态、本机识别邮箱与本地同步统计
   agy-scout autostart <install|uninstall|status> [选项]  管理跨平台开机自启
   agy-scout version                查看构建版本信息
@@ -275,6 +281,124 @@ func runRebind(args []string) {
 		os.Exit(1)
 	}
 	performExplicitRebind(res.Path, cfg.ServerURL, cfg.CarpoolCode, cfg.Email, et)
+}
+
+func resolveMemberServerAndTokenFromResolved(res config.ResolveConfigResult, stateFlag string) (string, string, error) {
+	if (res.Source == "flag" || res.Source == "env") && !res.Exists {
+		return "", "", fmt.Errorf("未找到指定的配置文件（来源 %s）: %s", res.Source, res.Path)
+	}
+	st, err := config.LoadAgentState(stateFlag)
+	if err != nil {
+		return "", "", fmt.Errorf("加载运行态凭据失败: %w", err)
+	}
+	if res.Exists {
+		cfg, err := config.LoadAgentConfig(res.Path)
+		if err != nil {
+			return "", "", fmt.Errorf("加载配置文件失败: %w", err)
+		}
+		if cfg.IsPlaceholderTemplate() {
+			return "", "", errors.New("当前配置文件仍为模板占位值，请先填写服务端域名、拼车码与邮箱并运行 agy-scout agent 完成上车")
+		}
+		if cfg.IsThreeParamMode() {
+			if !st.MatchesBinding(cfg.ServerURL, cfg.CarpoolCode, cfg.Email) {
+				return "", "", errors.New("当前运行态设备凭据与配置文件中的服务端、拼车码或邮箱不匹配，请先运行 agy-scout agent（或 agy-scout rebind）重新绑定")
+			}
+			return st.ServerURL, st.DeviceToken, nil
+		}
+		if cfg.IsLegacyTokenMode() {
+			return cfg.ServerURL, cfg.Token, nil
+		}
+		return "", "", errors.New("配置文件缺少完整的车队连接信息（server_url / carpool_code / email 或旧版 token），请先运行 agy-scout init")
+	}
+	if st.ServerURL != "" && st.DeviceToken != "" {
+		return st.ServerURL, st.DeviceToken, nil
+	}
+	return "", "", errors.New("未找到已绑定的车队凭据，请先运行 agy-scout init 与 agy-scout agent 完成上车")
+}
+
+func resolveMemberServerAndToken(cfgFlag, stateFlag string) (string, string, error) {
+	res := config.ResolveAgentConfigPath(cfgFlag)
+	return resolveMemberServerAndTokenFromResolved(res, stateFlag)
+}
+
+func runEnrollGrant(args []string) {
+	fs := flag.NewFlagSet("enroll-grant", flag.ExitOnError)
+	cfgFlag := fs.String("config", "", "配置文件路径")
+	stateFlag := fs.String("state", config.DefaultAgentStatePath(), "内部运行态凭据文件路径")
+	_ = fs.Parse(args)
+
+	serverURL, token, err := resolveMemberServerAndToken(*cfgFlag, *stateFlag)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	info, err := agent.CreateSelfEnrollGrantContext(context.Background(), serverURL, token)
+	if err != nil {
+		log.Fatalf("生成一次性设备授权码失败: %v", err)
+	}
+	limitText := "不限"
+	if info.MaxMemberDevices > 0 {
+		limitText = fmt.Sprintf("%d 台", info.MaxMemberDevices)
+	}
+	fmt.Printf("一次性新设备授权码（%d 分钟有效，单次使用即失效）：\n\n  %s\n\n", info.TTLSeconds/60, info.EnrollToken)
+	fmt.Printf("有效期至: %s\n", info.ExpiresAt)
+	fmt.Printf("当前设备: %d / %s\n", info.DeviceCount, limitText)
+	if info.AtDeviceLimit {
+		fmt.Println("提示: 已达单成员设备上限，请先执行 agy-scout devices --revoke <ID> 解绑一台旧设备后再绑定新设备。")
+	}
+	fmt.Println("注意: 请勿转发他人；再次生成会自动作废之前未使用的自助授权码。")
+}
+
+func runDevices(args []string) {
+	fs := flag.NewFlagSet("devices", flag.ExitOnError)
+	cfgFlag := fs.String("config", "", "配置文件路径")
+	stateFlag := fs.String("state", config.DefaultAgentStatePath(), "内部运行态凭据文件路径")
+	revokeID := fs.Int64("revoke", 0, "解绑指定的旧设备 ID（不能解绑当前设备）")
+	_ = fs.Parse(args)
+
+	serverURL, token, err := resolveMemberServerAndToken(*cfgFlag, *stateFlag)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	if *revokeID > 0 {
+		if err := agent.RevokeMemberDeviceContext(context.Background(), serverURL, token, *revokeID); err != nil {
+			log.Fatalf("解绑设备失败: %v", err)
+		}
+		fmt.Printf("已解绑设备 ID=%d，对应凭据已立即吊销。\n", *revokeID)
+		return
+	}
+
+	info, err := agent.ListMemberDevicesContext(context.Background(), serverURL, token)
+	if err != nil {
+		log.Fatalf("读取设备列表失败: %v", err)
+	}
+	limitText := "不限"
+	if info.MaxMemberDevices > 0 {
+		limitText = fmt.Sprintf("%d 台", info.MaxMemberDevices)
+	}
+	selfEnrollText := "开启"
+	if !info.AllowMemberSelfEnroll {
+		selfEnrollText = "已由站长关闭"
+	}
+	fmt.Printf("已绑定设备: %d / %s | 自助签发授权码: %s\n", info.DeviceCount, limitText, selfEnrollText)
+	if len(info.Devices) == 0 {
+		fmt.Println("暂无绑定设备。")
+		return
+	}
+	for _, d := range info.Devices {
+		curTag := ""
+		if d.IsCurrent {
+			curTag = " [当前设备]"
+		}
+		osText := d.AgentOS
+		if osText == "" {
+			osText = "-"
+		}
+		lastUsed := d.LastUsedAt
+		if lastUsed == "" {
+			lastUsed = "-"
+		}
+		fmt.Printf("  ID=%d%s | %s | %s | %s | 最近活跃: %s\n", d.ID, curTag, d.ClientType, osText, d.TokenPrefix, lastUsed)
+	}
 }
 
 func printInitSuccess(path, serverURL, code, email string) {

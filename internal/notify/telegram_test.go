@@ -2029,3 +2029,167 @@ func TestInteractiveCardNavigationMultiCarpoolAndOfficialWizard(t *testing.T) {
 		t.Fatalf("private cb_kb:hide expected remove_keyboard:true")
 	}
 }
+
+func TestTelegramPrivateEnrollCommandAndCallbacks(t *testing.T) {
+	var mu sync.Mutex
+	var lastEditedText string
+	var lastAnswerText string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		if strings.HasSuffix(r.URL.Path, "/editMessageText") {
+			lastEditedText, _ = body["text"].(string)
+		}
+		if strings.HasSuffix(r.URL.Path, "/answerCallbackQuery") {
+			lastAnswerText, _ = body["text"].(string)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{}})
+	}))
+	defer ts.Close()
+
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+	store.SetNowFunc(func() time.Time { return now })
+
+	cp1, code1, _ := store.CreateCarpool("家庭车队", 0)
+	cp2, _, _ := store.CreateCarpool("工作车队", 0)
+	_, _, _ = store.CreateMember(cp1.ID, "alice@gmail.com", "Alice", "", "801", storage.RoleMember, 1, -1, -1)
+	_, _, _ = store.CreateMember(cp2.ID, "alice@gmail.com", "AliceWork", "", "801", storage.RoleMember, 1, -1, -1)
+	botTok := "12345:ENROLLTOK"
+	_, _ = store.UpdateTelegramConfig(cp1.ID, storage.TelegramConfig{
+		Enabled: true, BotToken: botTok, AdminChatID: "999", GroupChatID: "-10088",
+	})
+	_, _ = store.UpdateTelegramConfig(cp2.ID, storage.TelegramConfig{
+		Enabled: true, BotToken: botTok, AdminChatID: "999", GroupChatID: "-10089",
+	})
+
+	eng := guard.New(store, guard.DefaultLocation(), nil)
+	n := New(store, eng, guard.DefaultLocation())
+	n.SetAPIBase(ts.URL)
+	ctx := context.Background()
+
+	// 1. Group /enroll and mismatched chatID/fromID private /enroll must be denied and never leak a token.
+	grpTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "-10088", "supergroup", "801", "/enroll")
+	if strings.Contains(grpTxt, "agys_enr_") || !strings.Contains(grpTxt, "私聊") {
+		t.Fatalf("group /enroll must be rejected, got: %s", grpTxt)
+	}
+	mismatchTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "801", "private", "802", "/enroll")
+	if strings.Contains(mismatchTxt, "agys_enr_") || !strings.Contains(mismatchTxt, "私聊") {
+		t.Fatalf("chatID!=fromID /enroll must be rejected, got: %s", mismatchTxt)
+	}
+	emptyFromTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "801", "private", "", "/enroll")
+	if strings.Contains(emptyFromTxt, "agys_enr_") || !strings.Contains(emptyFromTxt, "私聊") {
+		t.Fatalf("empty fromID /enroll must be rejected, got: %s", emptyFromTxt)
+	}
+
+	// 2. Unbound private user denied.
+	unboundTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "802", "private", "802", "/enroll")
+	if strings.Contains(unboundTxt, "agys_enr_") {
+		t.Fatalf("unbound /enroll must not issue token, got: %s", unboundTxt)
+	}
+
+	// 3. Multi-carpool private /enroll returns picker with cb_v:<id>:enroll.
+	pickTxt, pickMarkup := n.handleCommandWithMarkup(ctx, botTok, "801", "private", "801", "/enroll")
+	if strings.Contains(pickTxt, "agys_enr_") {
+		t.Fatalf("multi-carpool picker must not issue token directly, got: %s", pickTxt)
+	}
+	pmRaw, _ := json.Marshal(pickMarkup)
+	cp1ID := strconv.FormatInt(cp1.ID, 10)
+	if !strings.Contains(string(pmRaw), "cb_v:"+cp1ID+":enroll") {
+		t.Fatalf("expected enroll picker button, got: %s", string(pmRaw))
+	}
+
+	// 4. Group callback cb_v:<id>:enroll must be denied.
+	cbGrp := &tgCallbackQuery{ID: "eg1", Data: "cb_v:" + cp1ID + ":enroll", Message: &tgMessage{MessageID: 1}}
+	cbGrp.From.ID = 801
+	cbGrp.Message.Chat.ID = -10088
+	cbGrp.Message.Chat.Type = "supergroup"
+	n.HandleCallbackQuery(ctx, botTok, cbGrp)
+	mu.Lock()
+	if strings.Contains(lastEditedText, "agys_enr_") || !strings.Contains(lastAnswerText, "私聊") {
+		mu.Unlock()
+		t.Fatalf("group enroll callback must be denied, edited=%q ans=%q", lastEditedText, lastAnswerText)
+	}
+	lastEditedText = ""
+	mu.Unlock()
+
+	// 5. Private /enroll with explicit carpool name issues valid agys_enr_ token.
+	okTxt, okMarkup := n.handleCommandWithMarkup(ctx, botTok, "801", "private", "801", "/enroll 家庭车队")
+	if !strings.Contains(okTxt, "agys_enr_") {
+		t.Fatalf("expected issued enroll token in reply, got: %s", okTxt)
+	}
+	reStart := strings.Index(okTxt, "agys_enr_")
+	reEnd := strings.Index(okTxt[reStart:], "</code>")
+	if reEnd <= 0 {
+		t.Fatalf("expected token wrapped in <code>, got: %s", okTxt)
+	}
+	tok := okTxt[reStart : reStart+reEnd]
+	if _, err := store.JoinCarpoolByCodeWithProof(code1, "alice@gmail.com", "Alice", storage.ClientTypeOrca, "tg-device-0001", "laptop", "darwin/arm64", "0.1.36", "", tok); err != nil {
+		t.Fatalf("expected TG-issued token to bind device, got: %v", err)
+	}
+	okMRaw, _ := json.Marshal(okMarkup)
+	if !strings.Contains(string(okMRaw), "cb_p:enroll") {
+		t.Fatalf("expected carpool switcher button in multi-carpool enroll reply: %s", string(okMRaw))
+	}
+
+	// 6. Rate limit 5/hour across repeated calls (already issued #1 above).
+	for i := 2; i <= 5; i++ {
+		tTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "801", "private", "801", "/enroll 家庭车队")
+		if !strings.Contains(tTxt, "agys_enr_") {
+			t.Fatalf("enroll #%d expected token, got: %s", i, tTxt)
+		}
+	}
+	rlTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "801", "private", "801", "/enroll 家庭车队")
+	if strings.Contains(rlTxt, "agys_enr_") || !strings.Contains(rlTxt, "频繁") {
+		t.Fatalf("6th enroll expected rate limit warning, got: %s", rlTxt)
+	}
+
+	// 7. Disabled toggle after rate-limit window resets.
+	now = now.Add(61 * time.Minute)
+	allowFalse := false
+	if _, err := store.UpdateCarpoolSettingsPatch(cp1.ID, storage.CarpoolSettingsPatch{
+		AllowMemberSelfEnroll: &allowFalse,
+	}); err != nil {
+		t.Fatalf("disable self-enroll: %v", err)
+	}
+	disTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "801", "private", "801", "/enroll 家庭车队")
+	if strings.Contains(disTxt, "agys_enr_") || !strings.Contains(disTxt, "已关闭") {
+		t.Fatalf("disabled enroll expected refusal, got: %s", disTxt)
+	}
+
+	// 8. Code-bound member is rejected on /enroll until upgraded via client one-time /bind <TGB_...>.
+	allowTrue := true
+	if _, err := store.UpdateCarpoolSettingsPatch(cp1.ID, storage.CarpoolSettingsPatch{
+		AllowMemberSelfEnroll: &allowTrue,
+	}); err != nil {
+		t.Fatalf("re-enable self-enroll: %v", err)
+	}
+	bobM, _, _ := store.CreateMember(cp1.ID, "bob@gmail.com", "Bob", "", "", storage.RoleMember, 1, -1, -1)
+	if _, _, _, err := store.BindMemberTGByCarpoolCodeContext(ctx, code1, "bob@gmail.com", []int64{cp1.ID}, "805"); err != nil {
+		t.Fatalf("bind bob by code: %v", err)
+	}
+	codeBoundTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "805", "private", "805", "/enroll 家庭车队")
+	if strings.Contains(codeBoundTxt, "agys_enr_") || !strings.Contains(codeBoundTxt, "/bind") {
+		t.Fatalf("code-bound /enroll must be rejected with upgrade guidance, got: %s", codeBoundTxt)
+	}
+	tgbTok, _, err := store.CreateTGBindTokenContext(ctx, cp1.ID, bobM.ID, storage.DefaultTGBindTTL)
+	if err != nil {
+		t.Fatalf("CreateTGBindTokenContext bob: %v", err)
+	}
+	upgradeTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "805", "private", "805", "/bind "+tgbTok)
+	if !strings.Contains(upgradeTxt, "绑定成功") {
+		t.Fatalf("expected /bind token upgrade to succeed, got: %s", upgradeTxt)
+	}
+	afterUpgradeTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "805", "private", "805", "/enroll 家庭车队")
+	if !strings.Contains(afterUpgradeTxt, "agys_enr_") {
+		t.Fatalf("token-upgraded /enroll expected issued token, got: %s", afterUpgradeTxt)
+	}
+}

@@ -922,7 +922,7 @@ func (n *Notifier) handlePickerCallback(ctx context.Context, botToken string, cb
 	}
 	view := parts[1]
 	switch view {
-	case "status", "me", "digest", "members", "notify", "mute", "official":
+	case "status", "me", "digest", "members", "notify", "mute", "official", "enroll":
 	default:
 		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "无效视图")
 		return
@@ -931,7 +931,7 @@ func (n *Notifier) handlePickerCallback(ctx context.Context, botToken string, cb
 		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "无权操作")
 		return
 	}
-	if (view == "me" || view == "notify") && !isPrivate {
+	if (view == "me" || view == "notify" || view == "enroll") && !isPrivate {
 		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "请在私聊中操作")
 		return
 	}
@@ -948,7 +948,7 @@ func (n *Notifier) handlePickerCallback(ctx context.Context, botToken string, cb
 				continue
 			}
 		}
-		if (view == "me" || view == "notify") && (a.member == nil || !a.member.Enabled) {
+		if (view == "me" || view == "notify" || view == "enroll") && (a.member == nil || !a.member.Enabled) {
 			continue
 		}
 		if view == "mute" && !isAdminCaller(a.cfg, a.member, chatID, fromID) {
@@ -1210,7 +1210,7 @@ func (n *Notifier) handleViewCallback(ctx context.Context, botToken string, cb *
 	}
 	view := parts[2]
 	switch view {
-	case "status", "me", "digest", "members", "notify", "mute", "official":
+	case "status", "me", "digest", "members", "notify", "mute", "official", "enroll":
 	default:
 		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "不支持的视图")
 		return
@@ -1260,6 +1260,12 @@ func (n *Notifier) handleViewCallback(ctx context.Context, botToken string, cb *
 			return
 		}
 		text, markup = renderOfficialMenuCard(cp, multiCarpool)
+	case "enroll":
+		if !isPrivate || chatID == "" || chatID != fromID || member == nil || !member.Enabled {
+			_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "请在私聊中生成一次性设备授权码")
+			return
+		}
+		text, markup = n.renderEnrollGrantCard(ctx, cp, member, fromID, multiCarpool)
 	}
 
 	_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "已刷新")

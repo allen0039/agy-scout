@@ -1517,3 +1517,95 @@ test('自动官方余量采集支持 60m 空闲兜底与 official_reset_times �
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('3 个成员设备与自助授权码 RPC 处理器返回合法 JSON 且校验 tokenId', async () => {
+  const dir = makeTempDir('agy-scout-dev-rpc-')
+  try {
+    const fakeBase = createFakeServer()
+    const deleted: string[] = []
+    const transport: HttpTransport = async (req) => {
+      if (req.url.endsWith('/api/member/devices') && req.method === 'GET') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            allow_member_self_enroll: true,
+            max_member_devices: 3,
+            device_count: 2,
+            current_token_id: 1,
+            devices: [
+              { id: 1, member_id: 1, carpool_id: 1, token_prefix: 'agys_1', client_type: 'orca', label: '', device_id: 'd1', account_match: 'matched', last_usage_at: '', agent_os: 'darwin/arm64', agent_version: '0.1.36', created_at: '2027-01-02T00:00:00Z', last_used_at: '2027-01-02T01:00:00Z', is_current: true },
+              { id: 2, member_id: 1, carpool_id: 1, token_prefix: 'agys_2', client_type: 'magpie', label: '', device_id: 'd2', account_match: 'unknown', last_usage_at: '', agent_os: 'windows/amd64', agent_version: '0.1.36', created_at: '2027-01-02T00:00:00Z', last_used_at: '2027-01-02T00:30:00Z', is_current: false }
+            ]
+          })
+        }
+      }
+      if (req.url.endsWith('/api/member/enroll-grant') && req.method === 'POST') {
+        return {
+          status: 201,
+          body: JSON.stringify({
+            ok: true,
+            enroll_token: 'agys_enr_orca_test_1234',
+            expires_at: '2027-01-02T01:15:00Z',
+            ttl_seconds: 900,
+            device_count: 2,
+            max_member_devices: 3,
+            at_device_limit: false
+          })
+        }
+      }
+      if (req.url.includes('/api/member/devices/') && req.method === 'DELETE') {
+        deleted.push(req.url.split('/').pop() || '')
+        return { status: 200, body: JSON.stringify({ ok: true, deleted_token_id: 2 }) }
+      }
+      return fakeBase.transport(req)
+    }
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'https://quota.example.com',
+        carpoolCode: 'AGYS-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false,
+        syncOfficialQuota: false
+      }
+    })
+    const worker = await mountWorker(
+      {
+        default: createWorkerActivation({
+          transport,
+          sourceRoots: [],
+          appStoragePath: path.join(dir, 'missing.json'),
+          stateFilePath: path.join(dir, 'state.json'),
+          autoStartBackground: false
+        }),
+        deactivate
+      },
+      { host }
+    )
+    try {
+      await worker.request('quota.syncNow')
+      const list = await worker.request('quota.listMemberDevices')
+      assertStrictJsonValue(list, 'quota.listMemberDevices')
+      assert.equal((list as Record<string, unknown>).device_count, 2)
+
+      const grant = await worker.request('quota.createMemberEnrollGrant')
+      assertStrictJsonValue(grant, 'quota.createMemberEnrollGrant')
+      assert.equal((grant as Record<string, unknown>).enroll_token, 'agys_enr_orca_test_1234')
+
+      await assert.rejects(() => worker.request('quota.revokeMemberDevice', { tokenId: 0 }), /无效的设备 ID/)
+      await assert.rejects(() => worker.request('quota.revokeMemberDevice', { tokenId: 'bad' }), /无效的设备 ID/)
+
+      const rev = await worker.request('quota.revokeMemberDevice', { tokenId: 2 })
+      assertStrictJsonValue(rev, 'quota.revokeMemberDevice')
+      assert.deepEqual(deleted, ['2'])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

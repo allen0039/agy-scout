@@ -672,10 +672,12 @@
       const node = $(id);
       if (node) node.classList.add("hidden");
     }
-    for (const id of ["tg-token", "tg-group-chat", "tg-admin-chat", "tg-muted-until", "cp-name", "cp-plan-name", "cp-max-seats", "cp-bound-accounts"]) {
+    for (const id of ["tg-token", "tg-group-chat", "tg-admin-chat", "tg-muted-until", "cp-name", "cp-plan-name", "cp-max-seats", "cp-max-member-devices", "cp-bound-accounts"]) {
       const node = $(id);
       if (node) node.value = "";
     }
+    const selfEnrollEl = $("cp-allow-self-enroll");
+    if (selfEnrollEl) selfEnrollEl.checked = true;
     state.tgFormHydratedCarpoolId = 0;
     resetTelegramFormFields();
     setTelegramFormDisabled(true);
@@ -2183,8 +2185,12 @@
       }
     }
     $("cp-max-seats").value = s.carpool.max_seats;
+    const maxDevEl = $("cp-max-member-devices");
+    if (maxDevEl) maxDevEl.value = Number(s.carpool.max_member_devices || 0);
     $("cp-bound-accounts").value = s.carpool.bound_accounts || "";
     $("cp-strict").checked = Boolean(s.carpool.strict_account_match);
+    const selfEnrollEl = $("cp-allow-self-enroll");
+    if (selfEnrollEl) selfEnrollEl.checked = s.carpool.allow_member_self_enroll !== false;
     $("btn-toggle-lock").textContent = s.carpool.locked ? "解锁车队" : "锁定车队";
 
     const mData = await scopedFetch("/api/admin/members", {}, tok);
@@ -2258,8 +2264,10 @@
           name: $("cp-name").value.trim(),
           plan_name: $("cp-plan-name") ? $("cp-plan-name").value.trim() : "",
           max_seats: Number($("cp-max-seats").value || 0),
+          max_member_devices: $("cp-max-member-devices") ? Number($("cp-max-member-devices").value || 0) : 0,
           bound_accounts: $("cp-bound-accounts").value.trim(),
           strict_account_match: $("cp-strict").checked,
+          allow_member_self_enroll: $("cp-allow-self-enroll") ? $("cp-allow-self-enroll").checked : true,
         },
       }, tok);
       if (isStaleToken(tok)) return;

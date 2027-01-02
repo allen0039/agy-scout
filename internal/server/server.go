@@ -126,6 +126,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/member/telegram/prefs", s.requireBearer(s.handleMemberUpdateTGPrefs))
 	s.mux.HandleFunc("DELETE /api/member/telegram", s.requireBearer(s.handleMemberUnbindTG))
 
+	// 成员自助设备管理与短期一次性授权码签发接口（Bearer agys_dev_...）
+	s.mux.HandleFunc("GET /api/member/devices", s.requireBearer(s.handleMemberListDevices))
+	s.mux.HandleFunc("POST /api/member/enroll-grant", s.requireBearer(s.handleMemberCreateEnrollGrant))
+	s.mux.HandleFunc("DELETE /api/member/devices/{tokenId}", s.requireBearer(s.handleMemberDeleteDevice))
+
 	// 管理员主控台（严格仅 owner）
 	s.mux.HandleFunc("GET /api/owner/carpools", s.requireOwner(s.handleOwnerListCarpools))
 	s.mux.HandleFunc("POST /api/owner/carpools", s.requireOwner(s.handleOwnerCreateCarpool))

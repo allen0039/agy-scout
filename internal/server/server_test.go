@@ -2424,3 +2424,269 @@ func TestAgentConfigOfficialResetTimesAndNaturalVsManualResetNotices(t *testing.
 		t.Fatalf("expected deduplicated manual batch reset notice on 3p-weekly only, got %+v", seen)
 	}
 }
+
+func TestMemberSelfEnrollAndDevicesEndpoints(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+	store.SetNowFunc(func() time.Time { return now })
+
+	boot, err := store.EnsureBootstrap("agys_own_self_enroll_test")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp2, code2, err := store.CreateCarpool("隔壁车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	srv := New(store)
+	srv.nowFunc = func() time.Time { return now }
+
+	// Owner login
+	rLogin := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "agys_own_self_enroll_test"}, nil, "")
+	if rLogin.Code != http.StatusOK {
+		t.Fatalf("owner login failed: %d body=%s", rLogin.Code, rLogin.Body.String())
+	}
+	var ownerCookie *http.Cookie
+	for _, c := range rLogin.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
+		}
+	}
+	if ownerCookie == nil {
+		t.Fatalf("missing owner cookie")
+	}
+
+	// Alice & Bob join default carpool; Carol joins cp2
+	join := func(code, email, name, devID, client string) (string, int64) {
+		t.Helper()
+		r := doJSONReq(srv, http.MethodPost, "/api/carpool/join", map[string]any{
+			"code": code, "email": email, "name": name, "device_id": devID, "client_type": client,
+		}, nil, "")
+		if r.Code != http.StatusCreated && r.Code != http.StatusOK {
+			t.Fatalf("join %s failed: %d body=%s", email, r.Code, r.Body.String())
+		}
+		var out struct {
+			DeviceToken string `json:"device_token"`
+			TokenID     int64  `json:"token_id"`
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode join %s: %v", email, err)
+		}
+		return out.DeviceToken, out.TokenID
+	}
+	aliceTok1, aliceDev1 := join(boot.DefaultCarpoolCode, "alice@gmail.com", "Alice", "device-alice-001", "orca")
+	bobTok1, bobDev1 := join(boot.DefaultCarpoolCode, "bob@gmail.com", "Bob", "device-bob-00001", "magpie")
+	_, carolDev1 := join(code2, "carol@gmail.com", "Carol", "device-carol-001", "go")
+	_ = bobTok1
+	_ = cp2
+
+	// GET /api/member/devices
+	rList := doJSONReq(srv, http.MethodGet, "/api/member/devices", nil, nil, aliceTok1)
+	if rList.Code != http.StatusOK {
+		t.Fatalf("GET /api/member/devices expected 200, got %d body=%s", rList.Code, rList.Body.String())
+	}
+	var listResp struct {
+		AllowMemberSelfEnroll bool `json:"allow_member_self_enroll"`
+		MaxMemberDevices      int  `json:"max_member_devices"`
+		DeviceCount           int  `json:"device_count"`
+		CurrentTokenID        int64 `json:"current_token_id"`
+		Devices               []struct {
+			ID        int64 `json:"id"`
+			IsCurrent bool  `json:"is_current"`
+		} `json:"devices"`
+	}
+	if err := json.Unmarshal(rList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode devices: %v", err)
+	}
+	if !listResp.AllowMemberSelfEnroll || listResp.MaxMemberDevices != 0 || listResp.DeviceCount != 1 || listResp.CurrentTokenID != aliceDev1 || !listResp.Devices[0].IsCurrent {
+		t.Fatalf("unexpected devices payload: %+v", listResp)
+	}
+
+	// Owner sets all 7 carpool settings explicitly
+	rSet := doJSONReq(srv, http.MethodPut, "/api/admin/settings", map[string]any{
+		"name":                     "初始车队",
+		"plan_name":                "Pro Team",
+		"max_seats":                6,
+		"bound_accounts":           "team@gmail.com",
+		"strict_account_match":     false,
+		"allow_member_self_enroll": true,
+		"max_member_devices":       2,
+	}, ownerCookie, "")
+	if rSet.Code != http.StatusOK {
+		t.Fatalf("PUT settings failed: %d body=%s", rSet.Code, rSet.Body.String())
+	}
+
+	// Stale AuthContext omitting other fields must preserve ALL 7 omitted fields in DB
+	staleCP := *boot.DefaultCarpool
+	staleCP.Name = "过期名字"
+	staleCP.PlanName = "过期套餐"
+	staleCP.MaxSeats = 99
+	staleCP.BoundAccounts = "stale@gmail.com"
+	staleCP.StrictAccountMatch = true
+	staleCP.AllowMemberSelfEnroll = false
+	staleCP.MaxMemberDevices = 9
+	staleAuth := &AuthContext{Role: storage.SessionTypeOwner, IsOwner: true, CarpoolID: staleCP.ID, Carpool: &staleCP}
+	staleReq := httptest.NewRequest(http.MethodPut, "http://scout.local/api/admin/settings", bytes.NewBufferString(`{"name":"并发保留车队"}`))
+	staleReq.Header.Set("Content-Type", "application/json")
+	staleRec := httptest.NewRecorder()
+	srv.handleAdminUpdateSettings(staleRec, staleReq, staleAuth)
+	if staleRec.Code != http.StatusOK {
+		t.Fatalf("stale settings update failed: %d body=%s", staleRec.Code, staleRec.Body.String())
+	}
+	cpNow, _ := store.GetCarpoolByID(boot.DefaultCarpool.ID)
+	if cpNow.Name != "并发保留车队" || cpNow.PlanName != "Pro Team" || cpNow.MaxSeats != 6 ||
+		cpNow.BoundAccounts != "team@gmail.com" || cpNow.StrictAccountMatch ||
+		!cpNow.AllowMemberSelfEnroll || cpNow.MaxMemberDevices != 2 {
+		t.Fatalf("expected all omitted settings preserved, got %+v", cpNow)
+	}
+	staleReq2 := httptest.NewRequest(http.MethodPut, "http://scout.local/api/admin/settings", bytes.NewBufferString(`{"max_member_devices":2}`))
+	staleReq2.Header.Set("Content-Type", "application/json")
+	staleRec2 := httptest.NewRecorder()
+	srv.handleAdminUpdateSettings(staleRec2, staleReq2, staleAuth)
+	if staleRec2.Code != http.StatusOK {
+		t.Fatalf("stale settings update #2 failed: %d body=%s", staleRec2.Code, staleRec2.Body.String())
+	}
+	cpNow, _ = store.GetCarpoolByID(boot.DefaultCarpool.ID)
+	if cpNow.Name != "并发保留车队" || cpNow.PlanName != "Pro Team" || cpNow.MaxSeats != 6 ||
+		cpNow.BoundAccounts != "team@gmail.com" || cpNow.StrictAccountMatch ||
+		!cpNow.AllowMemberSelfEnroll || cpNow.MaxMemberDevices != 2 {
+		t.Fatalf("expected name and all omitted settings preserved on #2, got %+v", cpNow)
+	}
+
+	// Issue self-enroll grant & bind Alice's 2nd device
+	rGrant := doJSONReq(srv, http.MethodPost, "/api/member/enroll-grant", nil, nil, aliceTok1)
+	if rGrant.Code != http.StatusCreated {
+		t.Fatalf("POST /api/member/enroll-grant expected 201, got %d body=%s", rGrant.Code, rGrant.Body.String())
+	}
+	var grantResp struct {
+		EnrollToken   string `json:"enroll_token"`
+		TTLSeconds    int    `json:"ttl_seconds"`
+		AtDeviceLimit bool   `json:"at_device_limit"`
+	}
+	if err := json.Unmarshal(rGrant.Body.Bytes(), &grantResp); err != nil {
+		t.Fatalf("decode grant: %v", err)
+	}
+	if !strings.HasPrefix(grantResp.EnrollToken, "agys_enr_") || grantResp.TTLSeconds != 900 || grantResp.AtDeviceLimit {
+		t.Fatalf("unexpected grant response: %+v", grantResp)
+	}
+	rJoin2 := doJSONReq(srv, http.MethodPost, "/api/carpool/join", map[string]any{
+		"code": boot.DefaultCarpoolCode, "email": "alice@gmail.com", "name": "Alice", "device_id": "device-alice-002", "client_type": "magpie", "enroll_token": grantResp.EnrollToken,
+	}, nil, "")
+	if rJoin2.Code != http.StatusOK {
+		t.Fatalf("2nd device join failed: %d body=%s", rJoin2.Code, rJoin2.Body.String())
+	}
+	var j2 struct {
+		DeviceToken string `json:"device_token"`
+		TokenID     int64  `json:"token_id"`
+	}
+	_ = json.Unmarshal(rJoin2.Body.Bytes(), &j2)
+
+	// Cannot delete current device (400), cannot delete Bob's or Carol's device (404)
+	if r := doJSONReq(srv, http.MethodDelete, "/api/member/devices/"+strconv.FormatInt(aliceDev1, 10), nil, nil, aliceTok1); r.Code != http.StatusBadRequest {
+		t.Fatalf("self-delete current device expected 400, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodDelete, "/api/member/devices/"+strconv.FormatInt(bobDev1, 10), nil, nil, aliceTok1); r.Code != http.StatusNotFound {
+		t.Fatalf("cross-member delete expected 404, got %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodDelete, "/api/member/devices/"+strconv.FormatInt(carolDev1, 10), nil, nil, aliceTok1); r.Code != http.StatusNotFound {
+		t.Fatalf("cross-carpool delete expected 404, got %d", r.Code)
+	}
+
+	// Device cap (2/2) rejects 3rd device with 403 while keeping enroll token reusable after revoking dev-2
+	rGrantCap := doJSONReq(srv, http.MethodPost, "/api/member/enroll-grant", nil, nil, aliceTok1)
+	if rGrantCap.Code != http.StatusCreated {
+		t.Fatalf("2nd self grant expected 201, got %d", rGrantCap.Code)
+	}
+	var grantCap struct {
+		EnrollToken   string `json:"enroll_token"`
+		AtDeviceLimit bool   `json:"at_device_limit"`
+	}
+	_ = json.Unmarshal(rGrantCap.Body.Bytes(), &grantCap)
+	if !grantCap.AtDeviceLimit {
+		t.Fatalf("expected at_device_limit=true at 2/2")
+	}
+	if r := doJSONReq(srv, http.MethodPost, "/api/carpool/join", map[string]any{
+		"code": boot.DefaultCarpoolCode, "email": "alice@gmail.com", "name": "Alice", "device_id": "device-alice-003", "client_type": "go", "enroll_token": grantCap.EnrollToken,
+	}, nil, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("3rd device at cap expected 403, got %d body=%s", r.Code, r.Body.String())
+	}
+
+	// Revoke dev-2 -> dev-2 token immediately gets 401; grantCap can now bind dev-3
+	if r := doJSONReq(srv, http.MethodDelete, "/api/member/devices/"+strconv.FormatInt(j2.TokenID, 10), nil, nil, aliceTok1); r.Code != http.StatusOK {
+		t.Fatalf("revoke dev-2 expected 200, got %d body=%s", r.Code, r.Body.String())
+	}
+	if r := doJSONReq(srv, http.MethodGet, "/api/member/devices", nil, nil, j2.DeviceToken); r.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked dev-2 token expected 401, got %d", r.Code)
+	}
+	// Direct handler revalidation: revoked currentTokenID must return 401 even if caller had an earlier auth lookup.
+	aliceMember, _, err := store.GetMemberByDeviceTokenAt(aliceTok1, now)
+	if err != nil || aliceMember == nil {
+		t.Fatalf("GetMemberByDeviceTokenAt aliceTok1 failed: m=%+v err=%v", aliceMember, err)
+	}
+	revRec := httptest.NewRecorder()
+	revReq := httptest.NewRequest(http.MethodPost, "http://scout.local/api/member/enroll-grant", nil)
+	revReq.Header.Set("Authorization", "Bearer "+j2.DeviceToken)
+	srv.handleMemberCreateEnrollGrant(revRec, revReq, aliceMember, cpNow, j2.TokenID)
+	if revRec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked currentTokenID in handleMemberCreateEnrollGrant expected 401, got %d body=%s", revRec.Code, revRec.Body.String())
+	}
+	// Same-device in-place rotation replaces token_hash on aliceDev1; presenting the old bearer with aliceDev1 must return 401.
+	rRot := doJSONReq(srv, http.MethodPost, "/api/carpool/join", map[string]any{
+		"code": boot.DefaultCarpoolCode, "email": "alice@gmail.com", "name": "Alice", "device_id": "device-alice-001", "client_type": "orca",
+	}, nil, aliceTok1)
+	if rRot.Code != http.StatusOK {
+		t.Fatalf("rotate alice dev-1 expected 200, got %d body=%s", rRot.Code, rRot.Body.String())
+	}
+	var rotated struct {
+		DeviceToken string `json:"device_token"`
+		TokenID     int64  `json:"token_id"`
+	}
+	if err := json.Unmarshal(rRot.Body.Bytes(), &rotated); err != nil {
+		t.Fatalf("decode rotated dev-1: %v", err)
+	}
+	if rotated.TokenID != aliceDev1 || rotated.DeviceToken == aliceTok1 {
+		t.Fatalf("expected same-device rotation on token_id=%d with new token, got %+v", aliceDev1, rotated)
+	}
+	staleRotRec := httptest.NewRecorder()
+	staleRotReq := httptest.NewRequest(http.MethodPost, "http://scout.local/api/member/enroll-grant", nil)
+	staleRotReq.Header.Set("Authorization", "Bearer "+aliceTok1)
+	srv.handleMemberCreateEnrollGrant(staleRotRec, staleRotReq, aliceMember, cpNow, aliceDev1)
+	if staleRotRec.Code != http.StatusUnauthorized {
+		t.Fatalf("old bearer after same-device rotation expected 401, got %d body=%s", staleRotRec.Code, staleRotRec.Body.String())
+	}
+	aliceTok1 = rotated.DeviceToken
+	if r := doJSONReq(srv, http.MethodPost, "/api/carpool/join", map[string]any{
+		"code": boot.DefaultCarpoolCode, "email": "alice@gmail.com", "name": "Alice", "device_id": "device-alice-003", "client_type": "go", "enroll_token": grantCap.EnrollToken,
+	}, nil, ""); r.Code != http.StatusOK {
+		t.Fatalf("expected unconsumed grantCap to bind dev-3 after revoking dev-2, got %d body=%s", r.Code, r.Body.String())
+	}
+
+	// Rate limit 5/hour -> 6th returns 429 with Retry-After
+	for i := 3; i <= 5; i++ {
+		if r := doJSONReq(srv, http.MethodPost, "/api/member/enroll-grant", nil, nil, aliceTok1); r.Code != http.StatusCreated {
+			t.Fatalf("grant #%d expected 201, got %d body=%s", i, r.Code, r.Body.String())
+		}
+	}
+	rRL := doJSONReq(srv, http.MethodPost, "/api/member/enroll-grant", nil, nil, aliceTok1)
+	if rRL.Code != http.StatusTooManyRequests || strings.TrimSpace(rRL.Header().Get("Retry-After")) == "" {
+		t.Fatalf("6th grant expected 429 with Retry-After, got %d retry=%q", rRL.Code, rRL.Header().Get("Retry-After"))
+	}
+
+	// Owner disables allow_member_self_enroll -> 403
+	now = now.Add(61 * time.Minute)
+	if r := doJSONReq(srv, http.MethodPut, "/api/admin/settings", map[string]any{
+		"name":                     cpNow.Name,
+		"max_seats":                cpNow.MaxSeats,
+		"allow_member_self_enroll": false,
+	}, ownerCookie, ""); r.Code != http.StatusOK {
+		t.Fatalf("disable self-enroll failed: %d", r.Code)
+	}
+	if r := doJSONReq(srv, http.MethodPost, "/api/member/enroll-grant", nil, nil, aliceTok1); r.Code != http.StatusForbidden {
+		t.Fatalf("disabled self-enroll expected 403, got %d", r.Code)
+	}
+}

@@ -46,6 +46,8 @@ import {
   type DashboardWindow,
   type DisplayMode,
   type MemberCard,
+  type MemberDevicesStatus,
+  type MemberEnrollGrant,
   type MemberPoolQuota,
   type MemberTelegramBindToken,
   type MemberTelegramStatus,
@@ -95,7 +97,11 @@ const uiState = {
   tgStatus: null as MemberTelegramStatus | null,
   tgBindToken: null as MemberTelegramBindToken | null,
   tgBusy: false,
-  tgOpGen: 0
+  tgOpGen: 0,
+  devStatus: null as MemberDevicesStatus | null,
+  devEnrollGrant: null as MemberEnrollGrant | null,
+  devBusy: false,
+  devOpGen: 0
 }
 
 const TG_DEEP_LINK_RE = /^https:\/\/t\.me\/[A-Za-z0-9_]{3,64}\?start=bind_[A-Za-z0-9_-]{8,64}$/
@@ -186,11 +192,95 @@ export function computeConnectionIdentityKey(snap: WorkerStatusSnapshot): string
   return `${snap.settings.serverUrl}|${snap.connection.serverUrl}|${snap.connection.status}|${snap.connection.carpoolName}|${snap.connection.memberEmail}|${snap.connection.tokenPrefix}`
 }
 
+export function renderMemberDevicesCard(
+  devStatus: MemberDevicesStatus | null,
+  devEnrollGrant: MemberEnrollGrant | null,
+  devBusy: boolean
+): string {
+  const devices = Array.isArray(devStatus?.devices) ? devStatus!.devices : []
+  const count = devStatus ? Number(devStatus.device_count ?? devices.length) : 0
+  const maxDev = devStatus ? Number(devStatus.max_member_devices ?? 0) : 0
+  const badgeText = !devStatus
+    ? '未加载'
+    : maxDev > 0
+      ? `${count} / ${maxDev} 台`
+      : `${count} 台`
+  const badgeTone =
+    !devStatus ? 'tone-muted' : maxDev > 0 && count >= maxDev ? 'tone-warn' : 'tone-ok'
+  const selfEnrollAllowed = devStatus ? Boolean(devStatus.allow_member_self_enroll) : true
+  const rowsHtml = devices
+    .map((d) => {
+      const osPart = d.agent_os ? ` · ${d.agent_os}` : ''
+      const lastPart = d.last_used_at ? formatRelativeTime(d.last_used_at) : ''
+      return `<div class="aq-dev-row">
+        <div class="aq-dev-meta">
+          <div class="aq-dev-title">
+            <span>${esc(d.client_type || 'client')}${esc(osPart)}</span>
+            ${d.is_current ? '<span class="aq-mini-pill tone-ok">当前设备</span>' : ''}
+          </div>
+          <div class="aq-field-hint aq-num">${esc(d.token_prefix || `#${d.id}`)}${lastPart ? ` · ${esc(lastPart)}` : ''}</div>
+        </div>
+        ${
+          d.is_current
+            ? ''
+            : `<button type="button" class="aq-btn-ghost aq-btn-xs tone-danger" data-action="dev-revoke" data-token-id="${esc(d.id)}" data-focus-key="dev:revoke:${esc(d.id)}" ${devBusy ? 'disabled' : ''}>解绑</button>`
+        }
+      </div>`
+    })
+    .join('')
+
+  return `
+    <div class="aq-tg-card aq-dev-card">
+      <div class="aq-tg-head">
+        <span class="aq-tg-title">我的设备与新设备授权码</span>
+        <span class="aq-mini-pill ${badgeTone} aq-num">${esc(badgeText)}</span>
+      </div>
+      <div class="aq-tg-actions">
+        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="dev-create-grant" data-focus-key="dev:create-grant" ${devBusy || !selfEnrollAllowed ? 'disabled' : ''}>生成 15 分钟授权码</button>
+        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="dev-refresh" data-focus-key="dev:refresh" ${devBusy ? 'disabled' : ''}>刷新设备</button>
+      </div>
+      ${
+        !selfEnrollAllowed
+          ? '<div class="aq-field-hint">站长已关闭成员自助签发授权码，请联系管理员获取。</div>'
+          : ''
+      }
+      ${
+        devEnrollGrant
+          ? `<div class="aq-tg-token-box">
+              <div class="aq-field-hint">一次性授权码（15 分钟有效，仅内存展示）：</div>
+              <code class="aq-tg-cmd">${esc(devEnrollGrant.enroll_token)}</code>
+              ${
+                devEnrollGrant.at_device_limit
+                  ? '<div class="aq-field-hint aq-dev-warn">已达单成员设备上限，请先解绑一台旧设备后再使用此授权码。</div>'
+                  : ''
+              }
+              <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="dev-copy-grant" data-focus-key="dev:copy-grant">复制授权码</button>
+            </div>`
+          : ''
+      }
+      ${
+        devices.length > 0
+          ? `<div class="aq-dev-list">${rowsHtml}</div>`
+          : devStatus
+            ? '<div class="aq-field-hint">暂无其他已绑定设备。</div>'
+            : ''
+      }
+    </div>
+  `
+}
+
 export function resetTelegramPanelState(): void {
   uiState.tgOpGen += 1
   uiState.tgBindToken = null
   uiState.tgStatus = null
   uiState.tgBusy = false
+}
+
+export function resetDevicesPanelState(): void {
+  uiState.devOpGen += 1
+  uiState.devEnrollGrant = null
+  uiState.devStatus = null
+  uiState.devBusy = false
 }
 
 export function applySnapshot(next: WorkerStatusSnapshot): void {
@@ -203,6 +293,7 @@ export function applySnapshot(next: WorkerStatusSnapshot): void {
     next.connection.status === 'unconfigured'
   if (identityReset) {
     resetTelegramPanelState()
+    resetDevicesPanelState()
   }
   lastConnectionIdentityKey = connKey
   uiState.snapshot = next
@@ -755,6 +846,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
           纯只读扫描本地日志：仅上传脱敏 Token 计数，绝不读取或上传对话正文、思维链、代码路径或非绑定账号信息。
         </div>
         ${conn.status !== 'unconfigured' ? renderMemberTelegramCard(uiState.tgStatus, uiState.tgBindToken, uiState.tgBusy) : ''}
+        ${conn.status !== 'unconfigured' ? renderMemberDevicesCard(uiState.devStatus, uiState.devEnrollGrant, uiState.devBusy) : ''}
       </form>
     </section>
   `
@@ -1754,6 +1846,7 @@ function bindEvents(signal: AbortSignal): void {
         uiState.configTouchedByUser = true
         if (uiState.configOpen && uiState.snapshot?.connection.status === 'connected') {
           void handleLoadTgStatus()
+          void handleLoadMemberDevices()
         }
         render()
         return
@@ -1768,6 +1861,31 @@ function bindEvents(signal: AbortSignal): void {
       }
       if (action === 'tg-unbind') {
         void handleUnbindTg()
+        return
+      }
+      if (action === 'dev-refresh') {
+        void handleLoadMemberDevices()
+        return
+      }
+      if (action === 'dev-create-grant') {
+        void handleCreateMemberEnrollGrant()
+        return
+      }
+      if (action === 'dev-copy-grant') {
+        const tok = uiState.devEnrollGrant?.enroll_token || ''
+        if (tok && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(tok).then(
+            () => showNotice('已复制一次性授权码', 'ok'),
+            () => showNotice('复制失败，请手动复制授权码', 'err')
+          )
+        }
+        return
+      }
+      if (action === 'dev-revoke') {
+        const rawId = Number(target.dataset.tokenId || 0)
+        if (Number.isSafeInteger(rawId) && rawId > 0) {
+          void handleRevokeMemberDevice(rawId)
+        }
         return
       }
       if (action === 'toggle-paused') {
@@ -1952,6 +2070,76 @@ export function getTelegramPanelDebugState() {
     tgBindToken: uiState.tgBindToken,
     tgBusy: uiState.tgBusy,
     tgOpGen: uiState.tgOpGen
+  }
+}
+
+export async function handleLoadMemberDevices(): Promise<void> {
+  if (uiState.devBusy) return
+  const gen = uiState.devOpGen
+  uiState.devBusy = true
+  render()
+  try {
+    const res = (await window.orca.plugin.request('quota.listMemberDevices')) as unknown as MemberDevicesStatus
+    if (gen !== uiState.devOpGen) return
+    uiState.devStatus = res
+  } catch (err) {
+    if (gen !== uiState.devOpGen) return
+    showNotice(err instanceof Error ? err.message : '读取设备列表失败', 'err')
+  } finally {
+    if (gen !== uiState.devOpGen) return
+    uiState.devBusy = false
+    render()
+  }
+}
+
+export async function handleCreateMemberEnrollGrant(): Promise<void> {
+  if (uiState.devBusy) return
+  const gen = uiState.devOpGen
+  uiState.devBusy = true
+  render()
+  try {
+    const res = (await window.orca.plugin.request('quota.createMemberEnrollGrant')) as unknown as MemberEnrollGrant
+    if (gen !== uiState.devOpGen) return
+    uiState.devEnrollGrant = res
+    showNotice('已生成 15 分钟一次性授权码', 'ok')
+  } catch (err) {
+    if (gen !== uiState.devOpGen) return
+    showNotice(err instanceof Error ? err.message : '生成授权码失败', 'err')
+  } finally {
+    if (gen !== uiState.devOpGen) return
+    uiState.devBusy = false
+    render()
+  }
+}
+
+export async function handleRevokeMemberDevice(tokenId: number): Promise<void> {
+  if (uiState.devBusy) return
+  const gen = uiState.devOpGen
+  uiState.devBusy = true
+  render()
+  try {
+    await window.orca.plugin.request('quota.revokeMemberDevice', { tokenId })
+    if (gen !== uiState.devOpGen) return
+    const next = (await window.orca.plugin.request('quota.listMemberDevices')) as unknown as MemberDevicesStatus
+    if (gen !== uiState.devOpGen) return
+    uiState.devStatus = next
+    showNotice('已解绑该设备并立即吊销凭据', 'ok')
+  } catch (err) {
+    if (gen !== uiState.devOpGen) return
+    showNotice(err instanceof Error ? err.message : '解绑设备失败', 'err')
+  } finally {
+    if (gen !== uiState.devOpGen) return
+    uiState.devBusy = false
+    render()
+  }
+}
+
+export function getDevicesPanelDebugState() {
+  return {
+    devStatus: uiState.devStatus,
+    devEnrollGrant: uiState.devEnrollGrant,
+    devBusy: uiState.devBusy,
+    devOpGen: uiState.devOpGen
   }
 }
 

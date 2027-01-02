@@ -3054,3 +3054,110 @@ test('Orca 成员卡片进度条使用 subgrid 自适应右列与防遮挡兜底
   assert.match(PANEL_CSS, /\.aq-mc-hrow-val\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*1;/s)
   assert.match(PANEL_CSS, /\.aq-bar-track\s*\{[^}]*min-width:\s*0;/s)
 })
+
+test('Orca 我的设备卡片渲染、上限提示及 URL 变更清空授权码与丢弃过期响应', async () => {
+  const {
+    renderMemberDevicesCard,
+    applySnapshot,
+    handleLoadMemberDevices,
+    handleCreateMemberEnrollGrant,
+    getDevicesPanelDebugState
+  } = await import('./panel.ts')
+
+  const disabledHtml = renderMemberDevicesCard(
+    {
+      ok: true,
+      allow_member_self_enroll: false,
+      max_member_devices: 2,
+      device_count: 2,
+      current_token_id: 1,
+      devices: [
+        { id: 1, member_id: 1, carpool_id: 1, token_prefix: 'agys_1', client_type: 'orca', label: '', device_id: 'd1', account_match: 'matched', last_usage_at: '', agent_os: 'darwin/arm64', agent_version: '0.1.36', created_at: '', last_used_at: '', is_current: true },
+        { id: 2, member_id: 1, carpool_id: 1, token_prefix: 'agys_2', client_type: 'magpie', label: '', device_id: 'd2', account_match: 'unknown', last_usage_at: '', agent_os: 'windows/amd64', agent_version: '0.1.36', created_at: '', last_used_at: '', is_current: false }
+      ]
+    },
+    {
+      ok: true,
+      enroll_token: 'agys_enr_panel_1234',
+      expires_at: '2027-01-02T11:00:00Z',
+      ttl_seconds: 900,
+      device_count: 2,
+      max_member_devices: 2,
+      at_device_limit: true
+    },
+    false
+  )
+  assert.ok(disabledHtml.includes('2 / 2 台'))
+  assert.ok(disabledHtml.includes('站长已关闭成员自助签发授权码'))
+  assert.ok(disabledHtml.includes('agys_enr_panel_1234'))
+  assert.ok(disabledHtml.includes('已达单成员设备上限'))
+  assert.ok(disabledHtml.includes('当前设备'))
+  assert.ok(disabledHtml.includes('data-action="dev-revoke" data-token-id="2"'))
+  assert.ok(!disabledHtml.includes('data-token-id="1"'))
+
+  const makeSnap = (serverUrl: string): WorkerStatusSnapshot => ({
+    settings: { ...DEFAULT_SETTINGS, serverUrl },
+    connection: {
+      status: 'connected',
+      error: '',
+      serverUrl,
+      carpoolName: 'TestPool',
+      memberName: 'Alice',
+      memberEmail: 'alice@gmail.com',
+      memberRole: 'member',
+      tokenPrefix: 'agys_1',
+      strictAccountMatch: true,
+      paused: false,
+      lastScanAt: '',
+      lastSyncAt: '',
+      lastDashboardAt: ''
+    },
+    detectedAccount: { masked: 'a***@gmail.com', source: 'cli', matchStatus: 'matched' },
+    stats: { filesDiscovered: 0, pendingUsage: 0, syncedUsageTotal: 0, filteredCount: 0 },
+    dashboard: null,
+    dashboardWindow: '7d',
+    dashboardPool: 'all',
+    displayMode: 'remaining',
+    cardDensity: 'detail',
+    dashboardError: ''
+  })
+
+  let resolveStaleGrant: ((v: unknown) => void) | null = null
+  const origWindow = (globalThis as { window?: unknown }).window
+  ;(globalThis as { window?: unknown }).window = {
+    orca: {
+      plugin: {
+        request: async (method: string) => {
+          if (method === 'quota.listMemberDevices') {
+            return { ok: true, allow_member_self_enroll: true, max_member_devices: 0, device_count: 1, current_token_id: 1, devices: [] }
+          }
+          if (method === 'quota.createMemberEnrollGrant') {
+            return new Promise((resolve) => {
+              resolveStaleGrant = resolve
+            })
+          }
+          return {}
+        }
+      }
+    }
+  }
+  try {
+    applySnapshot(makeSnap('https://dev-1.example.com'))
+    await handleLoadMemberDevices()
+    assert.equal(getDevicesPanelDebugState().devStatus?.device_count, 1)
+
+    const pGrant = handleCreateMemberEnrollGrant()
+    applySnapshot(makeSnap('https://dev-2.example.com'))
+    assert.equal(getDevicesPanelDebugState().devStatus, null)
+    assert.equal(getDevicesPanelDebugState().devEnrollGrant, null)
+
+    if (resolveStaleGrant) {
+      resolveStaleGrant({ ok: true, enroll_token: 'agys_enr_STALE', expires_at: '', ttl_seconds: 900, device_count: 1, max_member_devices: 0, at_device_limit: false })
+    }
+    await pGrant
+    assert.equal(getDevicesPanelDebugState().devEnrollGrant, null)
+    assert.equal(getDevicesPanelDebugState().devBusy, false)
+  } finally {
+    ;(globalThis as { window?: unknown }).window = origWindow
+  }
+})

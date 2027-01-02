@@ -93,7 +93,8 @@ func (s *Server) handleCarpoolJoin(w http.ResponseWriter, r *http.Request) {
 			s.limiter.RecordFailure(rlKey, s.nowFunc())
 			writeError(w, http.StatusUnauthorized, "拼车码无效")
 		case errors.Is(err, storage.ErrCarpoolLocked), errors.Is(err, storage.ErrCarpoolFull),
-			errors.Is(err, storage.ErrEnrollmentProofRequired), errors.Is(err, storage.ErrInvalidEnrollGrant):
+			errors.Is(err, storage.ErrEnrollmentProofRequired), errors.Is(err, storage.ErrInvalidEnrollGrant),
+			errors.Is(err, storage.ErrMemberDeviceLimitReached):
 			writeError(w, http.StatusForbidden, err.Error())
 		case errors.Is(err, storage.ErrInvalidEmail):
 			writeError(w, http.StatusBadRequest, err.Error())

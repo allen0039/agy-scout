@@ -717,6 +717,37 @@ class QuotaApiClient {
     });
     return sanitizeForJsonRpc(parseJsonOrError(resp, 'Unbind Telegram failed'));
   }
+
+  async listMemberDevices(serverUrl, token) {
+    const resp = await this.transport({
+      method: 'GET',
+      url: `${serverUrl}/api/member/devices`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    return sanitizeForJsonRpc(parseJsonOrError(resp, 'Fetch member devices failed'));
+  }
+
+  async createMemberEnrollGrant(serverUrl, token) {
+    const resp = await this.transport({
+      method: 'POST',
+      url: `${serverUrl}/api/member/enroll-grant`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    return sanitizeForJsonRpc(parseJsonOrError(resp, 'Create enroll grant failed'));
+  }
+
+  async revokeMemberDevice(serverUrl, token, tokenId) {
+    const id = Number(tokenId);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new ApiError(400, 'Invalid device ID');
+    }
+    const resp = await this.transport({
+      method: 'DELETE',
+      url: `${serverUrl}/api/member/devices/${id}`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    return sanitizeForJsonRpc(parseJsonOrError(resp, 'Revoke member device failed'));
+  }
 }
 
 module.exports = {

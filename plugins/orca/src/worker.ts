@@ -1463,6 +1463,44 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       })
     )
 
+    disposables.push(
+      orca.panels.handle('quota.listMemberDevices', async () => {
+        if (!auth.serverUrl || !auth.deviceToken) {
+          throw new Error('请先连接车队后再查看设备列表')
+        }
+        const res = await apiClient.listMemberDevices(auth.serverUrl, auth.deviceToken)
+        return sanitizeForJsonRpc(res) as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.createMemberEnrollGrant', async () => {
+        if (!auth.serverUrl || !auth.deviceToken) {
+          throw new Error('请先连接车队后再生成授权码')
+        }
+        const res = await apiClient.createMemberEnrollGrant(auth.serverUrl, auth.deviceToken)
+        return sanitizeForJsonRpc(res) as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.revokeMemberDevice', async (input) => {
+        if (!auth.serverUrl || !auth.deviceToken) {
+          throw new Error('请先连接车队后再解绑设备')
+        }
+        const obj =
+          input && typeof input === 'object' && !Array.isArray(input)
+            ? (input as Record<string, unknown>)
+            : {}
+        const rawId = Number(obj.tokenId ?? obj.token_id)
+        if (!Number.isSafeInteger(rawId) || rawId <= 0) {
+          throw new Error('无效的设备 ID')
+        }
+        const res = await apiClient.revokeMemberDevice(auth.serverUrl, auth.deviceToken, rawId)
+        return sanitizeForJsonRpc(res) as unknown as JsonValue
+      })
+    )
+
     // 注册命令
     disposables.push(
       orca.commands.register('agy-scout.syncNow', async () => {

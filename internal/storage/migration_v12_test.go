@@ -82,8 +82,8 @@ PRAGMA user_version = 11;
 	}
 
 	var ver int
-	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 12 {
-		t.Fatalf("expected user_version=12 after v11->v12 migration, got %d err=%v", ver, err)
+	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 13 {
+		t.Fatalf("expected user_version=13 after v11->v13 migration, got %d err=%v", ver, err)
 	}
 
 	var idxCount int
@@ -131,8 +131,8 @@ PRAGMA user_version = 11;
 	defer st2.Close()
 
 	var ver2 int
-	if err := st2.db.QueryRow(`PRAGMA user_version`).Scan(&ver2); err != nil || ver2 != 12 {
-		t.Fatalf("expected user_version=12 after reopen, got %d err=%v", ver2, err)
+	if err := st2.db.QueryRow(`PRAGMA user_version`).Scan(&ver2); err != nil || ver2 != 13 {
+		t.Fatalf("expected user_version=13 after reopen, got %d err=%v", ver2, err)
 	}
 }
 

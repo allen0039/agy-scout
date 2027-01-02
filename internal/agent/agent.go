@@ -1568,6 +1568,112 @@ func (a *Agent) postIngestContext(
 	}, nil
 }
 
+// SelfEnrollGrantInfo 描述成员自助签发的一次性授权码响应。
+type SelfEnrollGrantInfo struct {
+	EnrollToken      string `json:"enroll_token"`
+	ExpiresAt        string `json:"expires_at"`
+	TTLSeconds       int    `json:"ttl_seconds"`
+	DeviceCount      int    `json:"device_count"`
+	MaxMemberDevices int    `json:"max_member_devices"`
+	AtDeviceLimit    bool   `json:"at_device_limit"`
+}
+
+// MemberDeviceInfo 描述成员名下单台设备的公开状态。
+type MemberDeviceInfo struct {
+	ID           int64  `json:"id"`
+	TokenPrefix  string `json:"token_prefix"`
+	ClientType   string `json:"client_type"`
+	Label        string `json:"label"`
+	DeviceID     string `json:"device_id"`
+	AccountMatch string `json:"account_match"`
+	AgentOS      string `json:"agent_os"`
+	AgentVersion string `json:"agent_version"`
+	CreatedAt    string `json:"created_at"`
+	LastUsedAt   string `json:"last_used_at"`
+	LastUsageAt  string `json:"last_usage_at"`
+	IsCurrent    bool   `json:"is_current"`
+}
+
+// MemberDevicesInfo 描述成员自助查询到的设备列表与策略状态。
+type MemberDevicesInfo struct {
+	AllowMemberSelfEnroll bool               `json:"allow_member_self_enroll"`
+	MaxMemberDevices      int                `json:"max_member_devices"`
+	DeviceCount           int                `json:"device_count"`
+	CurrentTokenID        int64              `json:"current_token_id"`
+	Devices               []MemberDeviceInfo `json:"devices"`
+}
+
+func doMemberJSONRequest(ctx context.Context, client *http.Client, method, serverURL, apiPath, deviceToken string, out any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	normURL := config.NormalizeServerURL(serverURL)
+	tok := strings.TrimSpace(deviceToken)
+	if normURL == "" {
+		return errors.New("缺少服务端地址")
+	}
+	if tok == "" {
+		return errors.New("缺少有效设备 Token，请先运行 agy-scout agent 完成上车")
+	}
+	req, err := http.NewRequestWithContext(ctx, method, normURL+apiPath, nil)
+	if err != nil {
+		return fmt.Errorf("构造请求失败: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("连接远端服务端失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &errObj)
+		if strings.TrimSpace(errObj.Error) != "" {
+			return &httpStatusError{StatusCode: resp.StatusCode, Message: errObj.Error}
+		}
+		return &httpStatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("服务端返回状态码 %d", resp.StatusCode)}
+	}
+	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("解析服务端响应失败: %w", err)
+		}
+	}
+	return nil
+}
+
+// CreateSelfEnrollGrantContext 凭当前设备 Bearer Token 自助签发 15 分钟一次性授权码。
+func CreateSelfEnrollGrantContext(ctx context.Context, serverURL, deviceToken string) (*SelfEnrollGrantInfo, error) {
+	var info SelfEnrollGrantInfo
+	if err := doMemberJSONRequest(ctx, nil, http.MethodPost, serverURL, "/api/member/enroll-grant", deviceToken, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// ListMemberDevicesContext 凭当前设备 Bearer Token 查询本人已绑定设备列表。
+func ListMemberDevicesContext(ctx context.Context, serverURL, deviceToken string) (*MemberDevicesInfo, error) {
+	var info MemberDevicesInfo
+	if err := doMemberJSONRequest(ctx, nil, http.MethodGet, serverURL, "/api/member/devices", deviceToken, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// RevokeMemberDeviceContext 凭当前设备 Bearer Token 解绑本人名下其他旧设备。
+func RevokeMemberDeviceContext(ctx context.Context, serverURL, deviceToken string, tokenID int64) error {
+	if tokenID <= 0 {
+		return errors.New("无效的设备 ID")
+	}
+	return doMemberJSONRequest(ctx, nil, http.MethodDelete, serverURL, fmt.Sprintf("/api/member/devices/%d", tokenID), deviceToken, nil)
+}
+
 func stringSlicesEqual(a, b []string) bool {
 	if len(a) != len(b) {
 		return false

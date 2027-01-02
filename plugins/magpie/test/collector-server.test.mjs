@@ -3094,3 +3094,374 @@ test('Magpie 与 Web 成员卡片进度条使用 subgrid 自适应右列与防�
   assert.match(webCss, /\.mbar-val\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*1;/s);
   assert.match(webCss, /\.mbar-track\s*\{[^}]*min-width:\s*0;/s);
 });
+
+test('Magpie 本地成员设备与自助授权码代理路由、鉴权与页面元素', async () => {
+  const { createRequestHandler } = await import('../src/http-server.mjs');
+  const revokedIds = [];
+  const fakeCollector = {
+    listMemberDevices: async () => ({
+      ok: true,
+      allow_member_self_enroll: true,
+      max_member_devices: 3,
+      device_count: 2,
+      current_token_id: 11,
+      devices: [
+        { id: 11, client_type: 'magpie', token_prefix: 'agys_11', agent_os: 'darwin/arm64', is_current: true },
+        { id: 22, client_type: 'orca', token_prefix: 'agys_22', agent_os: 'windows/amd64', is_current: false },
+      ],
+    }),
+    createMemberEnrollGrant: async () => ({
+      ok: true,
+      enroll_token: 'agys_enr_mock_token_1234',
+      expires_at: '2027-01-02T11:00:00Z',
+      ttl_seconds: 900,
+      device_count: 2,
+      max_member_devices: 3,
+      at_device_limit: false,
+    }),
+    revokeMemberDevice: async (id) => {
+      revokedIds.push(id);
+      return { ok: true, deleted_token_id: id };
+    },
+  };
+  const authToken = 'test-dev-local-token';
+  const server = http.createServer(
+    createRequestHandler(fakeCollector, {
+      authToken,
+      getPort: () => server.address().port,
+    }),
+  );
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const rUnauth = await fetch(`${baseUrl}/api/devices`);
+    assert.equal(rUnauth.status, 403);
+    assert.equal((await rUnauth.json()).code, 'invalid_token');
+
+    const hdr = { 'x-agy-scout-token': authToken, 'Content-Type': 'application/json' };
+    const rList = await fetch(`${baseUrl}/api/devices`, { headers: hdr });
+    assert.equal(rList.status, 200);
+    const listData = await rList.json();
+    assert.equal(listData.device_count, 2);
+    assert.equal(listData.max_member_devices, 3);
+
+    const rGrant = await fetch(`${baseUrl}/api/devices/enroll-grant`, { method: 'POST', headers: hdr, body: '{}' });
+    assert.equal(rGrant.status, 200);
+    assert.equal((await rGrant.json()).enroll_token, 'agys_enr_mock_token_1234');
+
+    const rBad = await fetch(`${baseUrl}/api/devices/0`, { method: 'DELETE', headers: hdr });
+    assert.equal(rBad.status, 400);
+
+    const rBadAlpha = await fetch(`${baseUrl}/api/devices/abc`, { method: 'DELETE', headers: hdr });
+    assert.equal(rBadAlpha.status, 400);
+
+    const rDel = await fetch(`${baseUrl}/api/devices/22`, { method: 'DELETE', headers: hdr });
+    assert.equal(rDel.status, 200);
+    assert.deepEqual(revokedIds, [22]);
+
+    const dashboardHtml = fs.readFileSync(new URL('../page/dashboard.html', import.meta.url), 'utf8');
+    assert.ok(dashboardHtml.includes('id="member-devices-card"'));
+    assert.ok(dashboardHtml.includes('id="btn-dev-grant"'));
+    assert.ok(dashboardHtml.includes('id="member-devices-list"'));
+
+    const pageJs = fs.readFileSync(new URL('../page/app.js', import.meta.url), 'utf8');
+    assert.ok(pageJs.includes('state.lastStatus = status;'), 'renderStatus 必须赋值 state.lastStatus');
+    assert.match(pageJs, /if\s*\(nextIdentityKey\s*!==\s*state\.lastMemberIdentityKey\)\s*\{[^}]*cancelPendingDeviceOps\(\);[^}]*clearMemberDevicesUI\(\);[^}]*cancelPendingTelegramOps\(\);[^}]*clearTelegramBindBox\(\);/s);
+    const saveStart = pageJs.indexOf('async function handleSaveConfig()');
+    assert.ok(saveStart >= 0, 'missing handleSaveConfig');
+    const saveBody = pageJs.slice(saveStart, saveStart + 2400);
+    assert.ok(saveBody.includes('beginConnectionTransition();'), 'handleSaveConfig 必须进入连接切换保护态并作废设备 RPC');
+    assert.ok(saveBody.includes('endConnectionTransition();'), 'handleSaveConfig 必须在 finally 中结束连接切换保护态');
+    assert.match(pageJs, /if\s*\(err\?\.status\s*===\s*403\)\s*\{[^}]*lastSelfEnrollAllowed\s*=\s*false;[^}]*void\s+refreshMemberDevices\(\);/s);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Magpie 设备授权码竞态：连接切换期间禁发请求、延迟响应丢弃、身份切换清空且 403 锁定并重拉策略', async () => {
+  const pageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page');
+  const appSource = fs.readFileSync(path.join(pageDir, 'app.js'), 'utf8');
+
+  const makeEl = (id) => {
+    const cls = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      disabled: false,
+      checked: true,
+      textContent: '',
+      innerHTML: '',
+      value: '',
+      className: '',
+      dataset: {},
+      classList: {
+        add: (c) => cls.add(c),
+        remove: (c) => cls.delete(c),
+        contains: (c) => cls.has(c),
+        toggle: (c, f) => (f === undefined ? (cls.has(c) ? cls.delete(c) : cls.add(c)) : f ? cls.add(c) : cls.delete(c)),
+      },
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      removeAttribute: () => {},
+      querySelectorAll: () => [],
+      trigger: async (ev) => {
+        const fn = listeners.get(ev);
+        if (fn) await fn({});
+      },
+      getAttribute: () => (id === 'meta' ? 'tok' : ''),
+    };
+  };
+
+  const els = new Map([
+    ['btn-dev-grant', makeEl('btn-dev-grant')],
+    ['btn-dev-refresh', makeEl('btn-dev-refresh')],
+    ['btn-dev-copy', makeEl('btn-dev-copy')],
+    ['member-devices-list', makeEl('member-devices-list')],
+    ['dev-enroll-result', makeEl('dev-enroll-result')],
+    ['dev-enroll-code', makeEl('dev-enroll-code')],
+    ['dev-enroll-meta', makeEl('dev-enroll-meta')],
+    ['dev-count-pill', makeEl('dev-count-pill')],
+    ['dev-self-enroll-hint', makeEl('dev-self-enroll-hint')],
+    ['plugin-version-badge', makeEl('plugin-version-badge')],
+    ['carpool-pill', makeEl('carpool-pill')],
+    ['account-status-badge', makeEl('account-status-badge')],
+    ['topbar-synced-count', makeEl('topbar-synced-count')],
+    ['topbar-synced-pill', makeEl('topbar-synced-pill')],
+    ['tab-config-dot', makeEl('tab-config-dot')],
+    ['pause-dot', makeEl('pause-dot')],
+    ['pause-label', makeEl('pause-label')],
+    ['link-full-dashboard', makeEl('link-full-dashboard')],
+    ['alert-banner', makeEl('alert-banner')],
+    ['detected-email', makeEl('detected-email')],
+    ['detected-source', makeEl('detected-source')],
+    ['input-server-url', makeEl('input-server-url')],
+    ['input-email', makeEl('input-email')],
+    ['input-carpool-code', makeEl('input-carpool-code')],
+    ['input-sync-official-quota', makeEl('input-sync-official-quota')],
+    ['code-saved-hint', makeEl('code-saved-hint')],
+    ['btn-disconnect', makeEl('btn-disconnect')],
+    ['stat-included', makeEl('stat-included')],
+    ['stat-synced', makeEl('stat-synced')],
+    ['stat-pending', makeEl('stat-pending')],
+    ['stat-filtered', makeEl('stat-filtered')],
+    ['sync-meta-text', makeEl('sync-meta-text')],
+    ['topbar-sync-meta', makeEl('topbar-sync-meta')],
+    ['sources-list', makeEl('sources-list')],
+    ['empty-local-strip', makeEl('empty-local-strip')],
+    ['toast', makeEl('toast')],
+  ]);
+  els.get('dev-enroll-result').classList.add('hidden');
+  els.get('dev-self-enroll-hint').classList.add('hidden');
+
+  const doc = {
+    readyState: 'loading',
+    addEventListener: () => {},
+    getElementById: (id) => els.get(id) || null,
+    querySelector: (sel) => (sel.includes('agy-scout-token') ? { getAttribute: () => 'tok' } : null),
+    querySelectorAll: () => [],
+    documentElement: { dataset: {}, style: { setProperty: () => {} } },
+  };
+
+  const calls = [];
+  const fakeFetch = (url, init = {}) => {
+    const entry = { url, method: init.method || 'GET', signal: init.signal };
+    calls.push(entry);
+    return new Promise((resolve, reject) => {
+      entry.resolve = resolve;
+      entry.reject = reject;
+      if (init.signal) {
+        if (init.signal.aborted) {
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          reject(e);
+        } else {
+          init.signal.addEventListener('abort', () => {
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            reject(e);
+          }, { once: true });
+        }
+      }
+    });
+  };
+
+  const sandbox = {
+    document: doc,
+    window: { location: { origin: 'http://127.0.0.1:3498', href: 'http://127.0.0.1:3498/' } },
+    URL,
+    URLSearchParams,
+    AbortController,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Buffer,
+    TextDecoder,
+    fetch: fakeFetch,
+    globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+
+  helpers.renderStatus({
+    configured: true,
+    config: { serverUrl: 'https://a.example.com', email: 'alice@a.com', hasCarpoolCode: true },
+    auth: { hasToken: true, tokenPrefix: 'agys_a' },
+  });
+  helpers.bindMemberDevicesEvents();
+
+  // 0. Before /api/devices confirms policy, btn-dev-grant starts fail-closed (disabled) and sends zero fetches.
+  const grantBtn = els.get('btn-dev-grant');
+  const refreshBtn = els.get('btn-dev-refresh');
+  assert.equal(grantBtn.disabled, true, '策略未确认前生成按钮必须保持禁用');
+  await grantBtn.trigger('click');
+  assert.equal(calls.length, 0, '策略未确认前点击生成按钮不得发出请求');
+
+  const pInit = helpers.refreshMemberDevices();
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].url.endsWith('/api/devices'));
+  calls[0].resolve({
+    ok: true,
+    json: async () => ({ ok: true, allow_member_self_enroll: true, max_member_devices: 2, device_count: 1, devices: [] }),
+  });
+  await pInit;
+  assert.equal(grantBtn.disabled, false);
+
+  // 1. In-flight grant aborted by beginConnectionTransition(); controls disabled; no new fetch allowed during transition.
+  const p1 = grantBtn.trigger('click');
+  assert.equal(calls.length, 2);
+  const req1 = calls[1];
+  helpers.beginConnectionTransition();
+  assert.equal(req1.signal.aborted, true);
+  assert.equal(grantBtn.disabled, true);
+  assert.equal(refreshBtn.disabled, true);
+
+  await grantBtn.trigger('click');
+  assert.equal(calls.length, 2, '切换连接期间点击生成授权码不得发出新请求');
+
+  req1.resolve({
+    ok: true,
+    json: async () => ({ enroll_token: 'agys_enr_OLD_CONN', device_count: 1, max_member_devices: 2, at_device_limit: false }),
+  });
+  await p1;
+  assert.equal(els.get('dev-enroll-code').textContent, '');
+  assert.equal(els.get('dev-enroll-result').classList.contains('hidden'), true);
+
+  // 2. endConnectionTransition() keeps grant disabled until policy reloads; denied policy stays locked across failed transition.
+  helpers.endConnectionTransition();
+  assert.equal(grantBtn.disabled, true, '切换结束后策略尚未重拉确认前不得提前启用生成按钮');
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2].url.endsWith('/api/devices'));
+  calls[2].resolve({
+    ok: true,
+    json: async () => ({ ok: true, allow_member_self_enroll: false, max_member_devices: 2, device_count: 1, devices: [] }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(grantBtn.disabled, true);
+  assert.equal(els.get('dev-self-enroll-hint').classList.contains('hidden'), false);
+
+  // Failed transition on the same identity with previously denied policy: stays disabled & reloads policy.
+  helpers.beginConnectionTransition();
+  helpers.endConnectionTransition();
+  assert.equal(grantBtn.disabled, true, '同身份失败切换结束后生成按钮必须继续禁用直至策略重拉完成');
+  await grantBtn.trigger('click');
+  assert.equal(calls.length, 4);
+  assert.ok(calls[3].url.endsWith('/api/devices'));
+  calls[3].resolve({
+    ok: true,
+    json: async () => ({ ok: true, allow_member_self_enroll: false, max_member_devices: 2, device_count: 1, devices: [] }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(grantBtn.disabled, true);
+  assert.equal(els.get('dev-self-enroll-hint').classList.contains('hidden'), false);
+
+  // Re-confirm enabled policy so we can test identity-switch abort & discard.
+  const pEnable = helpers.refreshMemberDevices();
+  assert.equal(calls.length, 5);
+  calls[4].resolve({
+    ok: true,
+    json: async () => ({ ok: true, allow_member_self_enroll: true, max_member_devices: 2, device_count: 1, devices: [] }),
+  });
+  await pEnable;
+  assert.equal(grantBtn.disabled, false);
+
+  // 3. Start grant & device list, switch identity via renderStatus -> both aborted & discarded, button reset disabled.
+  const p2 = grantBtn.trigger('click');
+  const req2 = calls[5];
+  const pList = helpers.refreshMemberDevices();
+  const reqList = calls[6];
+  helpers.renderStatus({
+    configured: true,
+    config: { serverUrl: 'https://b.example.com', email: 'bob@b.com', hasCarpoolCode: true },
+    auth: { hasToken: true, tokenPrefix: 'agys_b' },
+  });
+  assert.equal(req2.signal.aborted, true);
+  assert.equal(reqList.signal.aborted, true);
+  assert.equal(grantBtn.disabled, true);
+  req2.resolve({
+    ok: true,
+    json: async () => ({ enroll_token: 'agys_enr_STALE_A', device_count: 1, max_member_devices: 2, at_device_limit: false }),
+  });
+  reqList.resolve({
+    ok: true,
+    json: async () => ({ ok: true, allow_member_self_enroll: true, max_member_devices: 2, device_count: 1, devices: [{ id: 1, client_type: 'magpie', token_prefix: 'agys_a', is_current: true }] }),
+  });
+  await Promise.all([p2, pList]);
+  assert.equal(els.get('dev-enroll-code').textContent, '');
+  assert.equal(els.get('member-devices-list').innerHTML, '');
+
+  // Confirm policy for identity B before testing 403 refusal.
+  const pInitB = helpers.refreshMemberDevices();
+  assert.equal(calls.length, 8);
+  calls[7].resolve({
+    ok: true,
+    json: async () => ({ ok: true, allow_member_self_enroll: true, max_member_devices: 2, device_count: 1, devices: [] }),
+  });
+  await pInitB;
+  assert.equal(grantBtn.disabled, false);
+
+  // 4. 403 refusal locks btn-dev-grant disabled, shows hint, and triggers GET /api/devices resync.
+  const p403 = grantBtn.trigger('click');
+  const req403 = calls[8];
+  req403.resolve({
+    ok: false,
+    status: 403,
+    json: async () => ({ error: '当前车队已关闭成员自助签发授权码' }),
+  });
+  await p403;
+  assert.equal(grantBtn.disabled, true);
+  assert.equal(els.get('dev-self-enroll-hint').classList.contains('hidden'), false);
+  assert.equal(calls.length, 10);
+  assert.ok(calls[9].url.endsWith('/api/devices'));
+  // Empty 200 {} (missing allow_member_self_enroll) must NOT re-enable Generate.
+  calls[9].resolve({
+    ok: true,
+    json: async () => ({}),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(grantBtn.disabled, true, '200 {} 缺少策略布尔字段时必须保持禁用');
+  await grantBtn.trigger('click');
+  assert.equal(calls.length, 10, '缺少策略布尔字段时点击生成不得发出请求');
+
+  // 200 { ok: true, devices: [] } (still missing allow_member_self_enroll) stays disabled; explicit true enables.
+  const pMissingPolicy = helpers.refreshMemberDevices();
+  assert.equal(calls.length, 11);
+  calls[10].resolve({
+    ok: true,
+    json: async () => ({ ok: true, devices: [] }),
+  });
+  await pMissingPolicy;
+  assert.equal(grantBtn.disabled, true, '缺少 allow_member_self_enroll 时不得启用生成按钮');
+  await grantBtn.trigger('click');
+  assert.equal(calls.length, 11);
+
+  const pAffirmative = helpers.refreshMemberDevices();
+  assert.equal(calls.length, 12);
+  calls[11].resolve({
+    ok: true,
+    json: async () => ({ ok: true, allow_member_self_enroll: true, max_member_devices: 2, device_count: 1, devices: [] }),
+  });
+  await pAffirmative;
+  assert.equal(grantBtn.disabled, false);
+});

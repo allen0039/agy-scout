@@ -1091,11 +1091,24 @@ func (n *Notifier) resolveAuthorizedCarpoolWithPicker(ctx context.Context, botTo
 	}
 	multiCarpool := len(authorized) > 1
 	candidates := authorized
+	if pickerView == "enroll" {
+		var bound []authorizedCarpool
+		for _, c := range authorized {
+			if c.member != nil && c.member.Enabled {
+				bound = append(bound, c)
+			}
+		}
+		if len(bound) == 0 {
+			return nil, nil, nil, false, tgEsc("你的 Telegram 账号尚未绑定任何已启用的车队成员，请先发送 /bind 绑定。"), nil
+		}
+		candidates = bound
+		multiCarpool = len(bound) > 1
+	}
 
 	hint := strings.TrimSpace(nameHint)
 	if hint != "" {
 		var filtered []authorizedCarpool
-		for _, c := range authorized {
+		for _, c := range candidates {
 			if strings.EqualFold(c.cp.Name, hint) {
 				filtered = append(filtered, c)
 			}
@@ -1255,6 +1268,7 @@ func formatHelpText(isPrivate bool) string {
 		"• <code>/bind &lt;拼车码&gt; &lt;邮箱&gt;</code> — 私聊首次自助绑定个人推送",
 		"• <code>/unbind [车队名]</code> — 私聊解绑个人推送",
 		"• <code>/notify [alerts|digest|pool on|off | mute 30m|2h|24h|off] [车队名]</code> — 管理个人推送开关",
+		"• <code>/enroll [车队名]</code> — 私聊生成 15 分钟一次性设备授权码（多设备/换机上车）",
 		"• <code>/status [车队名]</code> — 双池 5h/7d 水位、30d 累计账单与规则状态",
 		"• <code>/me [车队名]</code> — 查看个人绑定额度与规则进度",
 		"• <code>/members [车队名]</code> — 查看成员在线状态与设备数",
@@ -1448,9 +1462,78 @@ func (n *Notifier) handleCommandWithMarkup(ctx context.Context, botToken, chatID
 		}
 		return n.formatNotifyPanelWithNav(cp, member, time.Now().UTC(), multi)
 
+	case "/enroll":
+		if !isPrivate || strings.TrimSpace(chatID) == "" || strings.TrimSpace(fromID) == "" || strings.TrimSpace(chatID) != strings.TrimSpace(fromID) {
+			return "出于隐私保护，请私聊 Bot 发送 /enroll 获取一次性设备授权码。", nil
+		}
+		cp, _, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "), "enroll")
+		if errMsg != "" {
+			return errMsg, picker
+		}
+		return n.renderEnrollGrantCard(ctx, cp, member, fromID, multi)
+
 	default:
 		return n.handleLegacyCommandWithMarkup(ctx, botToken, chatID, chatType, fromID, cmd, args, isPrivate)
 	}
+}
+
+func (n *Notifier) renderEnrollGrantCard(ctx context.Context, cp *storage.Carpool, member *storage.Member, fromID string, multiCarpool bool) (string, any) {
+	if member == nil || !member.Enabled {
+		return "你的 Telegram 账号尚未绑定该车队的已启用成员，请先发送 /bind 绑定。", nil
+	}
+	res, err := n.store.CreateSelfEnrollGrantContext(ctx, cp.ID, member.ID, storage.SelfEnrollAuth{
+		Issuer:         storage.EnrollIssuerTelegram,
+		TelegramUserID: fromID,
+	}, storage.SelfEnrollTTL)
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrSelfEnrollDisabled):
+			return "⛔ 当前车队已关闭成员自助签发授权码，请联系管理员获取。", nil
+		case errors.Is(err, storage.ErrCarpoolLocked):
+			return "⛔ 该车队已锁车，暂不接受新设备绑定，请联系管理员解锁。", nil
+		case errors.Is(err, storage.ErrSelfEnrollRateLimited):
+			return "⏳ 授权码签发过于频繁（每小时最多 5 次），请稍后再试。", nil
+		case errors.Is(err, storage.ErrMemberDisabled):
+			return "⛔ 你的成员账号已被管理员禁用，无法签发授权码。", nil
+		case errors.Is(err, storage.ErrTelegramAuthMismatch):
+			return "⛔ 你的 Telegram 账号已不再绑定到该成员，无法签发授权码。", nil
+		case errors.Is(err, storage.ErrTelegramEnrollUnverified):
+			return "⛔ 出于安全保护，通过「拼车码 + 邮箱」或旧版方式绑定的 Telegram 暂不支持直接签发设备授权码。请先在已登录客户端（Orca / Magpie / Cindy）生成一次性绑定码，私聊发送 <code>/bind &lt;绑定码&gt;</code> 完成验证升级，或联系管理员在后台核验绑定。", nil
+		default:
+			return "签发授权码失败: " + tgEsc(err.Error()), nil
+		}
+	}
+	loc := n.loc
+	if loc == nil {
+		loc = time.UTC
+	}
+	limitLabel := "不限"
+	if res.MaxMemberDevices > 0 {
+		limitLabel = fmt.Sprintf("%d 台", res.MaxMemberDevices)
+	}
+	lines := []string{
+		fmt.Sprintf("🔑 <b>AGY Scout · 新设备一次性授权码</b>\n车队：<code>%s</code> · 成员：<b>%s</b>", tgEsc(cp.Name), tgEsc(member.Name)),
+		fmt.Sprintf("<blockquote><code>%s</code></blockquote>", tgEsc(res.EnrollToken)),
+		fmt.Sprintf("• 有效期至：<code>%s</code>（15 分钟，单次使用即失效）", tgEsc(res.ExpiresAt.In(loc).Format("01-02 15:04:05"))),
+		fmt.Sprintf("• 当前设备：<b>%d</b> / <code>%s</code>", res.DeviceCount, tgEsc(limitLabel)),
+	}
+	if res.AtDeviceLimit {
+		lines = append(lines, "⚠️ <b>提示：你已达单成员设备上限，请先在已登录客户端「我的设备」中解绑一台旧设备后再使用此授权码绑定新设备。</b>")
+	}
+	lines = append(lines, "<i>生成新码会自动作废之前未使用的自助授权码（不影响管理员签发的授权码），请勿转发给他人。</i>")
+
+	rows := [][]tgInlineButton{
+		{
+			{Text: "👤 我的额度", CallbackData: fmt.Sprintf("cb_v:%d:me", cp.ID)},
+			{Text: "🔄 重新生成", CallbackData: fmt.Sprintf("cb_v:%d:enroll", cp.ID)},
+		},
+	}
+	if multiCarpool {
+		rows = append(rows, []tgInlineButton{
+			{Text: "🔀 切换车队", CallbackData: "cb_p:enroll"},
+		})
+	}
+	return strings.Join(lines, "\n"), map[string]any{"inline_keyboard": rows}
 }
 
 func (n *Notifier) handleBindToken(ctx context.Context, botToken, fromID, rawToken string) (string, any) {

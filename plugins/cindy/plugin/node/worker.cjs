@@ -105,6 +105,15 @@ async function handleRequest(request) {
     case 'telegram/unbind':
       return collector.unbindTelegram();
 
+    case 'devices/list':
+      return collector.listMemberDevices();
+
+    case 'devices/enrollGrant':
+      return collector.createMemberEnrollGrant();
+
+    case 'devices/revoke':
+      return collector.revokeMemberDevice(params && (params.tokenId ?? params.token_id));
+
     default: {
       const err = new Error(`Method not found: ${method}`);
       err.rpcCode = -32601;

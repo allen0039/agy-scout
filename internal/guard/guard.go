@@ -2014,7 +2014,8 @@ func eligiblePersonalRecipients(a PendingAlert, members []storage.Member) []stor
 	switch {
 	case strings.HasPrefix(rk, "member_window_quota:"),
 		strings.HasPrefix(rk, "custom_limit_rule:"),
-		strings.HasPrefix(rk, "member_offline_during_drain:"):
+		strings.HasPrefix(rk, "member_offline_during_drain:"),
+		strings.HasPrefix(rk, "member_device_bound:"):
 		if a.MemberID <= 0 {
 			return nil
 		}
@@ -2426,7 +2427,7 @@ func (e *Engine) NotifyMemberJoined(carpoolID int64, member storage.Member, clie
 // NotifyMemberDeviceBound 发送已有成员绑定新设备通知（统一走静音/静音时段/冷却链路）。
 func (e *Engine) NotifyMemberDeviceBound(carpoolID int64, member storage.Member, clientType string) {
 	e.notifyMemberEvent(carpoolID, member, fmt.Sprintf("member_device_bound:%d:%s", member.ID, clientType), "成员绑定新设备",
-		fmt.Sprintf("成员 %s (%s) 通过 %s 客户端绑定/更新了设备。", member.Name, member.Email, clientType), 5*time.Minute)
+		fmt.Sprintf("成员 %s (%s) 通过 %s 客户端绑定/更新了设备。如非本人操作，请在客户端「我的设备」中解绑或联系管理员重置凭据。", member.Name, member.Email, clientType), 5*time.Minute)
 }
 
 // PoolResetNoticeKind 标识配额池重置通知的类型。
@@ -2567,7 +2568,7 @@ func (e *Engine) notifyMemberEvent(carpoolID int64, member storage.Member, ruleK
 		Title:     fmt.Sprintf("[%s] %s", cp.Name, titleSuffix),
 		Message:   msg,
 		Cooldown:  cooldown,
-	}, nil, e.nowFunc().UTC())
+	}, []storage.Member{member}, e.nowFunc().UTC())
 }
 
 func (e *Engine) CheckAllCarpools() {

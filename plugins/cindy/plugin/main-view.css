@@ -1581,6 +1581,45 @@ button, input, select {
   font-size: 12px;
 }
 
+/* 我的设备与自助授权码 */
+.aq-dev-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.aq-dev-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--aq-surface);
+  border: 1px solid var(--aq-border);
+}
+
+.aq-dev-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.aq-dev-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--aq-fg);
+}
+
+.aq-dev-warn {
+  color: var(--aq-warn-text);
+}
+
 /* 底部网页看板链接 */
 .aq-footer-link {
   display: flex;

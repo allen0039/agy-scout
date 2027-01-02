@@ -6,6 +6,9 @@ import {
   type DashboardPool,
   type DashboardResponse,
   type DashboardWindow,
+  type MemberDevice,
+  type MemberDevicesStatus,
+  type MemberEnrollGrant,
   type MemberPoolQuota,
   type MemberTelegramBindToken,
   type MemberTelegramPrefs,
@@ -336,6 +339,45 @@ export class QuotaApiClient {
       headers: { Authorization: `Bearer ${token}` }
     })
     return sanitizeForJsonRpc(parseJsonOrError<{ ok: boolean; bound: boolean }>(resp, '解绑 Telegram 失败'))
+  }
+
+  /** 读取当前成员名下全部已绑定设备及车队自助签发策略。 */
+  async listMemberDevices(serverUrl: string, token: string): Promise<MemberDevicesStatus> {
+    const resp = await this.transport({
+      method: 'GET',
+      url: `${serverUrl}/api/member/devices`,
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    return sanitizeForJsonRpc(parseJsonOrError<MemberDevicesStatus>(resp, '读取设备列表失败'))
+  }
+
+  /** 凭当前有效设备凭据自助签发 15 分钟一次性新设备授权码。 */
+  async createMemberEnrollGrant(serverUrl: string, token: string): Promise<MemberEnrollGrant> {
+    const resp = await this.transport({
+      method: 'POST',
+      url: `${serverUrl}/api/member/enroll-grant`,
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    return sanitizeForJsonRpc(parseJsonOrError<MemberEnrollGrant>(resp, '签发一次性授权码失败'))
+  }
+
+  /** 解绑当前成员名下指定旧设备（禁止解绑当前正在使用的设备）。 */
+  async revokeMemberDevice(
+    serverUrl: string,
+    token: string,
+    tokenId: number
+  ): Promise<{ ok: boolean; deleted_token_id: number }> {
+    if (!Number.isSafeInteger(tokenId) || tokenId <= 0) {
+      throw new ApiError(400, '无效的设备 ID')
+    }
+    const resp = await this.transport({
+      method: 'DELETE',
+      url: `${serverUrl}/api/member/devices/${tokenId}`,
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    return sanitizeForJsonRpc(
+      parseJsonOrError<{ ok: boolean; deleted_token_id: number }>(resp, '解绑设备失败')
+    )
   }
 }
 

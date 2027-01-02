@@ -1044,6 +1044,25 @@ function createCollector(deps = {}) {
     return apiClient.unbindTelegram(auth.serverUrl, auth.deviceToken);
   }
 
+  async function listMemberDevices() {
+    requireConnectedAuth();
+    return apiClient.listMemberDevices(auth.serverUrl, auth.deviceToken);
+  }
+
+  async function createMemberEnrollGrant() {
+    requireConnectedAuth();
+    return apiClient.createMemberEnrollGrant(auth.serverUrl, auth.deviceToken);
+  }
+
+  async function revokeMemberDevice(tokenId) {
+    requireConnectedAuth();
+    const id = Number(tokenId);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new Error('Invalid device ID.');
+    }
+    return apiClient.revokeMemberDevice(auth.serverUrl, auth.deviceToken, id);
+  }
+
   function start() {
     if (deps.autoStartBackground === false) return;
     restartPollTimer();
@@ -1088,6 +1107,9 @@ function createCollector(deps = {}) {
     createTelegramBindToken,
     updateTelegramPrefs,
     unbindTelegram,
+    listMemberDevices,
+    createMemberEnrollGrant,
+    revokeMemberDevice,
     runSyncCycle,
     _getSnapshot: buildSnapshot,
   };

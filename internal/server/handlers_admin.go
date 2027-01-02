@@ -126,31 +126,27 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request, 
 
 func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
 	var req struct {
-		Name               string  `json:"name"`
-		PlanName           *string `json:"plan_name"`
-		MaxSeats           int     `json:"max_seats"`
-		BoundAccounts      string  `json:"bound_accounts"`
-		StrictAccountMatch *bool   `json:"strict_account_match"`
+		Name                  *string `json:"name"`
+		PlanName              *string `json:"plan_name"`
+		MaxSeats              *int    `json:"max_seats"`
+		BoundAccounts         *string `json:"bound_accounts"`
+		StrictAccountMatch    *bool   `json:"strict_account_match"`
+		AllowMemberSelfEnroll *bool   `json:"allow_member_self_enroll"`
+		MaxMemberDevices      *int    `json:"max_member_devices"`
 	}
 	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
 		writeError(w, status, msg)
 		return
 	}
-	strict := auth.Carpool.StrictAccountMatch
-	if req.StrictAccountMatch != nil {
-		strict = *req.StrictAccountMatch
-	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = auth.Carpool.Name
-	}
-	var cp *storage.Carpool
-	var err error
-	if req.PlanName != nil {
-		cp, err = s.store.UpdateCarpoolSettingsWithPlan(auth.CarpoolID, name, *req.PlanName, req.MaxSeats, req.BoundAccounts, strict)
-	} else {
-		cp, err = s.store.UpdateCarpoolSettings(auth.CarpoolID, name, req.MaxSeats, req.BoundAccounts, strict)
-	}
+	cp, err := s.store.UpdateCarpoolSettingsPatch(auth.CarpoolID, storage.CarpoolSettingsPatch{
+		Name:                  req.Name,
+		PlanName:              req.PlanName,
+		MaxSeats:              req.MaxSeats,
+		BoundAccounts:         req.BoundAccounts,
+		StrictAccountMatch:    req.StrictAccountMatch,
+		AllowMemberSelfEnroll: req.AllowMemberSelfEnroll,
+		MaxMemberDevices:      req.MaxMemberDevices,
+	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -396,7 +392,11 @@ func (s *Server) handleAdminDeleteMemberDevice(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if err := s.store.DeleteMemberDevice(auth.CarpoolID, id, tokID); err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		if errors.Is(err, storage.ErrDeviceNotFound) {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

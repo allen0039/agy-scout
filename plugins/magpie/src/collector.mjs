@@ -1357,6 +1357,22 @@ export class Collector {
     return this._requestMemberJson('DELETE', '/api/member/telegram');
   }
 
+  async listMemberDevices() {
+    return this._requestMemberJson('GET', '/api/member/devices');
+  }
+
+  async createMemberEnrollGrant() {
+    return this._requestMemberJson('POST', '/api/member/enroll-grant', {});
+  }
+
+  async revokeMemberDevice(tokenId) {
+    const id = Number(tokenId);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw createHttpError(400, '无效的设备 ID');
+    }
+    return this._requestMemberJson('DELETE', `/api/member/devices/${id}`);
+  }
+
   _buildStatusSnapshot(windowParam = '7d', poolParam = 'all') {
     const detected = this.accountResolver.currentAccount();
     const boundAccounts = this._effectiveBoundAccounts();

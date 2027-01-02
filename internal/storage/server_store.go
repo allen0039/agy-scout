@@ -67,9 +67,21 @@ const (
 	MinRuleWindowSeconds = 60
 	MaxRuleWindowSeconds = 30 * 86400
 	MaxCooldownMinutes   = 43200 // 30 days
-	DefaultEnrollTTL     = 24 * time.Hour
-	DefaultTGBindTTL     = 10 * time.Minute
-	MaxSnapshotSkew      = 5 * time.Minute
+	DefaultEnrollTTL      = 24 * time.Hour
+	SelfEnrollTTL         = 15 * time.Minute
+	SelfEnrollMaxPerHour  = 5
+	SelfEnrollWindow      = time.Hour
+	MaxMemberDevicesLimit = 100
+	DefaultTGBindTTL      = 10 * time.Minute
+	MaxSnapshotSkew       = 5 * time.Minute
+
+	EnrollIssuerAdmin    = "admin"
+	EnrollIssuerMember   = "member"
+	EnrollIssuerTelegram = "telegram"
+
+	TGBindSourceAdmin = "admin"
+	TGBindSourceToken = "token"
+	TGBindSourceCode  = "code"
 
 	deviceTokenPrefix = "agys_dev_"
 	enrollTokenPrefix = "agys_enr_"
@@ -99,8 +111,15 @@ var (
 	ErrStaleQuotaSnapshot      = errors.New("官方配额快照时间过旧或与现有记录重复")
 	ErrInvalidTimestamp        = errors.New("时间戳格式无效，需为 RFC3339")
 	ErrInvalidRuleConfig       = errors.New("规则阈值配置无效")
-	ErrEnrollmentProofRequired = errors.New("该邮箱已在车队中注册，重新绑定或新增设备需提供现有设备 Bearer 凭据或管理员签发的一次性 enroll_token")
-	ErrInvalidEnrollGrant      = errors.New("enroll_token 无效、已过期或已被使用")
+	ErrEnrollmentProofRequired  = errors.New("该邮箱已在车队中注册，重新绑定或新增设备需提供现有设备 Bearer 凭据或一次性 enroll_token")
+	ErrInvalidEnrollGrant       = errors.New("enroll_token 无效、已过期或已被使用")
+	ErrSelfEnrollDisabled       = errors.New("当前车队已关闭成员自助签发授权码，请联系管理员")
+	ErrSelfEnrollRateLimited    = errors.New("授权码签发过于频繁（每小时最多 5 次），请稍后再试")
+	ErrMemberDeviceLimitReached = errors.New("已达单成员最大设备数上限，请先解绑旧设备后再绑定新设备")
+	ErrDeviceNotFound           = errors.New("未找到该设备凭据")
+	ErrDeviceTokenRevoked       = errors.New("当前设备凭据已失效或被吊销，请重新登录后重试")
+	ErrTelegramAuthMismatch     = errors.New("当前 Telegram 账号与该成员最新绑定不一致，请重新核对绑定状态")
+	ErrTelegramEnrollUnverified = errors.New("当前 Telegram 绑定来源尚未通过客户端或管理员验证，请先在已登录客户端生成一次性绑定码并在私聊发送 /bind <绑定码> 升级验证后再使用 /enroll")
 	ErrCarpoolCodeUnavailable  = errors.New("该车队未保存可回显拼车码，请点击「补录原拼车码」或「轮换拼车码」（已绑定设备不受影响）")
 	ErrCarpoolCodeMismatch     = errors.New("输入的拼车码与当前车队不匹配，请核对后重试")
 	ErrInvalidTGBindToken      = errors.New("Telegram 绑定码无效、已过期或已被使用")
@@ -114,17 +133,19 @@ var (
 
 // Carpool 表示一个独立的多车队租户。
 type Carpool struct {
-	ID                 int64  `json:"id"`
-	Name               string `json:"name"`
-	PlanName           string `json:"plan_name"`
-	CodeHint           string `json:"code_hint"`
-	CanRevealCode      bool   `json:"can_reveal_code"`
-	MaxSeats           int    `json:"max_seats"`
-	Locked             bool   `json:"locked"`
-	BoundAccounts      string `json:"bound_accounts"`
-	StrictAccountMatch bool   `json:"strict_account_match"`
-	CreatedAt          string `json:"created_at"`
-	UpdatedAt          string `json:"updated_at"`
+	ID                    int64  `json:"id"`
+	Name                  string `json:"name"`
+	PlanName              string `json:"plan_name"`
+	CodeHint              string `json:"code_hint"`
+	CanRevealCode         bool   `json:"can_reveal_code"`
+	MaxSeats              int    `json:"max_seats"`
+	Locked                bool   `json:"locked"`
+	BoundAccounts         string `json:"bound_accounts"`
+	StrictAccountMatch    bool   `json:"strict_account_match"`
+	AllowMemberSelfEnroll bool   `json:"allow_member_self_enroll"`
+	MaxMemberDevices      int    `json:"max_member_devices"`
+	CreatedAt             string `json:"created_at"`
+	UpdatedAt             string `json:"updated_at"`
 }
 
 // Member 表示车队内的一名成员。
@@ -559,6 +580,8 @@ CREATE TABLE IF NOT EXISTS carpools (
 	locked INTEGER NOT NULL DEFAULT 0,
 	bound_accounts TEXT NOT NULL DEFAULT '',
 	strict_account_match INTEGER NOT NULL DEFAULT 1,
+	allow_member_self_enroll INTEGER NOT NULL DEFAULT 1,
+	max_member_devices INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -570,6 +593,7 @@ CREATE TABLE IF NOT EXISTS members (
 	name TEXT NOT NULL,
 	note TEXT NOT NULL DEFAULT '',
 	tg_user_id TEXT NOT NULL DEFAULT '',
+	tg_bind_source TEXT NOT NULL DEFAULT '',
 	tg_notify_alerts INTEGER NOT NULL DEFAULT 1,
 	tg_notify_digest INTEGER NOT NULL DEFAULT 1,
 	tg_notify_pool_low INTEGER NOT NULL DEFAULT 1,
@@ -608,6 +632,7 @@ CREATE TABLE IF NOT EXISTS member_tokens (
 	agent_version TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	last_used_at TEXT NOT NULL DEFAULT '',
+	is_placeholder INTEGER NOT NULL DEFAULT 0,
 	FOREIGN KEY(carpool_id, member_id) REFERENCES members(carpool_id, id) ON DELETE CASCADE,
 	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
 );
@@ -749,6 +774,7 @@ CREATE TABLE IF NOT EXISTS member_enroll_grants (
 	token_hash TEXT NOT NULL UNIQUE,
 	expires_at TEXT NOT NULL,
 	used_at TEXT NOT NULL DEFAULT '',
+	issued_by TEXT NOT NULL DEFAULT 'admin',
 	created_at TEXT NOT NULL,
 	FOREIGN KEY(carpool_id, member_id) REFERENCES members(carpool_id, id) ON DELETE CASCADE,
 	FOREIGN KEY(carpool_id) REFERENCES carpools(id) ON DELETE CASCADE
@@ -831,6 +857,11 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_lookup ON alert_events(carpool_id, r
 	}
 	if userVer < 12 {
 		if err := s.migrateV11ToV12(); err != nil {
+			return err
+		}
+	}
+	if userVer < 13 {
+		if err := s.migrateV12ToV13(); err != nil {
 			return err
 		}
 	}
@@ -1844,6 +1875,113 @@ func (s *ServerStore) migrateV11ToV12() error {
 	return tx.Commit()
 }
 
+// migrateV12ToV13 为 carpools 幂等添加 allow_member_self_enroll / max_member_devices 列，
+// 为 member_enroll_grants 幂等添加 issued_by 列（默认 'admin'），为 members 幂等添加 tg_bind_source 列（默认 ''），
+// 为 member_tokens 幂等添加 is_placeholder 列（默认 0），校验外键完整性后推进 PRAGMA user_version = 13。
+func (s *ServerStore) migrateV12ToV13() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	readTableCols := func(table string) (map[string]bool, error) {
+		rows, qErr := tx.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+		if qErr != nil {
+			return nil, qErr
+		}
+		cols := map[string]bool{}
+		for rows.Next() {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			if sErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); sErr != nil {
+				_ = rows.Close()
+				return nil, sErr
+			}
+			cols[name] = true
+		}
+		rErr := rows.Err()
+		_ = rows.Close()
+		if rErr != nil {
+			return nil, rErr
+		}
+		return cols, nil
+	}
+
+	cpCols, err := readTableCols("carpools")
+	if err != nil {
+		return err
+	}
+	if !cpCols["allow_member_self_enroll"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE carpools ADD COLUMN allow_member_self_enroll INTEGER NOT NULL DEFAULT 1`); err != nil {
+			return err
+		}
+	}
+	if !cpCols["max_member_devices"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE carpools ADD COLUMN max_member_devices INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+
+	grantCols, err := readTableCols("member_enroll_grants")
+	if err != nil {
+		return err
+	}
+	if !grantCols["issued_by"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE member_enroll_grants ADD COLUMN issued_by TEXT NOT NULL DEFAULT 'admin'`); err != nil {
+			return err
+		}
+	}
+
+	memberCols, err := readTableCols("members")
+	if err != nil {
+		return err
+	}
+	if !memberCols["tg_bind_source"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE members ADD COLUMN tg_bind_source TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+
+	tokCols, err := readTableCols("member_tokens")
+	if err != nil {
+		return err
+	}
+	if !tokCols["is_placeholder"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE member_tokens ADD COLUMN is_placeholder INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		return fkErr
+	}
+	if hasViolation {
+		return errors.New("v12->v13 迁移后外键完整性校验失败 (foreign_key_check)，已回滚")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 13`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func normalizeResetBaselineFraction(rf float64) float64 {
 	if !math.IsNaN(rf) && !math.IsInf(rf, 0) && rf >= 0 && rf <= 1.0 {
 		return rf
@@ -2163,14 +2301,18 @@ func seedCarpoolDefaultsTx(tx *sql.Tx, carpoolID int64, now string) error {
 	return nil
 }
 
+const carpoolSelectColumns = `id, name, plan_name, code_hint, max_seats, locked, bound_accounts, strict_account_match, allow_member_self_enroll, max_member_devices, created_at, updated_at,
+		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END`
+
 func scanCarpool(sc interface{ Scan(dest ...any) error }) (*Carpool, error) {
 	var cp Carpool
-	var locked, strict, canReveal int
-	if err := sc.Scan(&cp.ID, &cp.Name, &cp.PlanName, &cp.CodeHint, &cp.MaxSeats, &locked, &cp.BoundAccounts, &strict, &cp.CreatedAt, &cp.UpdatedAt, &canReveal); err != nil {
+	var locked, strict, allowSelfEnroll, canReveal int
+	if err := sc.Scan(&cp.ID, &cp.Name, &cp.PlanName, &cp.CodeHint, &cp.MaxSeats, &locked, &cp.BoundAccounts, &strict, &allowSelfEnroll, &cp.MaxMemberDevices, &cp.CreatedAt, &cp.UpdatedAt, &canReveal); err != nil {
 		return nil, err
 	}
 	cp.Locked = locked == 1
 	cp.StrictAccountMatch = strict == 1
+	cp.AllowMemberSelfEnroll = allowSelfEnroll != 0
 	cp.CanRevealCode = canReveal == 1
 	return &cp, nil
 }
@@ -2183,11 +2325,7 @@ func (s *ServerStore) ListCarpoolsContext(ctx context.Context) ([]Carpool, error
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, plan_name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
-		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
-		FROM carpools ORDER BY id ASC
-	`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+carpoolSelectColumns+` FROM carpools ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -2211,11 +2349,7 @@ func (s *ServerStore) GetCarpoolByIDContext(ctx context.Context, id int64) (*Car
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cp, err := scanCarpool(s.db.QueryRowContext(ctx, `
-		SELECT id, name, plan_name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
-		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
-		FROM carpools WHERE id=?
-	`, id))
+	cp, err := scanCarpool(s.db.QueryRowContext(ctx, `SELECT `+carpoolSelectColumns+` FROM carpools WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2228,11 +2362,7 @@ func (s *ServerStore) GetCarpoolByCode(rawCode string) (*Carpool, error) {
 		return nil, nil
 	}
 	hash := HashSecret(norm)
-	cp, err := scanCarpool(s.db.QueryRow(`
-		SELECT id, name, plan_name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
-		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
-		FROM carpools WHERE code_hash=?
-	`, hash))
+	cp, err := scanCarpool(s.db.QueryRow(`SELECT `+carpoolSelectColumns+` FROM carpools WHERE code_hash=?`, hash))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2295,6 +2425,88 @@ func (s *ServerStore) UpdateCarpoolSettingsWithPlan(carpoolID int64, name, planN
 		UPDATE carpools SET name=?, plan_name=?, max_seats=?, bound_accounts=?, strict_account_match=?, updated_at=?
 		WHERE id=?
 	`, name, planName, maxSeats, normBound, strictInt, now, carpoolID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrCarpoolNotFound
+	}
+	return s.GetCarpoolByID(carpoolID)
+}
+
+// CarpoolSettingsPatch 定义车队设置的增量更新字段；指针为 nil 时保持数据库当前值不变。
+type CarpoolSettingsPatch struct {
+	Name                  *string
+	PlanName              *string
+	MaxSeats              *int
+	BoundAccounts         *string
+	StrictAccountMatch    *bool
+	AllowMemberSelfEnroll *bool
+	MaxMemberDevices      *int
+}
+
+// UpdateCarpoolSettingsPatch 按给定字段增量更新车队设置，避免并发保存覆盖未传字段。
+func (s *ServerStore) UpdateCarpoolSettingsPatch(carpoolID int64, patch CarpoolSettingsPatch) (*Carpool, error) {
+	now := s.nowUTC().Format(time.RFC3339)
+	setClauses := []string{"updated_at=?"}
+	args := []any{now}
+
+	if patch.Name != nil {
+		name := strings.TrimSpace(*patch.Name)
+		if name == "" {
+			return nil, errors.New("车队名称不能为空")
+		}
+		setClauses = append(setClauses, "name=?")
+		args = append(args, name)
+	}
+	if patch.PlanName != nil {
+		planName := strings.TrimSpace(*patch.PlanName)
+		if runes := []rune(planName); len(runes) > 64 {
+			planName = string(runes[:64])
+		}
+		setClauses = append(setClauses, "plan_name=?")
+		args = append(args, planName)
+	}
+	if patch.MaxSeats != nil {
+		maxSeats := *patch.MaxSeats
+		if maxSeats < 0 {
+			maxSeats = 0
+		}
+		setClauses = append(setClauses, "max_seats=?")
+		args = append(args, maxSeats)
+	}
+	if patch.BoundAccounts != nil {
+		normBound := scanner.FormatBoundAccounts(scanner.ParseBoundAccounts(*patch.BoundAccounts))
+		setClauses = append(setClauses, "bound_accounts=?")
+		args = append(args, normBound)
+	}
+	if patch.StrictAccountMatch != nil {
+		strictInt := 0
+		if *patch.StrictAccountMatch {
+			strictInt = 1
+		}
+		setClauses = append(setClauses, "strict_account_match=?")
+		args = append(args, strictInt)
+	}
+	if patch.AllowMemberSelfEnroll != nil {
+		allowInt := 0
+		if *patch.AllowMemberSelfEnroll {
+			allowInt = 1
+		}
+		setClauses = append(setClauses, "allow_member_self_enroll=?")
+		args = append(args, allowInt)
+	}
+	if patch.MaxMemberDevices != nil {
+		maxDev := *patch.MaxMemberDevices
+		if maxDev < 0 || maxDev > MaxMemberDevicesLimit {
+			return nil, fmt.Errorf("单成员最大设备数必须在 0~%d 之间（0 表示不限）", MaxMemberDevicesLimit)
+		}
+		setClauses = append(setClauses, "max_member_devices=?")
+		args = append(args, maxDev)
+	}
+	args = append(args, carpoolID)
+
+	res, err := s.db.Exec(`UPDATE carpools SET `+strings.Join(setClauses, ", ")+` WHERE id=?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2785,13 +2997,18 @@ func (s *ServerStore) CreateMember(carpoolID int64, email, name, note, tgUserID,
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	trimmedTG := strings.TrimSpace(tgUserID)
+	tgBindSource := ""
+	if trimmedTG != "" {
+		tgBindSource = TGBindSourceAdmin
+	}
 	res, err := tx.Exec(`
 		INSERT INTO members(
-			carpool_id, email, name, note, tg_user_id, role,
+			carpool_id, email, name, note, tg_user_id, tg_bind_source, role,
 			share_weight, share_gemini_pct, share_3p_pct,
 			device_token_hash, device_token_prefix, enabled, created_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-	`, carpoolID, normEmail, name, strings.TrimSpace(note), strings.TrimSpace(tgUserID), normalizeMemberRole(role),
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+	`, carpoolID, normEmail, name, strings.TrimSpace(note), trimmedTG, tgBindSource, normalizeMemberRole(role),
 		shareWeight, shareGeminiPct, share3PPct, hash, prefix, now)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -2804,8 +3021,8 @@ func (s *ServerStore) CreateMember(carpoolID int64, email, name, note, tgUserID,
 		return nil, "", err
 	}
 	if _, err = tx.Exec(`
-		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, client_type, label, account_match, agent_os, created_at, last_used_at)
-		VALUES(?, ?, ?, ?, 'go', '默认设备', 'unknown', '', ?, ?)
+		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, client_type, label, account_match, agent_os, created_at, last_used_at, is_placeholder)
+		VALUES(?, ?, ?, ?, 'go', '默认设备', 'unknown', '', ?, ?, 1)
 	`, memberID, carpoolID, hash, prefix, now, now); err != nil {
 		return nil, "", err
 	}
@@ -2825,7 +3042,7 @@ func (s *ServerStore) CreateEnrollGrant(carpoolID, memberID int64, ttl time.Dura
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	exp := now.Add(ttl)
 
 	tx, err := s.db.Begin()
@@ -2838,15 +3055,202 @@ func (s *ServerStore) CreateEnrollGrant(carpoolID, memberID int64, ttl time.Dura
 		return "", time.Time{}, err
 	}
 	if _, err := tx.Exec(`
-		INSERT INTO member_enroll_grants(carpool_id, member_id, token_hash, expires_at, used_at, created_at)
-		VALUES(?, ?, ?, ?, '', ?)
-	`, carpoolID, memberID, hash, exp.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
+		INSERT INTO member_enroll_grants(carpool_id, member_id, token_hash, expires_at, used_at, issued_by, created_at)
+		VALUES(?, ?, ?, ?, '', ?, ?)
+	`, carpoolID, memberID, hash, exp.Format(time.RFC3339Nano), EnrollIssuerAdmin, now.Format(time.RFC3339Nano)); err != nil {
 		return "", time.Time{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", time.Time{}, err
 	}
 	return plain, exp, nil
+}
+
+// SelfEnrollGrantResult 表示成员自助签发一次性授权码的结果及设备上限状态。
+type SelfEnrollGrantResult struct {
+	EnrollToken      string
+	ExpiresAt        time.Time
+	DeviceCount      int
+	MaxMemberDevices int
+	AtDeviceLimit    bool
+	RetryAfterSec    int
+}
+
+// SelfEnrollAuth 封装自助签发授权码时需在事务内复核的调用方凭据。
+type SelfEnrollAuth struct {
+	Issuer          string // EnrollIssuerMember | EnrollIssuerTelegram
+	DeviceTokenID   int64  // Issuer == EnrollIssuerMember 时必填，事务内复核仍存在于 member_tokens
+	DeviceTokenHash string // Issuer == EnrollIssuerMember 时必填，事务内同步复核 token_hash 未被同设备重绑轮换
+	TelegramUserID  string // Issuer == EnrollIssuerTelegram 时必填，事务内复核仍与 members.tg_user_id 精确匹配且来源已核验
+}
+
+// CreateSelfEnrollGrantContext 为已启用成员自助签发短期一次性授权码（默认 15 分钟有效、每小时最多 5 次、同一时刻仅保留最新未用自助码）。
+func (s *ServerStore) CreateSelfEnrollGrantContext(ctx context.Context, carpoolID, memberID int64, auth SelfEnrollAuth, ttl time.Duration) (*SelfEnrollGrantResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normIssuer := strings.ToLower(strings.TrimSpace(auth.Issuer))
+	if normIssuer != EnrollIssuerMember && normIssuer != EnrollIssuerTelegram {
+		return nil, ErrDeviceTokenRevoked
+	}
+	if ttl <= 0 || ttl > 24*time.Hour {
+		ttl = SelfEnrollTTL
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cp, err := scanCarpool(tx.QueryRowContext(ctx, `SELECT `+carpoolSelectColumns+` FROM carpools WHERE id=?`, carpoolID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrCarpoolNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !cp.AllowMemberSelfEnroll {
+		return nil, ErrSelfEnrollDisabled
+	}
+	if cp.Locked {
+		return nil, ErrCarpoolLocked
+	}
+
+	var enabled int
+	var tgUserID, tgBindSource string
+	err = tx.QueryRowContext(ctx, `SELECT enabled, tg_user_id, tg_bind_source FROM members WHERE carpool_id=? AND id=?`, carpoolID, memberID).Scan(&enabled, &tgUserID, &tgBindSource)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrMemberNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if enabled != 1 {
+		return nil, ErrMemberDisabled
+	}
+	if normIssuer == EnrollIssuerTelegram {
+		reqTG := strings.TrimSpace(auth.TelegramUserID)
+		if reqTG == "" || strings.TrimSpace(tgUserID) != reqTG {
+			return nil, ErrTelegramAuthMismatch
+		}
+		if tgBindSource != TGBindSourceToken && tgBindSource != TGBindSourceAdmin {
+			return nil, ErrTelegramEnrollUnverified
+		}
+	} else {
+		tokenHash := strings.TrimSpace(auth.DeviceTokenHash)
+		if auth.DeviceTokenID <= 0 || tokenHash == "" {
+			return nil, ErrDeviceTokenRevoked
+		}
+		var tokExists int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(1) FROM member_tokens WHERE id=? AND carpool_id=? AND member_id=? AND token_hash=?
+		`, auth.DeviceTokenID, carpoolID, memberID, tokenHash).Scan(&tokExists); err != nil {
+			return nil, err
+		}
+		if tokExists != 1 {
+			return nil, ErrDeviceTokenRevoked
+		}
+	}
+
+	nowUTC := s.nowUTC()
+	windowStart := nowUTC.Add(-SelfEnrollWindow)
+	pruneCutoff := nowUTC.Add(-24 * time.Hour)
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, created_at, expires_at, used_at
+		FROM member_enroll_grants
+		WHERE carpool_id=? AND member_id=? AND issued_by != ?
+	`, carpoolID, memberID, EnrollIssuerAdmin)
+	if err != nil {
+		return nil, err
+	}
+	recentCount := 0
+	var earliestRecent time.Time
+	var pruneIDs []int64
+	for rows.Next() {
+		var gid int64
+		var createdStr, expStr, usedAt string
+		if sErr := rows.Scan(&gid, &createdStr, &expStr, &usedAt); sErr != nil {
+			_ = rows.Close()
+			return nil, sErr
+		}
+		createdT, cErr := parseStrictRFC3339UTC(createdStr)
+		expT, eErr := parseStrictRFC3339UTC(expStr)
+		if cErr == nil {
+			if !createdT.Before(windowStart) {
+				recentCount++
+				if earliestRecent.IsZero() || createdT.Before(earliestRecent) {
+					earliestRecent = createdT
+				}
+			}
+			if createdT.Before(pruneCutoff) && (strings.TrimSpace(usedAt) != "" || (eErr == nil && !expT.After(nowUTC))) {
+				pruneIDs = append(pruneIDs, gid)
+			}
+		}
+	}
+	rErr := rows.Err()
+	_ = rows.Close()
+	if rErr != nil {
+		return nil, rErr
+	}
+
+	if recentCount >= SelfEnrollMaxPerHour {
+		retrySec := int(math.Ceil(earliestRecent.Add(SelfEnrollWindow).Sub(nowUTC).Seconds()))
+		if retrySec < 1 {
+			retrySec = 1
+		}
+		return &SelfEnrollGrantResult{RetryAfterSec: retrySec}, ErrSelfEnrollRateLimited
+	}
+
+	supersededTag := "superseded:" + nowUTC.Format(time.RFC3339)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE member_enroll_grants
+		SET used_at=?
+		WHERE carpool_id=? AND member_id=? AND used_at='' AND issued_by != ?
+	`, supersededTag, carpoolID, memberID, EnrollIssuerAdmin); err != nil {
+		return nil, err
+	}
+	for _, pid := range pruneIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM member_enroll_grants WHERE id=?`, pid); err != nil {
+			return nil, err
+		}
+	}
+
+	plain, hash, _, err := GenerateSecretToken(enrollTokenPrefix)
+	if err != nil {
+		return nil, err
+	}
+	exp := nowUTC.Add(ttl)
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO member_enroll_grants(carpool_id, member_id, token_hash, expires_at, used_at, issued_by, created_at)
+		VALUES(?, ?, ?, ?, '', ?, ?)
+	`, carpoolID, memberID, hash, exp.Format(time.RFC3339Nano), normIssuer, nowUTC.Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+
+	var devCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM member_tokens WHERE carpool_id=? AND member_id=?`, carpoolID, memberID).Scan(&devCount); err != nil {
+		return nil, err
+	}
+	var placeholderCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM member_tokens
+		WHERE carpool_id=? AND member_id=?
+		  AND is_placeholder=1 AND device_id='' AND last_usage_at=''
+	`, carpoolID, memberID).Scan(&placeholderCount); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &SelfEnrollGrantResult{
+		EnrollToken:      plain,
+		ExpiresAt:        exp,
+		DeviceCount:      devCount,
+		MaxMemberDevices: cp.MaxMemberDevices,
+		AtDeviceLimit:    cp.MaxMemberDevices > 0 && devCount >= cp.MaxMemberDevices && placeholderCount == 0,
+	}, nil
 }
 
 // JoinCarpoolByCode 保持新成员零门槛 3 参数上车；已有成员必须通过 JoinCarpoolByCodeWithProof 提供凭据证明。
@@ -2889,11 +3293,7 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 	defer func() { _ = tx.Rollback() }()
 
 	codeHash := HashSecret(normCode)
-	cp, err := scanCarpool(tx.QueryRow(`
-		SELECT id, name, plan_name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
-		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
-		FROM carpools WHERE code_hash=?
-	`, codeHash))
+	cp, err := scanCarpool(tx.QueryRow(`SELECT `+carpoolSelectColumns+` FROM carpools WHERE code_hash=?`, codeHash))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrCarpoolNotFound
 	}
@@ -2966,6 +3366,11 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 				SELECT id FROM member_tokens WHERE carpool_id=? AND member_id=? AND token_hash=? LIMIT 1
 			`, cp.ID, memberID, HashSecret(bp)).Scan(&proofID)
 			if pErr == nil && proofID > 0 {
+				if _, uErr := tx.Exec(`
+					UPDATE member_tokens SET is_placeholder=0 WHERE id=? AND carpool_id=? AND member_id=?
+				`, proofID, cp.ID, memberID); uErr != nil {
+					return nil, uErr
+				}
 				proven = true
 			} else if pErr != nil && !errors.Is(pErr, sql.ErrNoRows) {
 				return nil, pErr
@@ -3021,21 +3426,52 @@ func (s *ServerStore) JoinCarpoolByCodeWithProof(rawCode, email, name, clientTyp
 		if tokID > 0 {
 			if _, err = tx.Exec(`
 				UPDATE member_tokens
-				SET token_hash=?, token_prefix=?, client_type=?, label=?, agent_os=?, agent_version=?, last_used_at=?
+				SET token_hash=?, token_prefix=?, client_type=?, label=?, device_id=?, agent_os=?, agent_version=?, last_used_at=?, is_placeholder=0
 				WHERE id=? AND carpool_id=? AND member_id=?
-			`, hash, prefix, ct, label, agentOS, agentVersion, now, tokID, cp.ID, memberID); err != nil {
+			`, hash, prefix, ct, label, deviceID, agentOS, agentVersion, now, tokID, cp.ID, memberID); err != nil {
 				return nil, err
 			}
 		} else {
-			tokRes, insertErr := tx.Exec(`
-				INSERT INTO member_tokens(
-					member_id, carpool_id, token_hash, token_prefix, client_type, label, device_id, account_match, agent_os, agent_version, created_at, last_used_at
-				) VALUES(?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?)
-			`, memberID, cp.ID, hash, prefix, ct, label, deviceID, agentOS, agentVersion, now, now)
-			if insertErr != nil {
-				return nil, insertErr
+			if cp.MaxMemberDevices > 0 {
+				var devCount int
+				if err = tx.QueryRow(`SELECT COUNT(1) FROM member_tokens WHERE carpool_id=? AND member_id=?`, cp.ID, memberID).Scan(&devCount); err != nil {
+					return nil, err
+				}
+				if devCount >= cp.MaxMemberDevices {
+					var placeholderID int64
+					pErr := tx.QueryRow(`
+						SELECT id FROM member_tokens
+						WHERE carpool_id=? AND member_id=?
+						  AND is_placeholder=1 AND device_id='' AND last_usage_at=''
+						ORDER BY id ASC LIMIT 1
+					`, cp.ID, memberID).Scan(&placeholderID)
+					if pErr == nil && placeholderID > 0 {
+						if _, uErr := tx.Exec(`
+							UPDATE member_tokens
+							SET token_hash=?, token_prefix=?, client_type=?, label=?, device_id=?, agent_os=?, agent_version=?, last_used_at=?, is_placeholder=0
+							WHERE id=? AND carpool_id=? AND member_id=?
+						`, hash, prefix, ct, label, deviceID, agentOS, agentVersion, now, placeholderID, cp.ID, memberID); uErr != nil {
+							return nil, uErr
+						}
+						tokID = placeholderID
+					} else if pErr != nil && !errors.Is(pErr, sql.ErrNoRows) {
+						return nil, pErr
+					} else {
+						return nil, fmt.Errorf("%w（上限 %d 台）", ErrMemberDeviceLimitReached, cp.MaxMemberDevices)
+					}
+				}
 			}
-			tokID, _ = tokRes.LastInsertId()
+			if tokID == 0 {
+				tokRes, insertErr := tx.Exec(`
+					INSERT INTO member_tokens(
+						member_id, carpool_id, token_hash, token_prefix, client_type, label, device_id, account_match, agent_os, agent_version, created_at, last_used_at
+					) VALUES(?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?)
+				`, memberID, cp.ID, hash, prefix, ct, label, deviceID, agentOS, agentVersion, now, now)
+				if insertErr != nil {
+					return nil, insertErr
+				}
+				tokID, _ = tokRes.LastInsertId()
+			}
 		}
 		protectCutoff := nowUTC.Add(-secondaryHeartbeatProtectWindow).Format(time.RFC3339)
 		var activeMatched int
@@ -3123,10 +3559,12 @@ func (s *ServerStore) UpdateMember(carpoolID, memberID int64, in MemberUpdateInp
 	tgUID := strings.TrimSpace(in.TGUserID)
 	res, err := s.db.Exec(`
 		UPDATE members
-		SET name=?, note=?, tg_user_id=?, tg_muted_until=CASE WHEN ?='' THEN '' ELSE tg_muted_until END,
+		SET name=?, note=?, tg_user_id=?,
+		    tg_bind_source=CASE WHEN ?='' THEN '' WHEN tg_user_id != ? THEN 'admin' ELSE tg_bind_source END,
+		    tg_muted_until=CASE WHEN ?='' THEN '' ELSE tg_muted_until END,
 		    role=?, share_weight=?, share_gemini_pct=?, share_3p_pct=?, enabled=?
 		WHERE carpool_id=? AND id=?
-	`, strings.TrimSpace(in.Name), strings.TrimSpace(in.Note), tgUID, tgUID,
+	`, strings.TrimSpace(in.Name), strings.TrimSpace(in.Note), tgUID, tgUID, tgUID, tgUID,
 		normalizeMemberRole(in.Role), in.ShareWeight, in.ShareGeminiPct, in.Share3PPct, enabledInt, carpoolID, memberID)
 	if err != nil {
 		return nil, err
@@ -3187,19 +3625,20 @@ func (s *ServerStore) ResetMemberTokenAndGrant(carpoolID, memberID int64, ttl ti
 	if _, err = tx.Exec(`DELETE FROM member_tokens WHERE carpool_id=? AND member_id=?`, carpoolID, memberID); err != nil {
 		return "", "", time.Time{}, err
 	}
-	if _, err = tx.Exec(`DELETE FROM member_enroll_grants WHERE carpool_id=? AND member_id=? AND used_at=''`, carpoolID, memberID); err != nil {
+	revokedTag := "revoked:" + now
+	if _, err = tx.Exec(`UPDATE member_enroll_grants SET used_at=? WHERE carpool_id=? AND member_id=? AND used_at=''`, revokedTag, carpoolID, memberID); err != nil {
 		return "", "", time.Time{}, err
 	}
 	if _, err = tx.Exec(`
-		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, client_type, label, account_match, agent_os, created_at, last_used_at)
-		VALUES(?, ?, ?, ?, 'go', '重置后默认设备', 'unknown', '', ?, ?)
+		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, client_type, label, account_match, agent_os, created_at, last_used_at, is_placeholder)
+		VALUES(?, ?, ?, ?, 'go', '重置后默认设备', 'unknown', '', ?, ?, 1)
 	`, memberID, carpoolID, hash, prefix, now, now); err != nil {
 		return "", "", time.Time{}, err
 	}
 	if _, err = tx.Exec(`
-		INSERT INTO member_enroll_grants(carpool_id, member_id, token_hash, expires_at, used_at, created_at)
-		VALUES(?, ?, ?, ?, '', ?)
-	`, carpoolID, memberID, enrHash, exp.Format(time.RFC3339Nano), now); err != nil {
+		INSERT INTO member_enroll_grants(carpool_id, member_id, token_hash, expires_at, used_at, issued_by, created_at)
+		VALUES(?, ?, ?, ?, '', ?, ?)
+	`, carpoolID, memberID, enrHash, exp.Format(time.RFC3339Nano), EnrollIssuerAdmin, now); err != nil {
 		return "", "", time.Time{}, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -3232,7 +3671,7 @@ func (s *ServerStore) GetMemberByDeviceTokenAt(plainToken string, now time.Time)
 	if err != nil || m == nil {
 		return m, 0, err
 	}
-	_, _ = s.db.Exec(`UPDATE member_tokens SET last_used_at=? WHERE id=? AND carpool_id=?`, now.UTC().Format(time.RFC3339), tokenID, carpoolID)
+	_, _ = s.db.Exec(`UPDATE member_tokens SET last_used_at=?, is_placeholder=0 WHERE id=? AND carpool_id=?`, now.UTC().Format(time.RFC3339), tokenID, carpoolID)
 	return m, tokenID, nil
 }
 
@@ -3271,7 +3710,7 @@ func (s *ServerStore) DeleteMemberDevice(carpoolID, memberID, tokenID int64) err
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return errors.New("未找到该设备凭据")
+		return ErrDeviceNotFound
 	}
 
 	var nextHash, nextPrefix string
@@ -5312,9 +5751,17 @@ func (s *ServerStore) ConsumeTGBindTokenContext(ctx context.Context, rawToken st
 	if strings.TrimSpace(curTG) != uid {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE members
-			SET tg_user_id=?, tg_notify_alerts=1, tg_notify_digest=1, tg_notify_pool_low=1, tg_muted_until=''
+			SET tg_user_id=?, tg_bind_source=?, tg_notify_alerts=1, tg_notify_digest=1, tg_notify_pool_low=1, tg_muted_until=''
 			WHERE carpool_id=? AND id=?
-		`, uid, carpoolID, memberID); err != nil {
+		`, uid, TGBindSourceToken, carpoolID, memberID); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE members
+			SET tg_bind_source=?
+			WHERE carpool_id=? AND id=?
+		`, TGBindSourceToken, carpoolID, memberID); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -5358,11 +5805,7 @@ func (s *ServerStore) BindMemberTGByCarpoolCodeContext(ctx context.Context, code
 	defer func() { _ = tx.Rollback() }()
 
 	codeHash := HashSecret(normCode)
-	cp, err := scanCarpool(tx.QueryRowContext(ctx, `
-		SELECT id, name, plan_name, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at,
-		       CASE WHEN code_enc <> '' THEN 1 ELSE 0 END
-		FROM carpools WHERE code_hash=?
-	`, codeHash))
+	cp, err := scanCarpool(tx.QueryRowContext(ctx, `SELECT `+carpoolSelectColumns+` FROM carpools WHERE code_hash=?`, codeHash))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, false, ErrCarpoolNotFound
 	}
@@ -5433,9 +5876,9 @@ func (s *ServerStore) BindMemberTGByCarpoolCodeContext(ctx context.Context, code
 
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE members
-		SET tg_user_id=?, tg_notify_alerts=1, tg_notify_digest=1, tg_notify_pool_low=1, tg_muted_until=''
+		SET tg_user_id=?, tg_bind_source=?, tg_notify_alerts=1, tg_notify_digest=1, tg_notify_pool_low=1, tg_muted_until=''
 		WHERE carpool_id=? AND id=?
-	`, uid, cp.ID, memberID); err != nil {
+	`, uid, TGBindSourceCode, cp.ID, memberID); err != nil {
 		return nil, nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -5456,7 +5899,7 @@ func (s *ServerStore) UnbindMemberTGContext(ctx context.Context, carpoolID, memb
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx, `
-		UPDATE members SET tg_user_id='', tg_muted_until='' WHERE carpool_id=? AND id=?
+		UPDATE members SET tg_user_id='', tg_bind_source='', tg_muted_until='' WHERE carpool_id=? AND id=?
 	`, carpoolID, memberID)
 	if err != nil {
 		return err

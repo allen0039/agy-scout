@@ -481,6 +481,29 @@ export function createRequestHandler(collector, opts = {}) {
           sendJson(res, 200, result);
           return;
         }
+
+        // 成员自助设备列表、解绑与 15 分钟一次性授权码签发代理路由
+        if (method === 'GET' && pathname === '/api/devices') {
+          const result = await collector.listMemberDevices();
+          sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/devices/enroll-grant') {
+          const result = await collector.createMemberEnrollGrant();
+          sendJson(res, 200, result);
+          return;
+        }
+        const devDelMatch = pathname.match(/^\/api\/devices\/([^/]+)$/);
+        if (method === 'DELETE' && devDelMatch) {
+          const rawId = devDelMatch[1];
+          if (!/^[1-9]\d*$/.test(rawId)) {
+            sendError(res, 400, '无效的设备 ID');
+            return;
+          }
+          const result = await collector.revokeMemberDevice(Number(rawId));
+          sendJson(res, 200, result);
+          return;
+        }
         if (method === 'POST' && pathname === '/api/open-telegram-link') {
           const body = await readJsonBody(req);
           const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';

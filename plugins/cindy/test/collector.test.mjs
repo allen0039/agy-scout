@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import test from 'node:test';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
@@ -399,5 +400,285 @@ test('collector auto-polls official quota on 60m idle fallback and due official_
     col.dispose();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('collector exposes listMemberDevices, createMemberEnrollGrant, and revokeMemberDevice', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-dev-rpc-'));
+  const revokedUrls = [];
+  try {
+    const transport = async (req) => {
+      if (req.url.endsWith('/api/carpool/join') && req.method === 'POST') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            carpool: { name: 'CindyPool', strict_account_match: true },
+            member: { email: 'alice@gmail.com', name: 'Alice', role: 'member' },
+            device_token: 'agys_dev_cindy_tok',
+            token_id: 1,
+          }),
+        };
+      }
+      if (req.url.includes('/api/dashboard')) {
+        return { status: 200, body: JSON.stringify(makeDashboardRaw()) };
+      }
+      if (req.url.endsWith('/api/member/devices') && req.method === 'GET') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            allow_member_self_enroll: true,
+            max_member_devices: 3,
+            device_count: 2,
+            current_token_id: 1,
+            devices: [
+              { id: 1, client_type: 'cindy', token_prefix: 'agys_1', is_current: true },
+              { id: 7, client_type: 'orca', token_prefix: 'agys_7', is_current: false },
+            ],
+          }),
+        };
+      }
+      if (req.url.endsWith('/api/member/enroll-grant') && req.method === 'POST') {
+        return {
+          status: 201,
+          body: JSON.stringify({
+            ok: true,
+            enroll_token: 'agys_enr_cindy_1234',
+            expires_at: '2027-01-02T11:00:00Z',
+            ttl_seconds: 900,
+            device_count: 2,
+            max_member_devices: 3,
+            at_device_limit: false,
+          }),
+        };
+      }
+      if (req.url.includes('/api/member/devices/') && req.method === 'DELETE') {
+        revokedUrls.push(req.url);
+        return { status: 200, body: JSON.stringify({ ok: true, deleted_token_id: 7 }) };
+      }
+      return { status: 404, body: '{}' };
+    };
+
+    const col = createCollector({
+      transport,
+      sourceRoots: [],
+      appStoragePath: path.join(dir, 'missing.json'),
+      stateFilePath: path.join(dir, 'cindy-plugin-state.json'),
+      authFilePath: path.join(dir, 'cindy-plugin-auth.json'),
+      autoStartBackground: false,
+    });
+    await col.joinWithCode(
+      { serverUrl: 'https://scout.example.com', email: 'alice@gmail.com', syncIntervalSec: 30 },
+      'agysaaaa11112222'
+    );
+    const list = await col.listMemberDevices();
+    assert.equal(list.device_count, 2);
+    assert.equal(list.max_member_devices, 3);
+    const grant = await col.createMemberEnrollGrant();
+    assert.equal(grant.enroll_token, 'agys_enr_cindy_1234');
+    await assert.rejects(() => col.revokeMemberDevice(0), /Invalid device ID/);
+    const rev = await col.revokeMemberDevice(7);
+    assert.equal(rev.deleted_token_id, 7);
+    assert.equal(revokedUrls.length, 1);
+    assert.ok(revokedUrls[0].endsWith('/api/member/devices/7'));
+    col.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('main-view.js 在身份切换与断开/重绑/保存配置时作废设备与 TG 状态，且不持久化新生成的授权码', () => {
+  const mv = fs.readFileSync(new URL('../plugin/main-view.js', import.meta.url), 'utf8');
+  assert.match(mv, /function\s+resetMemberDeviceState\s*\(\)/);
+  assert.match(mv, /function\s+resetTelegramState\s*\(\)/);
+  assert.match(mv, /const\s+identityChanged\s*=\s*Boolean\(state\.lastConnKey\s*&&\s*connKey\s*!==\s*state\.lastConnKey\);/);
+  assert.match(mv, /if\s*\(identityChanged\)\s*\{\s*resetTelegramState\(\);\s*resetMemberDeviceState\(\);/s);
+
+  for (const fnName of ['runSaveConfig', 'runRebind', 'runDisconnect']) {
+    const start = mv.indexOf(`async function ${fnName}(`);
+    assert.ok(start >= 0, `missing ${fnName}`);
+    const body = mv.slice(start, start + 1400);
+    assert.ok(body.includes('resetMemberDeviceState();'), `${fnName} must reset member device state`);
+    assert.ok(body.includes('resetTelegramState();'), `${fnName} must reset telegram state`);
+  }
+
+  const rebindStart = mv.indexOf('async function runRebind(');
+  const rebindBody = mv.slice(rebindStart, rebindStart + 1000);
+  assert.ok(rebindBody.includes('tokenInput.value = \'\';'), 'runRebind must clear mv-enrollToken input immediately');
+
+  // Newly generated self-service grants (devEnrollGrant) are strictly in-memory only.
+  const grantAssignLines = mv
+    .split('\n')
+    .filter((line) => line.includes('devEnrollGrant'));
+  assert.ok(grantAssignLines.length > 0);
+  for (const line of grantAssignLines) {
+    assert.ok(!line.includes('/secrets') && !line.includes('/kv') && !line.includes('localStorage'), `devEnrollGrant must never be persisted: ${line}`);
+  }
+});
+
+test('main-view.js 行为竞态：断开切换期间禁发授权码请求且丢弃旧连接与切号延迟响应', async () => {
+  const mvSrc = fs.readFileSync(new URL('../plugin/main-view.js', import.meta.url), 'utf8');
+  const rootEl = {
+    innerHTML: '',
+    contains: () => false,
+    querySelectorAll: () => [],
+  };
+  const posted = [];
+  let bcInstance = null;
+
+  class FakeBroadcastChannel {
+    constructor() {
+      this.onmessage = null;
+      bcInstance = this;
+    }
+    postMessage(msg) {
+      posted.push(msg);
+      if (msg.method === 'state/get' && this.onmessage) {
+        const reply = {
+          type: 'rpc-reply',
+          reqId: msg.reqId,
+          ok: true,
+          result: {
+            locale: 'zh-CN',
+            snapshot: {
+              connection: { status: 'connected', serverUrl: 'https://a.example.com', memberEmail: 'alice@a.com', tokenPrefix: 'agys_a' },
+              stats: {},
+              detectedAccount: {},
+            },
+          },
+        };
+        queueMicrotask(() => this.onmessage({ data: reply }));
+      }
+    }
+  }
+
+  const activeTimers = new Set();
+  const sandbox = {
+    BroadcastChannel: FakeBroadcastChannel,
+    document: {
+      hidden: false,
+      activeElement: null,
+      getElementById: (id) => (id === 'app' ? rootEl : null),
+    },
+    fetch: async (url) => {
+      if (url === '/app-context') {
+        return { ok: true, json: async () => ({ context: { uiLocale: 'zh-CN' } }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(() => {
+        activeTimers.delete(id);
+        fn();
+      }, ms);
+      activeTimers.add(id);
+      return id;
+    },
+    clearTimeout: (id) => {
+      activeTimers.delete(id);
+      clearTimeout(id);
+    },
+    setInterval: () => 0,
+    clearInterval: () => {},
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Map,
+    Set,
+    Promise,
+    Error,
+    RegExp,
+    JSON,
+    globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  try {
+    vm.runInNewContext(mvSrc, sandbox);
+    const mv = sandbox.__agyScoutCindyMainView;
+
+    const flushMicrotasks = () => new Promise((resolve) => setTimeout(resolve, 5));
+    await flushMicrotasks();
+    mv.state.configOpen = true;
+    mv.render();
+
+    const reply = (reqId, ok, resultOrErr) => {
+      bcInstance.onmessage({
+        data: ok
+          ? { type: 'rpc-reply', reqId, ok: true, result: resultOrErr }
+          : { type: 'rpc-reply', reqId, ok: false, error: resultOrErr },
+      });
+    };
+    const grantCalls = () => posted.filter((m) => m.method === 'devices/enrollGrant');
+
+    // 0. Unconfirmed policy (devStatus === null) keeps dev-grant disabled and sends zero RPCs.
+    mv.state.devStatus = null;
+    mv.render();
+    assert.match(rootEl.innerHTML, /data-action="dev-grant"[^>]*disabled/, '策略未确认前 dev-grant 必须保持禁用');
+    await mv.runDevEnrollGrant();
+    await flushMicrotasks();
+    assert.equal(grantCalls().length, 0, '策略未确认前不得发出 devices/enrollGrant 请求');
+
+    // 1. Confirm policy, start grant under identity A, then start runDisconnect -> button disabled, second grant blocked, delayed grant ignored.
+    mv.state.devStatus = { ok: true, allow_member_self_enroll: true, device_count: 1, max_member_devices: 2, devices: [] };
+    mv.render();
+    const pGrant1 = mv.runDevEnrollGrant();
+    await flushMicrotasks();
+    assert.equal(grantCalls().length, 1);
+    const reqGrant1 = grantCalls()[0];
+
+    const pDisc = mv.runDisconnect();
+    await flushMicrotasks();
+    const discReq = posted.find((m) => m.method === 'auth/disconnect');
+    assert.ok(discReq, 'runDisconnect 应发起 auth/disconnect RPC');
+    assert.match(rootEl.innerHTML, /data-action="dev-grant"[^>]*disabled/, '断开切换期间 dev-grant 按钮必须禁用');
+
+    await mv.runDevEnrollGrant();
+    await flushMicrotasks();
+    assert.equal(grantCalls().length, 1, '断开切换期间不得发出新的 devices/enrollGrant 请求');
+
+    reply(reqGrant1.reqId, true, { enroll_token: 'agys_enr_OLD_A', device_count: 1, max_member_devices: 2, at_device_limit: false });
+    await pGrant1;
+    assert.equal(mv.state.devEnrollGrant, null);
+    assert.ok(!rootEl.innerHTML.includes('agys_enr_OLD_A'));
+
+    reply(discReq.reqId, true, { connection: { status: 'unconfigured' }, stats: {}, detectedAccount: {} });
+    await pDisc;
+
+    // 2. Reconnect as A, confirm policy, start grant, switch directly to B via snapshot-updated -> delayed A grant discarded.
+    mv.applyIncoming({
+      snapshot: {
+        connection: { status: 'connected', serverUrl: 'https://a.example.com', memberEmail: 'alice@a.com', tokenPrefix: 'agys_a' },
+        stats: {},
+        detectedAccount: {},
+      },
+    });
+    mv.state.devStatus = { ok: true, allow_member_self_enroll: true, device_count: 1, max_member_devices: 2, devices: [] };
+    const pGrant2 = mv.runDevEnrollGrant();
+    await flushMicrotasks();
+    assert.equal(grantCalls().length, 2);
+    const reqGrant2 = grantCalls()[1];
+
+    bcInstance.onmessage({
+      data: {
+        type: 'snapshot-updated',
+        snapshot: {
+          connection: { status: 'connected', serverUrl: 'https://b.example.com', memberEmail: 'bob@b.com', tokenPrefix: 'agys_b' },
+          stats: {},
+          detectedAccount: {},
+        },
+      },
+    });
+    reply(reqGrant2.reqId, true, { enroll_token: 'agys_enr_STALE_A2', device_count: 1, max_member_devices: 2, at_device_limit: false });
+    await pGrant2;
+    assert.equal(mv.state.devEnrollGrant, null);
+    assert.ok(!rootEl.innerHTML.includes('agys_enr_STALE_A2'));
+  } finally {
+    for (const id of activeTimers) clearTimeout(id);
+    activeTimers.clear();
   }
 });
