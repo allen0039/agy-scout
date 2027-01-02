@@ -843,10 +843,9 @@ html, body {
 
 .overview-stat-val-row {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 4px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
 }
 
 .overview-stat-val {
@@ -1705,6 +1704,11 @@ th {
 /* Responsive Breakpoints */
 @media (max-width: 960px) {
   .dist-chips { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hero-grid { gap: 10px; }
+  .hero-grid .card { padding: 13px 14px; }
+}
+
+@media (max-width: 840px) {
   .hero-grid:not(.is-single-pool) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1718,6 +1722,7 @@ th {
 
 @media (max-width: 680px) {
   .hero-grid,
+  .hero-grid:not(.is-single-pool),
   .hero-grid.is-single-pool {
     grid-template-columns: 1fr;
   }

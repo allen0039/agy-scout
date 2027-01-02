@@ -967,7 +967,7 @@ code {
 /* KPI 概览网格 */
 .kpi-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.02fr) minmax(0, 1.43fr) minmax(0, 0.9fr);
+  grid-template-columns: minmax(0, 0.98fr) minmax(0, 1.48fr) minmax(0, 0.86fr);
   gap: 12px;
   margin-bottom: 12px;
 }
@@ -992,10 +992,9 @@ code {
 
 .kpi-summary-val-row {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 4px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
 }
 
 .kpi-mini-sub {
@@ -1875,17 +1874,25 @@ code {
 }
 
 /* 响应式适配 Magpie 中窄窗口 */
-@media (max-width: 920px) {
+@media (max-width: 960px) {
   .kpi-grid {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+    gap: 10px;
   }
 
-  .kpi-card-metrics {
-    grid-column: 1 / -1;
+  .kpi-card {
+    padding: 12px 13px;
   }
 
-  .kpi-card-metrics .kpi-mini-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+  .kpi-big {
+    font-size: 24px;
+  }
+
+  .kpi-mini-item {
+    padding: 5px 8px;
+  }
+
+  .kpi-mini-val {
+    font-size: 12.5px;
   }
 }
 
@@ -1914,6 +1921,20 @@ code {
 
   .members-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 780px) {
+  .kpi-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  }
+
+  .kpi-card-metrics {
+    grid-column: 1 / -1;
+  }
+
+  .kpi-card-metrics .kpi-mini-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 

@@ -3672,12 +3672,26 @@ test('Magpie 方案 A1 双池结构化元信息、左侧摘要瓷贴与响应式
   for (const id of ['team-stat-1-val', 'team-stat-2-val', 'pool-gemini-tags', 'pool-claude-tags']) {
     assert.ok(html.includes(`id="${id}"`), `dashboard.html 必须包含 #${id}`);
   }
-  assert.ok(css.includes('minmax(0, 1.02fr) minmax(0, 1.43fr) minmax(0, 0.9fr)'));
-  assert.ok(css.includes('@media (max-width: 920px)'));
+  assert.ok(css.includes('minmax(0, 0.98fr) minmax(0, 1.48fr) minmax(0, 0.86fr)'));
+  assert.ok(css.includes('@media (max-width: 960px)'));
+  assert.ok(css.includes('@media (max-width: 780px)'));
+  assert.ok(!css.includes('@media (max-width: 920px)'), 'Magpie 3列→2列断点应为 780px，避免常规窗口提前折行');
+  assert.match(css, /\.kpi-summary-val-row\s*\{[^}]*flex-direction:\s*column;/s);
   assert.ok(css.includes('@container (max-width: 310px)'));
   assert.match(css, /\.kpi-card-pools\s*\{[^}]*container-type:\s*inline-size;/s);
   const poolMetaRule = css.match(/\.pool-meta-sub\s*\{[^}]+\}/);
   assert.ok(poolMetaRule && poolMetaRule[0].includes('white-space: normal') && !poolMetaRule[0].includes('text-overflow: ellipsis'));
+
+  const webCss = fs.readFileSync(path.resolve(pageDir, '../../../web/static/css/style.css'), 'utf8');
+  const web840Idx = webCss.indexOf('@media (max-width: 840px)');
+  const web680Idx = webCss.indexOf('@media (max-width: 680px)');
+  const web960Block = webCss.slice(webCss.indexOf('@media (max-width: 960px)'), web840Idx);
+  assert.ok(web840Idx > 0 && web680Idx > web840Idx, 'Web CSS 应在 840px 折成 2 列且 680px 位于其后');
+  assert.ok(!web960Block.includes('grid-template-columns: repeat(2, minmax(0, 1fr));\n  }'), 'Web CSS 不应在 960px 提前将 hero-grid 折成 2 列');
+  assert.doesNotMatch(web960Block, /\.hero-grid:not\(\.is-single-pool\)/, 'Web CSS hero-grid 折叠应位于 840px 断点');
+  const web680Block = webCss.slice(web680Idx, webCss.indexOf('@media (max-width: 860px)'));
+  assert.match(web680Block, /\.hero-grid:not\(\.is-single-pool\)[^{]*\{[^}]*grid-template-columns:\s*1fr;/s, 'Web CSS <=680px 需匹配 :not(.is-single-pool) 优先级以覆盖 840px 两列规则');
+  assert.match(webCss, /\.overview-stat-val-row\s*\{[^}]*flex-direction:\s*column;/s);
 
   const sandbox = {
     URL,
@@ -3849,4 +3863,76 @@ test('Magpie 方案 A1 双池结构化元信息、左侧摘要瓷贴与响应式
   assert.equal(cdWrites, 1);
   assert.equal(titleWrites, 1);
   assert.match(fakeCdEl.textContent, /4天 15小时后重置/);
+
+  // resolveTeamSummaryTiles: 静态参考额优先读 reference_cap_usd（而非有效估算 pool_cap_usd）
+  const dynamicTiles = helpers.resolveTeamSummaryTiles(
+    {
+      total_cost_usd: 274.52,
+      effective_cap_source: 'mixed',
+      effective_pool_cap_usd: 1873.21,
+      pool_cap_usd: 1873.21,
+      reference_cap_usd: 2450,
+      enabled_members: 4,
+    },
+    4,
+    false,
+    false,
+  );
+  assert.equal(dynamicTiles.stat1Label, '剩余估算');
+  assert.equal(dynamicTiles.stat1Val, '$1,598.69');
+  assert.equal(dynamicTiles.stat1Sub, '参 $2,450');
+  assert.ok(
+    dynamicTiles.capSubTitle.includes('Gemini 与 Claude/GPT 池校准状态不同') &&
+      dynamicTiles.capSubTitle.includes('静态参考满池 $2450.00'),
+    `mixed capSubTitle 应同时包含混合说明与静态参考满池，实际: ${dynamicTiles.capSubTitle}`,
+  );
+  assert.equal(dynamicTiles.stat2Label, '人均已用');
+  assert.equal(dynamicTiles.stat2Val, '$68.63');
+  assert.equal(dynamicTiles.stat2Sub, '4 人均摊');
+
+  const calTiles = helpers.resolveTeamSummaryTiles(
+    {
+      total_cost_usd: 200,
+      effective_cap_source: 'calibrated',
+      effective_pool_cap_usd: 2000,
+      pool_cap_usd: 2000,
+      reference_cap_usd: 2450,
+      enabled_members: 4,
+    },
+    4,
+    false,
+    false,
+  );
+  assert.equal(calTiles.capSubTitle, '静态参考满池 $2450.00');
+  assert.ok(appSource.includes('capSubEl.title = tiles.capSubTitle;'), 'renderDashboard 应复用 tiles.capSubTitle');
+
+  const fallbackTiles = helpers.resolveTeamSummaryTiles(
+    {
+      total_cost_usd: 100,
+      effective_cap_source: 'reference',
+      pool_cap_usd: 2450,
+      enabled_members: 2,
+    },
+    2,
+    false,
+    false,
+  );
+  assert.equal(fallbackTiles.stat1Label, '剩余参考');
+  assert.equal(fallbackTiles.stat1Sub, '满池 $2,450');
+  assert.equal(fallbackTiles.capSubTitle, '');
+
+  const ledgerTiles = helpers.resolveTeamSummaryTiles(
+    {
+      total_cost_usd: 120,
+      pool_cap_usd: 350,
+      enabled_members: 4,
+    },
+    4,
+    true,
+    true,
+  );
+  assert.equal(ledgerTiles.stat1Label, '人均消耗');
+  assert.equal(ledgerTiles.stat2Label, '参考日均');
+  assert.equal(ledgerTiles.stat2Val, '$350');
+  assert.equal(ledgerTiles.stat2Sub, '仅供参考');
 });

@@ -1771,6 +1771,51 @@
     return `已报 ${fmtUSD(p.cost_usd)} · 参考 ${fmtUSD(refCap)} · ${impliedTxt}${cycleStartTxt}${cycleResetTxt}${resetTxt}${srcTxt}`;
   }
 
+  function resolveTeamSummaryTiles(team = {}, memberCount = 0, isLedger = false, isTodayLedger = false) {
+    const t = team || {};
+    const teamEffDynamic =
+      (t.effective_cap_source === 'calibrated' || t.effective_cap_source === 'estimated' || t.effective_cap_source === 'mixed') &&
+      Number(t.effective_pool_cap_usd || 0) > 0;
+    const teamEffCap = teamEffDynamic ? Number(t.effective_pool_cap_usd) : Number(t.pool_cap_usd || 0);
+    const teamRefCap = Number(t.reference_cap_usd ?? t.pool_cap_usd ?? 0);
+    const memberDivisor = Math.max(1, Number(t.enabled_members || memberCount || 1));
+    const totalTeamSpend = Number(t.total_cost_usd || 0);
+    const enabledCount = Number(t.enabled_members || 0);
+    if (isLedger) {
+      return {
+        capSubTitle: '仅供参考，不作为默认告警上限',
+        stat1Label: '人均消耗',
+        stat1Val: fmtUsdComma(totalTeamSpend / memberDivisor),
+        stat1Sub: `${enabledCount} 人启用`,
+        stat2Label: isTodayLedger ? '参考日均' : '参考月均',
+        stat2Val: fmtUsdPoolCap(teamEffCap),
+        stat2Sub: '仅供参考',
+      };
+    }
+    const staticRefNote = teamRefCap > 0 ? `静态参考满池 ${fmtUSD(teamRefCap)}` : '';
+    const capSubTitle =
+      t.effective_cap_source === 'mixed'
+        ? [describeCapSource('mixed'), staticRefNote].filter(Boolean).join(' · ')
+        : teamEffDynamic
+          ? staticRefNote
+          : '';
+    const estRem = Math.max(0, teamEffCap - totalTeamSpend);
+    return {
+      capSubTitle,
+      stat1Label: teamEffDynamic ? '剩余估算' : '剩余参考',
+      stat1Val: fmtUsdComma(estRem),
+      stat1Sub:
+        teamEffDynamic && teamRefCap > 0
+          ? `参 ${fmtUsdRefPill(teamRefCap)}`
+          : teamRefCap > 0
+            ? `满池 ${fmtUsdRefPill(teamRefCap)}`
+            : '',
+      stat2Label: '人均已用',
+      stat2Val: fmtUsdComma(totalTeamSpend / memberDivisor),
+      stat2Sub: `${enabledCount} 人均摊`,
+    };
+  }
+
   function renderDashboard(resp) {
     state.lastDashboardResp = resp || null;
     const loadingEl = byId('dashboard-loading');
@@ -1855,11 +1900,14 @@
     const teamEffPct =
       teamEffCap > 0 ? (Number(team.total_cost_usd || 0) / teamEffCap) * 100 : Number(team.usage_pct_of_cap || 0);
 
+    const members = Array.isArray(d.members) ? d.members : [];
+    const tiles = resolveTeamSummaryTiles(team, members.length, isLedger, isTodayLedger);
+
     byId('team-total-cost').textContent = fmtUSD(team.total_cost_usd);
     const capSubEl = byId('team-cap-sub');
+    capSubEl.title = tiles.capSubTitle;
     if (isLedger) {
       capSubEl.textContent = `${isTodayLedger ? '参考日均' : '参考月均'} ${fmtUSD(teamEffCap)}`;
-      capSubEl.title = '仅供参考，不作为默认告警上限';
       byId('team-cap-label').textContent = isTodayLedger
         ? '今日累计消费（自然日账单，不随周重置清零）'
         : '30d 累计消费（纯账单记录，不触发 Bot 告警）';
@@ -1873,9 +1921,6 @@
             ? `/ 混合估算 ≈ ${fmtUSD(teamEffCap)}`
             : `/ ${teamCapTag} ≈ ${fmtUSD(teamEffCap)}`)
         : `/ 参考 ${fmtUSD(team.pool_cap_usd)}`;
-      capSubEl.title = team.effective_cap_source === 'mixed'
-        ? describeCapSource('mixed')
-        : (teamEffDynamic ? `静态参考满池 ${fmtUSD(team.pool_cap_usd)}` : '');
       byId('team-cap-label').textContent =
         state.pool === 'all' ? '全队已上报消耗（两池独立计额）' : team.cap_label || '总池子容量';
 
@@ -1899,37 +1944,16 @@
       teamBar.className = `progress-fill ${teamDanger ? 'fill-danger' : teamWarn ? 'fill-warn' : 'fill-primary'}`;
     }
 
-    const members = Array.isArray(d.members) ? d.members : [];
-    const memberDivisor = Math.max(1, Number(team.enabled_members || members.length || 1));
-    const totalTeamSpend = Number(team.total_cost_usd || 0);
     const setText = (id, text) => {
       const el = byId(id);
       if (el) el.textContent = text;
     };
-    if (isLedger) {
-      setText('team-stat-1-label', '人均消耗');
-      setText('team-stat-1-val', fmtUsdComma(totalTeamSpend / memberDivisor));
-      setText('team-stat-1-sub', `${Number(team.enabled_members || 0)} 人启用`);
-      setText('team-stat-2-label', isTodayLedger ? '参考日均' : '参考月均');
-      setText('team-stat-2-val', fmtUsdPoolCap(teamEffCap));
-      setText('team-stat-2-sub', '仅供参考');
-    } else {
-      const estRem = Math.max(0, teamEffCap - totalTeamSpend);
-      setText('team-stat-1-label', teamEffDynamic ? '剩余估算' : '剩余参考');
-      setText('team-stat-1-val', fmtUsdComma(estRem));
-      const poolRefCap = Number(team.pool_cap_usd || 0);
-      setText(
-        'team-stat-1-sub',
-        teamEffDynamic && poolRefCap > 0
-          ? `参 ${fmtUsdRefPill(poolRefCap)}`
-          : poolRefCap > 0
-            ? `满池 ${fmtUsdRefPill(poolRefCap)}`
-            : '',
-      );
-      setText('team-stat-2-label', '人均已用');
-      setText('team-stat-2-val', fmtUsdComma(totalTeamSpend / memberDivisor));
-      setText('team-stat-2-sub', `${Number(team.enabled_members || 0)} 人均摊`);
-    }
+    setText('team-stat-1-label', tiles.stat1Label);
+    setText('team-stat-1-val', tiles.stat1Val);
+    setText('team-stat-1-sub', tiles.stat1Sub);
+    setText('team-stat-2-label', tiles.stat2Label);
+    setText('team-stat-2-val', tiles.stat2Val);
+    setText('team-stat-2-sub', tiles.stat2Sub);
 
     const bothCost = Math.max(0, safeNum(gPool.cost_usd)) + Math.max(0, safeNum(cPool.cost_usd));
     const renderPoolRow = (poolData, valId, barId, metaId, tagsId, defaultFillCls) => {
@@ -3011,6 +3035,7 @@
     fmtResetCountdown,
     formatPoolMetaSummary,
     buildPoolMetaModel,
+    resolveTeamSummaryTiles,
     updatePoolMetaElement,
     refreshSinglePoolCountdown,
     formatCapConfidenceLabel,
