@@ -3036,6 +3036,83 @@ test('renderMemberCard 在 all 模式保留独立 G/C 条并渲染参考行、�
   assert.ok(heroMismatch.includes('偏差超过 2.5 倍'))
 })
 
+test('Orca 方案 A1 统一双行池元信息、上次重置与 Claude 副条实时倒计时', async () => {
+  const { renderSharedPoolHero } = await import('./panel.ts')
+  const nowMs = Date.parse('2027-01-02T11:00:00Z')
+  const hero = renderSharedPoolHero(
+    'all',
+    {
+      pool: 'gemini',
+      label: 'Gemini 池',
+      cost_usd: 251.2,
+      spent_usd: 251.2,
+      cap_usd: 2400,
+      reference_cap_usd: 2400,
+      effective_cap_usd: 1957.86,
+      implied_pool_usd: 1957.86,
+      cap_source: 'calibrated',
+      cap_confidence: 'blended',
+      usage_pct_of_cap: 12,
+      event_count: 42,
+      cap_5h_usd: 600,
+      cap_7d_usd: 2400,
+      official_available: true,
+      official_remaining_pct: 88,
+      official_used_pct: 12,
+      official_reset_at: '2027-01-07T02:38:00Z',
+      official_source: 'cli',
+      cycle_reset_at: '2027-01-01T23:57:00Z',
+      cycle_reset_reason: 'official_refill'
+    },
+    {
+      pool: 'claude_gpt',
+      label: 'Claude 池',
+      cost_usd: 10,
+      cap_usd: 50,
+      usage_pct_of_cap: 20,
+      event_count: 5,
+      cap_5h_usd: 25,
+      cap_7d_usd: 50,
+      official_available: true,
+      official_remaining_pct: 80,
+      official_used_pct: 20,
+      official_reset_at: '2027-01-03T12:00:00Z'
+    },
+    4,
+    'remaining',
+    nowMs
+  )
+  assert.ok(!hero.includes('aq-hero-foot-text'), '配额模式不应再渲染重复的 aq-hero-foot 行')
+  assert.ok(hero.includes('$251.20') && hero.includes('$1,958') && hero.includes('参 $2,400'))
+  assert.ok(hero.includes('上次重置') && hero.includes('（跟随重置）'))
+  assert.ok(hero.includes('下次 '))
+  assert.ok(hero.includes('aq-subpool-cd') && hero.includes('data-reset-iso="2027-01-03T12:00:00Z"'))
+
+  const idle = renderSharedPoolHero(
+    'gemini',
+    {
+      pool: 'gemini',
+      label: 'Gemini 池',
+      cost_usd: 0,
+      cap_usd: 50,
+      reference_cap_usd: 50,
+      effective_cap_usd: 50,
+      cap_source: 'reference',
+      usage_pct_of_cap: 0,
+      event_count: 0,
+      cap_5h_usd: 25,
+      cap_7d_usd: 50,
+      official_available: false
+    },
+    undefined,
+    4,
+    'remaining',
+    nowMs
+  )
+  assert.ok(!idle.includes('aq-pool-meta-line is-sub'), '无重置与来源时不得渲染空白第二行')
+  assert.ok(idle.includes('>参考<'))
+})
+
 test('Orca 成员卡片进度条使用 subgrid 自适应右列与防遮挡兜底', () => {
   const supportsIdx = PANEL_CSS.indexOf('@supports (grid-template-columns: subgrid)')
   assert.ok(supportsIdx > 0, 'PANEL_CSS 应包含 @supports (grid-template-columns: subgrid)')

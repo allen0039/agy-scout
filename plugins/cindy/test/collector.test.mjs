@@ -677,6 +677,59 @@ test('main-view.js 行为竞态：断开切换期间禁发授权码请求且丢�
     await pGrant2;
     assert.equal(mv.state.devEnrollGrant, null);
     assert.ok(!rootEl.innerHTML.includes('agys_enr_STALE_A2'));
+
+    // 3. Shared pool hero unified 2-line meta (zh-CN & en), idle empty-row omission, and Claude live countdown.
+    const gemFull = {
+      pool: 'gemini',
+      cost_usd: 251.2,
+      spent_usd: 251.2,
+      cap_usd: 2400,
+      reference_cap_usd: 2400,
+      effective_cap_usd: 1957.86,
+      implied_pool_usd: 1957.86,
+      cap_source: 'calibrated',
+      cap_confidence: 'blended',
+      official_available: true,
+      official_remaining_pct: 88,
+      official_used_pct: 12,
+      official_reset_at: '2027-01-07T02:38:00Z',
+      official_source: 'cli',
+      cycle_reset_at: '2027-01-01T23:57:00Z',
+      cycle_reset_reason: 'official_refill',
+    };
+    const claFull = {
+      pool: 'claude_gpt',
+      cost_usd: 10,
+      cap_usd: 50,
+      official_available: true,
+      official_remaining_pct: 80,
+      official_used_pct: 20,
+      official_reset_at: '2027-01-03T12:00:00Z',
+    };
+    mv.state.locale = 'zh-CN';
+    const zhHero = mv.renderSharedPoolHero('all', gemFull, claFull, 4, 'remaining');
+    assert.ok(!zhHero.includes('aq-hero-foot-text'), '配额模式不应再渲染重复 aq-hero-foot 行');
+    assert.ok(zhHero.includes('$251.20') && zhHero.includes('$1,958') && zhHero.includes('参 $2,400'));
+    assert.ok(zhHero.includes('上次重置') && zhHero.includes('（跟随重置）'));
+    assert.ok(zhHero.includes('下次 '));
+    assert.ok(zhHero.includes('aq-subpool-cd') && zhHero.includes('data-reset-iso="2027-01-03T12:00:00Z"'));
+
+    mv.state.locale = 'en';
+    const enHero = mv.renderSharedPoolHero('all', gemFull, claFull, 4, 'remaining');
+    assert.ok(enHero.includes('Ref $2,400'));
+    assert.ok(enHero.includes('Last reset') && enHero.includes('(Refill)'));
+    assert.ok(enHero.includes('Next '));
+
+    mv.state.locale = 'zh-CN';
+    const idleHero = mv.renderSharedPoolHero(
+      'gemini',
+      { pool: 'gemini', cost_usd: 0, cap_usd: 50, reference_cap_usd: 50, effective_cap_usd: 50, cap_source: 'reference', official_available: false },
+      null,
+      4,
+      'remaining'
+    );
+    assert.ok(!idleHero.includes('aq-pool-meta-line is-sub'), '闲置池无重置与来源时不得渲染空白第二行');
+    assert.ok(idleHero.includes('>参考<'));
   } finally {
     for (const id of activeTimers) clearTimeout(id);
     activeTimers.clear();

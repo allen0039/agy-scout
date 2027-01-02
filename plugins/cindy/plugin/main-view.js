@@ -30,6 +30,12 @@
       '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4.5" height="16" rx="1.2"/><rect x="13.5" y="4" width="4.5" height="16" rx="1.2"/></svg>',
     play:
       '<svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
+    clock:
+      '<svg class="aq-pool-meta-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.6V8l2.3 1.4"/></svg>',
+    resetIcon:
+      '<svg class="aq-pool-meta-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.7"/><path d="M13.2 2.8v2.7h-2.7"/></svg>',
+    info:
+      '<svg class="aq-pool-meta-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.6"/><path d="M8 5.1h.01"/></svg>',
   };
 
   const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
@@ -414,6 +420,56 @@
         if (pool.cycle_reset_reason === 'manual_reset') {
           return zh ? `已于 ${resetShort} 手动归零` : `Manually reset at ${resetShort}`;
         }
+      }
+    }
+    if (pool.cycle_start_is_override && pool.effective_cycle_start) {
+      const cycleShort = formatResetShort(pool.effective_cycle_start);
+      if (cycleShort) return zh ? `自 ${cycleShort} 起算` : `Since ${cycleShort}`;
+    }
+    return '';
+  }
+
+  function formatCommaInt(n) {
+    return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  function formatUsdPoolCap(value) {
+    const n = Number(value || 0);
+    if (!Number.isFinite(n) || n <= 0) return '$0.00';
+    if (n >= 100) return `$${formatCommaInt(n)}`;
+    return formatUsd(n);
+  }
+
+  function formatUsdRefBadge(value) {
+    const n = Number(value || 0);
+    if (!Number.isFinite(n) || n <= 0) return '$0';
+    if (n >= 100) return `$${formatCommaInt(n)}`;
+    if (Math.abs(n - Math.round(n)) < 0.005) return `$${Math.round(n)}`;
+    return `$${n.toFixed(2)}`;
+  }
+
+  function formatPoolLastResetLine(pool) {
+    if (!pool) return '';
+    const zh = isZh();
+    if (pool.cycle_reset_at) {
+      const resetShort = formatResetShort(pool.cycle_reset_at);
+      if (resetShort) {
+        if (zh) {
+          const verb =
+            pool.cycle_reset_reason === 'official_refill'
+              ? '跟随重置'
+              : pool.cycle_reset_reason === 'official_rollover'
+                ? '自然重置'
+                : '手动归零';
+          return `上次重置 ${resetShort}（${verb}）`;
+        }
+        const verbEn =
+          pool.cycle_reset_reason === 'official_refill'
+            ? 'Refill'
+            : pool.cycle_reset_reason === 'official_rollover'
+              ? 'Natural'
+              : 'Manual';
+        return `Last reset ${resetShort} (${verbEn})`;
       }
     }
     if (pool.cycle_start_is_override && pool.effective_cycle_start) {
@@ -1289,17 +1345,49 @@
         const cResetTag = formatPoolCycleResetTag(claudePool);
         const cCapPart = cImplied > 0 ? `${cTag} ${formatUsdCompact(cImplied)}` : `${zh ? '参' : 'Ref'} ${formatUsdCompact(claudePool.cap_usd)}`;
         const rightText = `${cDisp.subBadgePrefix} · ${formatUsd(claudePool.cost_usd)} / ${cCapPart}`;
+        const cResetCd =
+          claudePool.official_available && claudePool.official_reset_at
+            ? formatResetCountdown(claudePool.official_reset_at)
+            : '';
+        const cResetAbs =
+          claudePool.official_available && claudePool.official_reset_at
+            ? formatResetShort(claudePool.official_reset_at)
+            : '';
+        const cResetPart = cResetCd && cResetAbs ? `${cResetCd} (${cResetAbs})` : cResetCd || cResetAbs;
         claudeSubHtml = `
           <div class="aq-subpool-row">
             <span class="aq-subpool-name"><span class="aq-pool-dot tone-claude"></span>${esc(zh ? 'Claude 池' : 'Claude')}</span>
             <div class="aq-subpool-bar-wrap"><div class="aq-bar-track aq-bar-thin"><div class="aq-bar-fill ${cFillCls}" style="width:${cDisp.barWidthPct}%"></div></div></div>
             <span class="aq-subpool-val aq-num">${esc(rightText)}</span>
             ${hasCapMismatch(claudePool) ? `<span class="aq-mini-pill tone-warn aq-mismatch-pill" title="${esc(metaSummary.mismatchTitle)}">${esc(metaSummary.mismatchLabel)}</span>` : ''}
-            ${cResetTag ? `<span class="aq-subpool-val aq-num aq-subpool-reset">${esc(cResetTag)}</span>` : ''}
+            ${cResetTag ? `<span class="aq-subpool-val aq-num aq-subpool-reset" title="${esc(cResetTag)}">${esc(cResetTag)}</span>` : ''}
+            ${cResetCd ? `<span class="aq-subpool-cd aq-num" data-reset-iso="${esc(claudePool.official_reset_at || '')}" title="${esc(cResetPart)}">${SVG.clock}<span class="aq-hero-reset-cd">${esc(cResetCd)}</span></span>` : ''}
           </div>
         `;
       }
     }
+
+    const displayCap = hasDynamicCap && impliedUsd > 0 ? impliedUsd : refCapUsd;
+    const refPillText =
+      hasDynamicCap && refCapUsd > 0 && Math.abs(displayCap - refCapUsd) > 0.5
+        ? `${zh ? '参' : 'Ref'} ${formatUsdRefBadge(refCapUsd)}`
+        : !hasDynamicCap && refCapUsd > 0
+          ? (zh ? '参考' : 'Ref')
+          : '';
+    const line1Right =
+      capConfidence === 'early' && samplePct > 0
+        ? (zh ? `推算样本 ${samplePct.toFixed(1)}%` : `Sample ${samplePct.toFixed(1)}%`)
+        : capConfidence === 'historical'
+          ? (zh ? '沿用上周期基线' : 'Previous baseline')
+          : displayMode === 'used'
+            ? (zh ? `剩余 ${formatPercent(disp.remainingPct)}` : `${formatPercent(disp.remainingPct)} left`)
+            : (zh ? `已用 ${formatPercent(disp.usedPct)}` : `${formatPercent(disp.usedPct)} used`);
+    const lastResetLine = formatPoolLastResetLine(primaryPool);
+    const srcRaw =
+      primaryPool
+        ? (primaryPool.official_source || primaryPool.source || (hasOfficial ? primaryPool.quota_source : ''))
+        : '';
+    const srcLabel = !isLedger ? formatOfficialSourceLabel(srcRaw) : '';
 
     return `
       <section class="aq-card aq-hero-card">
@@ -1307,7 +1395,7 @@
           <div class="aq-hero-title-wrap">
             <span class="aq-pool-dot ${primaryDotTone}"></span>
             <span class="aq-hero-title">${esc(primaryLabel)}</span>
-            <span class="aq-mini-pill ${!isLedger && hasOfficial ? 'tone-ok' : 'tone-muted'}">${esc(sourceLabel)}</span>
+            <span class="aq-mini-pill ${!isLedger && hasOfficial ? 'tone-ok' : 'tone-muted'}${!isLedger && hasDynamicCap ? ' has-info' : ''}" title="${esc(metaSummary.full)}">${esc(sourceLabel)}${!isLedger && hasDynamicCap ? SVG.info : ''}</span>
             ${!isLedger && metaSummary.mismatch ? `<span class="aq-mini-pill tone-warn aq-mismatch-pill" title="${esc(metaSummary.mismatchTitle)}">${esc(metaSummary.mismatchLabel)}</span>` : ''}
           </div>
           ${
@@ -1316,8 +1404,8 @@
               : hasOfficial
                 ? resetCountdown
                   ? `<div class="aq-hero-reset-stack" data-reset-iso="${esc(resetIso)}" title="${esc(resetShort || resetCountdown)}">
-                       <span class="aq-hero-reset-cd">${esc(resetCountdown)}</span>
-                       ${resetShort ? `<span class="aq-hero-reset-abs aq-num">${esc(resetShort)}</span>` : ''}
+                       <span class="aq-hero-reset-cd-row">${SVG.clock}<span class="aq-hero-reset-cd">${esc(resetCountdown)}</span></span>
+                       ${resetShort ? `<span class="aq-hero-reset-abs aq-num">${esc(zh ? `下次 ${resetShort}` : `Next ${resetShort}`)}</span>` : ''}
                      </div>`
                   : `<span class="aq-hero-reset aq-num">${esc(zh ? '实时校准' : 'Calibrated')}</span>`
                 : `<button type="button" class="aq-btn-ghost aq-btn-xs" data-action="sync-official" data-focus-key="hero:sync-official" ${state.syncingOfficial ? 'disabled' : ''}>${esc(state.syncingOfficial ? (zh ? '上传中…' : 'Syncing…') : (zh ? '上传官方余量' : 'Sync official'))}</button>`
@@ -1365,16 +1453,30 @@
           <div class="aq-bar-fill ${heroFillCls}" style="width:${isLedger ? primarySharePct : disp.barWidthPct}%"></div>
         </div>
 
-        <div class="aq-hero-foot aq-num">
-          <span class="aq-hero-foot-text" title="${esc(heroFootText)}">${esc(heroFootText)}</span>
-        </div>
         ${
-          !isLedger && (metaSummary.line1 || metaSummary.line2)
-            ? `<div class="aq-hero-meta-strip aq-num" title="${esc(metaSummary.full)}">
-                 ${metaSummary.line1 ? `<span class="aq-hero-meta-line">${esc(metaSummary.line1)}</span>` : ''}
-                 ${metaSummary.line2 ? `<span class="aq-hero-meta-line">${esc(metaSummary.line2)}</span>` : ''}
+          isLedger
+            ? `<div class="aq-hero-foot aq-num">
+                 <span class="aq-hero-foot-text" title="${esc(heroFootText)}">${esc(heroFootText)}</span>
                </div>`
-            : ''
+            : `<div class="aq-hero-meta-strip aq-num" title="${esc(metaSummary.full)}">
+                 <div class="aq-pool-meta-line">
+                   <span class="aq-pool-meta-left">
+                     <span class="aq-pool-meta-spent">${esc(formatUsd(costUsd))}</span>
+                     <span class="aq-pool-meta-sep">/</span>
+                     <span class="aq-pool-meta-cap">${esc(formatUsdPoolCap(displayCap))}</span>
+                     ${refPillText ? `<span class="aq-pool-meta-ref-pill" title="${esc(refCapUsd > 0 ? (zh ? `静态参考上限 ${formatUsd(refCapUsd)}` : `Ref cap ${formatUsd(refCapUsd)}`) : '')}">${esc(refPillText)}</span>` : ''}
+                   </span>
+                   <span class="aq-pool-meta-right">${esc(line1Right)}</span>
+                 </div>
+                 ${
+                   lastResetLine || srcLabel
+                     ? `<div class="aq-pool-meta-line is-sub">
+                          ${lastResetLine ? `<span class="aq-pool-meta-left">${SVG.resetIcon}<span class="aq-pool-meta-reset-text">${esc(lastResetLine)}</span></span>` : ''}
+                          ${srcLabel ? `<span class="aq-pool-meta-right${lastResetLine ? '' : ' is-solo'}"><span class="aq-micro-pill">${esc(srcLabel)}</span></span>` : ''}
+                        </div>`
+                     : ''
+                 }
+               </div>`
         }
         ${claudeSubHtml}
       </section>
@@ -2227,6 +2329,7 @@
       runDevEnrollGrant,
       runDevRevoke,
       loadMemberDevices,
+      renderSharedPoolHero,
     };
   }
 

@@ -725,6 +725,49 @@ export function formatPoolCycleResetTag(pool: PoolSummary | undefined): string {
   return ''
 }
 
+function formatCommaInt(n: number): string {
+  return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+/** 格式化池容量（>=100 用千分位整数，如 $1,958；<100 保留两位小数，如 $50.00）。 */
+export function formatUsdPoolCap(value: number | undefined): string {
+  const n = Number(value ?? 0)
+  if (!Number.isFinite(n) || n <= 0) return '$0.00'
+  if (n >= 100) return `$${formatCommaInt(n)}`
+  return formatUsd(n)
+}
+
+/** 格式化参考胶囊金额（>=100 用千分位整数，如 $2,400）。 */
+export function formatUsdRefBadge(value: number | undefined): string {
+  const n = Number(value ?? 0)
+  if (!Number.isFinite(n) || n <= 0) return '$0'
+  if (n >= 100) return `$${formatCommaInt(n)}`
+  if (Math.abs(n - Math.round(n)) < 0.005) return `$${Math.round(n)}`
+  return `$${n.toFixed(2)}`
+}
+
+/** 格式化双行池元信息第二行左侧「上次重置」文案（无数据返回空串）。 */
+export function formatPoolLastResetLine(pool: PoolSummary | undefined): string {
+  if (!pool) return ''
+  if (pool.cycle_reset_at) {
+    const resetShort = formatResetShort(pool.cycle_reset_at)
+    if (resetShort) {
+      const verb =
+        pool.cycle_reset_reason === 'official_refill'
+          ? '跟随重置'
+          : pool.cycle_reset_reason === 'official_rollover'
+            ? '自然重置'
+            : '手动归零'
+      return `上次重置 ${resetShort}（${verb}）`
+    }
+  }
+  if (pool.cycle_start_is_override && pool.effective_cycle_start) {
+    const cycleShort = formatResetShort(pool.effective_cycle_start)
+    if (cycleShort) return `自 ${cycleShort} 起算`
+  }
+  return ''
+}
+
 /** 格式化池子卡片底部说明（兼容手动起算时间与动态容量推算说明）。 */
 export function formatPoolFootLine(
   pool: PoolSummary | undefined,

@@ -1443,14 +1443,14 @@ func TestBotCommandsSyncAndUsernameWarmup(t *testing.T) {
 		switch sc.scopeType {
 		case "all_private_chats":
 			hasPriv = true
-			for _, want := range []string{",bind,", ",unbind,", ",notify,", ",menu,", ",me,", ",status,", ",official,", ",mute,"} {
+			for _, want := range []string{",bind,", ",unbind,", ",notify,", ",menu,", ",me,", ",status,", ",enroll,", ",official,", ",mute,"} {
 				if !strings.Contains(joined, want) {
 					t.Fatalf("private commands missing %q: %s", want, joined)
 				}
 			}
 		case "all_group_chats":
 			hasGrp = true
-			for _, forbidden := range []string{",bind,", ",unbind,", ",notify,"} {
+			for _, forbidden := range []string{",bind,", ",unbind,", ",notify,", ",enroll,"} {
 				if strings.Contains(joined, forbidden) {
 					t.Fatalf("group commands must hide %q: %s", forbidden, joined)
 				}
@@ -1494,7 +1494,7 @@ func TestPrivateReplyKeyboardAndShortcutMapping(t *testing.T) {
 	n := New(store, eng, guard.DefaultLocation())
 	ctx := context.Background()
 
-	// Private /start and /menu return persistent resize ReplyKeyboardMarkup.
+	// Private /start and /menu return collapsible resize ReplyKeyboardMarkup with enroll & hide buttons.
 	for _, cmd := range []string{"/start", "/menu"} {
 		txt, markup := n.handleCommandWithMarkup(ctx, botTok, "501", "private", "501", cmd)
 		if !strings.Contains(txt, "<b>") {
@@ -1504,11 +1504,16 @@ func TestPrivateReplyKeyboardAndShortcutMapping(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected ReplyKeyboardMarkup map for private %s, got %T", cmd, markup)
 		}
-		if m["resize_keyboard"] != true || m["is_persistent"] != true {
-			t.Fatalf("expected resize_keyboard & is_persistent true for private %s, got %#v", cmd, m)
+		if m["resize_keyboard"] != true || m["is_persistent"] != false {
+			t.Fatalf("expected resize_keyboard=true & is_persistent=false for private %s, got %#v", cmd, m)
 		}
-		if _, hasKB := m["keyboard"]; !hasKB {
+		kb, hasKB := m["keyboard"]
+		if !hasKB {
 			t.Fatalf("expected keyboard field for private %s, got %#v", cmd, m)
+		}
+		kbRaw, _ := json.Marshal(kb)
+		if !strings.Contains(string(kbRaw), kbLabelEnroll) || !strings.Contains(string(kbRaw), kbLabelHide) {
+			t.Fatalf("private %s keyboard missing enroll or hide button: %s", cmd, string(kbRaw))
 		}
 	}
 
@@ -1544,6 +1549,34 @@ func TestPrivateReplyKeyboardAndShortcutMapping(t *testing.T) {
 	}
 	if _, ok := mapPrivateShortcutText("supergroup", kbLabelStatus); ok {
 		t.Fatalf("supergroup chat must not map reply keyboard shortcut text")
+	}
+	if mapped, ok := mapPrivateShortcutText("private", kbLabelEnroll); !ok || mapped != "/enroll" {
+		t.Fatalf("expected private shortcut %q -> /enroll, got %q ok=%v", kbLabelEnroll, mapped, ok)
+	}
+	if _, ok := mapPrivateShortcutText("group", kbLabelEnroll); ok {
+		t.Fatalf("group chat must not map enroll shortcut text")
+	}
+	if _, ok := mapPrivateShortcutText("supergroup", kbLabelEnroll); ok {
+		t.Fatalf("supergroup chat must not map enroll shortcut text")
+	}
+	if mapped, ok := mapPrivateShortcutText("private", kbLabelHide); !ok || mapped != "/menu hide" {
+		t.Fatalf("expected private shortcut %q -> /menu hide, got %q ok=%v", kbLabelHide, mapped, ok)
+	}
+	if _, ok := mapPrivateShortcutText("group", kbLabelHide); ok {
+		t.Fatalf("group chat must not map hide shortcut text")
+	}
+	enrollViaShortcut, _ := n.handleCommandWithMarkup(ctx, botTok, "501", "private", "501", kbLabelEnroll)
+	if !strings.Contains(enrollViaShortcut, "agys_enr_") {
+		t.Fatalf("expected /enroll token via private shortcut label, got:\n%s", enrollViaShortcut)
+	}
+	grpEnrollAttempt, _ := n.handleCommandWithMarkup(ctx, botTok, "-10088", "supergroup", "501", kbLabelEnroll)
+	if strings.Contains(grpEnrollAttempt, "agys_enr_") {
+		t.Fatalf("group chat must not issue enroll token via shortcut label, got:\n%s", grpEnrollAttempt)
+	}
+	_, hideViaShortcut := n.handleCommandWithMarkup(ctx, botTok, "501", "private", "501", kbLabelHide)
+	hsm, ok := hideViaShortcut.(map[string]any)
+	if !ok || hsm["remove_keyboard"] != true {
+		t.Fatalf("expected remove_keyboard:true via hide shortcut label, got %#v", hideViaShortcut)
 	}
 	meViaShortcut, _ := n.handleCommandWithMarkup(ctx, botTok, "501", "private", "501", kbLabelMe)
 	if !strings.Contains(meViaShortcut, "个人额度") {
@@ -2197,5 +2230,57 @@ func TestTelegramPrivateEnrollCommandAndCallbacks(t *testing.T) {
 	afterUpgradeTxt, _ := n.handleCommandWithMarkup(ctx, botTok, "805", "private", "805", "/enroll 家庭车队")
 	if !strings.Contains(afterUpgradeTxt, "agys_enr_") {
 		t.Fatalf("token-upgraded /enroll expected issued token, got: %s", afterUpgradeTxt)
+	}
+}
+
+func TestBuildHelpMarkupEnrollCoverage(t *testing.T) {
+	n := &Notifier{}
+	cfg := &storage.TelegramConfig{}
+	cp1 := storage.Carpool{ID: 11, Name: "A"}
+	cp2 := storage.Carpool{ID: 22, Name: "B"}
+	m1 := &storage.Member{ID: 1, Enabled: true}
+	m2 := &storage.Member{ID: 2, Enabled: true}
+	mDisabled := &storage.Member{ID: 3, Enabled: false}
+
+	// 1. Private single carpool with enabled member -> cb_q:11:enroll
+	raw1, _ := json.Marshal(n.buildHelpMarkup("tok", []authorizedCarpool{{cp: cp1, cfg: cfg, member: m1}}, "100", "100", true))
+	if !strings.Contains(string(raw1), kbLabelEnroll) || !strings.Contains(string(raw1), "cb_q:11:enroll") {
+		t.Fatalf("single private help missing cb_q:11:enroll: %s", string(raw1))
+	}
+
+	// 2. Private multi-carpool with 2 enabled members -> cb_p:enroll
+	raw2, _ := json.Marshal(n.buildHelpMarkup("tok", []authorizedCarpool{
+		{cp: cp1, cfg: cfg, member: m1},
+		{cp: cp2, cfg: cfg, member: m2},
+	}, "100", "100", true))
+	if !strings.Contains(string(raw2), kbLabelEnroll) || !strings.Contains(string(raw2), "cb_p:enroll") {
+		t.Fatalf("multi private help missing cb_p:enroll: %s", string(raw2))
+	}
+
+	// 3. Private multi-carpool with 1 enabled + 1 admin-only -> cb_q:22:enroll (no cb_p:enroll)
+	raw3, _ := json.Marshal(n.buildHelpMarkup("tok", []authorizedCarpool{
+		{cp: cp1, cfg: cfg, member: nil},
+		{cp: cp2, cfg: cfg, member: m2},
+	}, "100", "100", true))
+	if !strings.Contains(string(raw3), "cb_q:22:enroll") || strings.Contains(string(raw3), "cb_p:enroll") {
+		t.Fatalf("mixed multi private help expected direct cb_q:22:enroll only: %s", string(raw3))
+	}
+
+	// 4. Private multi-carpool with 0 enabled members -> no enroll button
+	raw4, _ := json.Marshal(n.buildHelpMarkup("tok", []authorizedCarpool{
+		{cp: cp1, cfg: cfg, member: nil},
+		{cp: cp2, cfg: cfg, member: mDisabled},
+	}, "100", "100", true))
+	if strings.Contains(string(raw4), ":enroll") {
+		t.Fatalf("ineligible multi private help must omit enroll button: %s", string(raw4))
+	}
+
+	// 5. Group chat -> never include enroll button
+	raw5, _ := json.Marshal(n.buildHelpMarkup("tok", []authorizedCarpool{
+		{cp: cp1, cfg: cfg, member: m1},
+		{cp: cp2, cfg: cfg, member: m2},
+	}, "-1001", "100", false))
+	if strings.Contains(string(raw5), ":enroll") {
+		t.Fatalf("group help must never include enroll button: %s", string(raw5))
 	}
 }

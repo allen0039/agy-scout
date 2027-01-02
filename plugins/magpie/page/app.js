@@ -175,24 +175,204 @@
     return `$${n.toFixed(2)}`;
   }
 
-  function updatePoolMetaElement(metaEl, poolData) {
-    if (!metaEl) return;
-    const metaText = formatPoolMetaSummary(poolData);
-    metaEl.textContent = metaText;
-    metaEl.title = metaText;
-    if (
-      hasCapMismatch(poolData) &&
-      typeof document !== 'undefined' &&
-      typeof document.createElement === 'function' &&
-      typeof metaEl.appendChild === 'function'
-    ) {
-      const badge = document.createElement('span');
-      badge.className = 'badge badge-warn pool-mismatch-badge';
-      badge.textContent = '参考额偏差较大';
-      badge.title = CAP_MISMATCH_TOOLTIP;
-      metaEl.appendChild(document.createTextNode(' '));
-      metaEl.appendChild(badge);
+  const POOL_ICON_CLOCK =
+    '<svg class="pool-meta-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.6V8l2.3 1.4"/></svg>';
+  const POOL_ICON_RESET =
+    '<svg class="pool-meta-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.7"/><path d="M13.2 2.8v2.7h-2.7"/></svg>';
+  const POOL_ICON_INFO =
+    '<svg class="pool-meta-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.6"/><path d="M8 5.1h.01"/></svg>';
+
+  function fmtCommaInt(n) {
+    return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  function fmtUsdComma(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n <= 0) return '$0.00';
+    if (n < 0.01) return `$${n.toFixed(4)}`;
+    const fixed = n.toFixed(2);
+    const parts = fixed.split('.');
+    return `$${parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${parts[1]}`;
+  }
+
+  function fmtUsdPoolCap(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n <= 0) return '$0.00';
+    if (n >= 100) return `$${fmtCommaInt(n)}`;
+    return fmtUSD(n);
+  }
+
+  function fmtUsdRefPill(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n <= 0) return '$0';
+    if (n >= 100) return `$${fmtCommaInt(n)}`;
+    if (Math.abs(n - Math.round(n)) < 0.005) return `$${Math.round(n)}`;
+    return `$${n.toFixed(2)}`;
+  }
+
+  function buildPoolMetaModel(poolData, nowMs = Date.now()) {
+    const p = poolData || {};
+    const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined);
+    const isToday = p.window === 'today' || p.window_key === 'today';
+    const is30d = p.window === '30d' || p.window_key === '30d';
+    const isLedger = (isToday || is30d) && !hasOfficial;
+    const capSource = p.cap_source;
+    const capConfidence = p.cap_confidence;
+    const isCalibrated = capSource === 'calibrated';
+    const isEstimated = capSource === 'estimated';
+    const hasDynamicCap = isCalibrated || isEstimated;
+    const cost = Math.max(0, Number(p.cost_usd ?? p.spent_usd ?? 0) || 0);
+    const refCap = Math.max(0, Number(p.reference_cap_usd ?? p.cap_usd ?? 0) || 0);
+    const effCap = Math.max(
+      0,
+      Number(p.implied_pool_usd && Number(p.implied_pool_usd) > 0 ? p.implied_pool_usd : (p.effective_cap_usd ?? 0)) || 0,
+    );
+    const displayCap = hasDynamicCap && effCap > 0 ? effCap : refCap;
+    const tooltip = formatPoolMetaSummary(poolData, nowMs);
+
+    const tags = [];
+    const srcRaw = p.official_source || p.source || (hasOfficial ? p.quota_source : '');
+    const srcLabel = !isLedger && (hasOfficial || p.official_source || p.source) ? formatOfficialSourceLabel(srcRaw) : '';
+    if (srcLabel) {
+      tags.push({ label: srcLabel, isCal: false, isWarn: false, hasInfoIcon: false, title: `官方来源：${srcLabel}` });
     }
+    if (!isLedger) {
+      if (isCalibrated) {
+        tags.push({ label: '实测', isCal: true, isWarn: false, hasInfoIcon: true, title: tooltip });
+      } else if (isEstimated) {
+        tags.push({
+          label: capConfidence === 'historical' ? '沿用' : '推算',
+          isCal: true,
+          isWarn: false,
+          hasInfoIcon: true,
+          title: tooltip,
+        });
+      } else if (!hasOfficial && refCap > 0) {
+        tags.push({ label: '参考', isCal: false, isWarn: false, hasInfoIcon: false, title: tooltip });
+      }
+      if (hasCapMismatch(p)) {
+        tags.push({ label: '参考偏差', isCal: false, isWarn: true, hasInfoIcon: false, title: CAP_MISMATCH_TOOLTIP });
+      }
+    }
+
+    const cycleResetShort = p.cycle_reset_at ? fmtResetShort(p.cycle_reset_at) : '';
+    const cycleResetVerb =
+      p.cycle_reset_reason === 'official_refill'
+        ? '跟随重置'
+        : p.cycle_reset_reason === 'official_rollover'
+          ? '自然重置'
+          : '手动归零';
+    const cycleStartShort = p.cycle_start_is_override && p.effective_cycle_start
+      ? fmtResetShort(p.effective_cycle_start)
+      : '';
+    const resetIso = p.official_reset_at || p.reset_time || '';
+    const resetCd = hasOfficial && resetIso ? fmtResetCountdown(resetIso, nowMs) : '';
+    const resetAbs = hasOfficial && resetIso ? fmtResetShort(resetIso) : '';
+
+    let line1;
+    if (isLedger) {
+      line1 = {
+        isLedgerText: true,
+        ledgerLabel: isToday ? '自然日账单' : '纯账单记录',
+        spentText: '',
+        capText: '',
+        refPillText: effCap > 0 ? `${isToday ? '参日均' : '参月均'} ${fmtUsdRefPill(effCap)}` : '',
+        refPillTitle: '仅供参考，不作为默认告警上限',
+        rightText: isToday ? '不随周重置清零' : '不触发 Bot 告警',
+        resetIso: '',
+        hasClockIcon: false,
+      };
+    } else {
+      const refPillText =
+        hasDynamicCap && refCap > 0 && Math.abs(displayCap - refCap) > 0.5
+          ? `参 ${fmtUsdRefPill(refCap)}`
+          : !hasDynamicCap && refCap > 0
+            ? '参考'
+            : '';
+      let rightText = '待上传官方余量';
+      let hasClockIcon = false;
+      let activeResetIso = '';
+      if (hasOfficial && resetCd) {
+        rightText = resetCd;
+        hasClockIcon = true;
+        activeResetIso = resetIso;
+      } else if (hasOfficial && !hasDynamicCap) {
+        rightText = '待用量推算';
+      } else if (hasOfficial) {
+        rightText = '实时校准';
+      }
+      line1 = {
+        isLedgerText: false,
+        ledgerLabel: '',
+        spentText: fmtUSD(cost),
+        capText: fmtUsdPoolCap(displayCap),
+        refPillText,
+        refPillTitle: refCap > 0 ? `静态参考上限 ${fmtUSD(refCap)}` : '',
+        rightText,
+        resetIso: activeResetIso,
+        hasClockIcon,
+      };
+    }
+
+    const line2Left = cycleResetShort
+      ? `上次重置 ${cycleResetShort}（${cycleResetVerb}）`
+      : cycleStartShort
+        ? `自 ${cycleStartShort} 起算`
+        : '';
+    const line2Right = !isLedger && hasOfficial && resetAbs ? `下次 ${resetAbs}` : '';
+    const line2 =
+      line2Left || line2Right
+        ? {
+            leftText: line2Left,
+            hasResetIcon: Boolean(line2Left),
+            rightText: line2Right,
+          }
+        : null;
+
+    return { tags, line1, line2, tooltip };
+  }
+
+  function updatePoolMetaElement(metaEl, poolData, tagsEl = null, nowMs = Date.now()) {
+    if (!metaEl) return;
+    const model = buildPoolMetaModel(poolData, nowMs);
+    if (tagsEl) {
+      if ('innerHTML' in tagsEl) {
+        tagsEl.innerHTML = model.tags
+          .map((t) => {
+            const cls = t.isWarn ? 'pool-micro-pill is-warn' : t.isCal ? 'pool-micro-pill is-cal' : 'pool-micro-pill';
+            return `<span class="${cls}" title="${escapeHTML(t.title || '')}">${escapeHTML(t.label)}${t.hasInfoIcon ? POOL_ICON_INFO : ''}</span>`;
+          })
+          .join('');
+      } else {
+        tagsEl.textContent = model.tags.map((t) => t.label).join(' ');
+      }
+    }
+    metaEl.title = model.tooltip;
+    if (!('innerHTML' in metaEl)) {
+      metaEl.textContent = model.tooltip;
+      return;
+    }
+    const l1 = model.line1;
+    const left1HTML = l1.isLedgerText
+      ? `<span class="pool-meta-cap">${escapeHTML(l1.ledgerLabel)}</span>${l1.spentText ? `<span class="pool-meta-spent">${escapeHTML(l1.spentText)}</span>` : ''}${l1.refPillText ? `<span class="pool-meta-ref-pill" title="${escapeHTML(l1.refPillTitle)}">${escapeHTML(l1.refPillText)}</span>` : ''}`
+      : `<span class="pool-meta-spent">${escapeHTML(l1.spentText)}</span><span class="pool-meta-sep">/</span><span class="pool-meta-cap">${escapeHTML(l1.capText)}</span>${l1.refPillText ? `<span class="pool-meta-ref-pill" title="${escapeHTML(l1.refPillTitle)}">${escapeHTML(l1.refPillText)}</span>` : ''}`;
+    const right1TextHTML = l1.resetIso
+      ? `<span data-reset-iso="${escapeHTML(l1.resetIso)}">${escapeHTML(l1.rightText)}</span>`
+      : `<span>${escapeHTML(l1.rightText)}</span>`;
+    const line1HTML = `<div class="pool-meta-line"><span class="pool-meta-left">${left1HTML}</span><span class="pool-meta-right">${l1.hasClockIcon ? POOL_ICON_CLOCK : ''}${right1TextHTML}</span></div>`;
+
+    let line2HTML = '';
+    if (model.line2) {
+      const l2 = model.line2;
+      const left2HTML = l2.leftText
+        ? `<span class="pool-meta-left">${l2.hasResetIcon ? POOL_ICON_RESET : ''}<span>${escapeHTML(l2.leftText)}</span></span>`
+        : '';
+      const right2HTML = l2.rightText
+        ? `<span class="pool-meta-right${l2.leftText ? '' : ' is-solo'}">${escapeHTML(l2.rightText)}</span>`
+        : '';
+      line2HTML = `<div class="pool-meta-line pool-meta-line2">${left2HTML}${right2HTML}</div>`;
+    }
+    metaEl.innerHTML = `${line1HTML}${line2HTML}`;
   }
 
   /** 仅预警冒泡：保留 warn / critical 规则，隐藏全部 ok 规则。 */
@@ -1719,8 +1899,40 @@
       teamBar.className = `progress-fill ${teamDanger ? 'fill-danger' : teamWarn ? 'fill-warn' : 'fill-primary'}`;
     }
 
+    const members = Array.isArray(d.members) ? d.members : [];
+    const memberDivisor = Math.max(1, Number(team.enabled_members || members.length || 1));
+    const totalTeamSpend = Number(team.total_cost_usd || 0);
+    const setText = (id, text) => {
+      const el = byId(id);
+      if (el) el.textContent = text;
+    };
+    if (isLedger) {
+      setText('team-stat-1-label', '人均消耗');
+      setText('team-stat-1-val', fmtUsdComma(totalTeamSpend / memberDivisor));
+      setText('team-stat-1-sub', `${Number(team.enabled_members || 0)} 人启用`);
+      setText('team-stat-2-label', isTodayLedger ? '参考日均' : '参考月均');
+      setText('team-stat-2-val', fmtUsdPoolCap(teamEffCap));
+      setText('team-stat-2-sub', '仅供参考');
+    } else {
+      const estRem = Math.max(0, teamEffCap - totalTeamSpend);
+      setText('team-stat-1-label', teamEffDynamic ? '剩余估算' : '剩余参考');
+      setText('team-stat-1-val', fmtUsdComma(estRem));
+      const poolRefCap = Number(team.pool_cap_usd || 0);
+      setText(
+        'team-stat-1-sub',
+        teamEffDynamic && poolRefCap > 0
+          ? `参 ${fmtUsdRefPill(poolRefCap)}`
+          : poolRefCap > 0
+            ? `满池 ${fmtUsdRefPill(poolRefCap)}`
+            : '',
+      );
+      setText('team-stat-2-label', '人均已用');
+      setText('team-stat-2-val', fmtUsdComma(totalTeamSpend / memberDivisor));
+      setText('team-stat-2-sub', `${Number(team.enabled_members || 0)} 人均摊`);
+    }
+
     const bothCost = Math.max(0, safeNum(gPool.cost_usd)) + Math.max(0, safeNum(cPool.cost_usd));
-    const renderPoolRow = (poolData, valId, barId, metaId, defaultFillCls) => {
+    const renderPoolRow = (poolData, valId, barId, metaId, tagsId, defaultFillCls) => {
       const barEl = byId(barId);
       if (isLedger) {
         const pCost = Math.max(0, safeNum(poolData?.cost_usd));
@@ -1737,13 +1949,13 @@
 
       const poolMetaEl = byId(metaId);
       if (poolMetaEl) {
-        updatePoolMetaElement(poolMetaEl, poolData);
+        updatePoolMetaElement(poolMetaEl, poolData, byId(tagsId));
       }
     };
 
     byId('team-events-badge').textContent = `${team.event_count ?? 0} 次调用`;
-    renderPoolRow(gPool, 'pool-gemini-val', 'pool-gemini-bar', 'pool-gemini-meta', 'fill-gemini');
-    renderPoolRow(cPool, 'pool-claude-val', 'pool-claude-bar', 'pool-claude-meta', 'fill-claude');
+    renderPoolRow(gPool, 'pool-gemini-val', 'pool-gemini-bar', 'pool-gemini-meta', 'pool-gemini-tags', 'fill-gemini');
+    renderPoolRow(cPool, 'pool-claude-val', 'pool-claude-bar', 'pool-claude-meta', 'pool-claude-tags', 'fill-claude');
 
     byId('team-members-badge').textContent = `${team.enabled_members ?? 0} 人启用`;
     byId('team-cache-hit').textContent = fmtPct(team.cache_hit_rate);
@@ -1751,7 +1963,6 @@
     byId('team-cache-tokens').textContent = fmtTokens(team.cache_read_tokens);
     byId('team-out-tokens').textContent = fmtTokens(team.output_tokens);
 
-    const members = Array.isArray(d.members) ? d.members : [];
     const distEl = byId('team-distribution-card');
     if (distEl) {
       if (members.length > 0) {
@@ -2692,6 +2903,22 @@
     }
   }
 
+  function refreshSinglePoolCountdown(metaEl, poolData, tagsEl = null, nowMs = Date.now()) {
+    if (!metaEl || !poolData) return false;
+    const hasOfficial = Boolean(poolData.official_available && poolData.official_remaining_pct !== undefined);
+    const resetIso = hasOfficial ? (poolData.official_reset_at || poolData.reset_time || '') : '';
+    const cdText = resetIso ? fmtResetCountdown(resetIso, nowMs) : '';
+    if (!cdText) return false;
+    const cdEl = typeof metaEl.querySelector === 'function' ? metaEl.querySelector('[data-reset-iso]') : null;
+    if (cdEl) {
+      cdEl.textContent = cdText;
+      metaEl.title = formatPoolMetaSummary(poolData, nowMs);
+      return true;
+    }
+    updatePoolMetaElement(metaEl, poolData, tagsEl, nowMs);
+    return true;
+  }
+
   function refreshPoolMetaCountdowns() {
     if (typeof document === 'undefined' || document.hidden || state.activeTab !== TAB_DASHBOARD) return;
     if (!state.lastDashboardResp || !state.lastDashboardResp.configured) return;
@@ -2699,14 +2926,8 @@
     if (!contentEl || contentEl.classList.contains('hidden')) return;
     const pools = state.lastDashboardResp.dashboard?.team?.pools;
     if (!pools) return;
-    const updateOne = (poolData, metaId) => {
-      if (!poolData) return;
-      const metaEl = byId(metaId);
-      if (!metaEl) return;
-      updatePoolMetaElement(metaEl, poolData);
-    };
-    updateOne(pools.gemini, 'pool-gemini-meta');
-    updateOne(pools.claude_gpt, 'pool-claude-meta');
+    refreshSinglePoolCountdown(byId('pool-gemini-meta'), pools.gemini, byId('pool-gemini-tags'));
+    refreshSinglePoolCountdown(byId('pool-claude-meta'), pools.claude_gpt, byId('pool-claude-tags'));
   }
 
   function startTimers() {
@@ -2789,6 +3010,9 @@
     renderStatus,
     fmtResetCountdown,
     formatPoolMetaSummary,
+    buildPoolMetaModel,
+    updatePoolMetaElement,
+    refreshSinglePoolCountdown,
     formatCapConfidenceLabel,
     formatOfficialSourceLabel,
     hasCapMismatch,

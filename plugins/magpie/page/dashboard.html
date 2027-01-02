@@ -142,7 +142,7 @@
       <!-- 已上车看板内容 -->
       <div id="dashboard-content" class="hidden">
         <div class="kpi-grid">
-          <article class="card kpi-card">
+          <article class="card kpi-card kpi-card-summary">
             <div class="kpi-head">
               <span class="kpi-label">全队窗口消耗</span>
               <span id="team-cal-badge" class="badge badge-neutral">参考基准</span>
@@ -160,9 +160,25 @@
                 <div id="team-cap-bar" class="progress-fill fill-primary" style="width: 0%"></div>
               </div>
             </div>
+            <div class="kpi-summary-grid">
+              <div class="kpi-mini-item">
+                <div id="team-stat-1-label" class="token-cell-label">剩余估算</div>
+                <div class="kpi-summary-val-row">
+                  <span id="team-stat-1-val" class="kpi-mini-val num">$0.00</span>
+                  <span id="team-stat-1-sub" class="kpi-mini-sub num"></span>
+                </div>
+              </div>
+              <div class="kpi-mini-item">
+                <div id="team-stat-2-label" class="token-cell-label">人均已用</div>
+                <div class="kpi-summary-val-row">
+                  <span id="team-stat-2-val" class="kpi-mini-val num">$0.00</span>
+                  <span id="team-stat-2-sub" class="kpi-mini-sub num"></span>
+                </div>
+              </div>
+            </div>
           </article>
 
-          <article class="card kpi-card">
+          <article class="card kpi-card kpi-card-pools">
             <div class="kpi-head">
               <span class="kpi-label">双池实时水位</span>
               <div class="kpi-head-actions">
@@ -177,9 +193,12 @@
             </div>
             <div class="pool-rows">
               <div class="pool-row">
-                <div class="progress-meta">
-                  <span class="pool-name"><span class="dot dot-gemini"></span>Gemini 池</span>
-                  <span id="pool-gemini-val" class="num">$0.00 / $0.00</span>
+                <div class="progress-meta pool-row-head">
+                  <div class="pool-name-group">
+                    <span class="pool-name"><span class="dot dot-gemini"></span>Gemini 池</span>
+                    <span id="pool-gemini-tags" class="pool-inline-tags"></span>
+                  </div>
+                  <span id="pool-gemini-val" class="pool-val-primary num">$0.00 / $0.00</span>
                 </div>
                 <div class="progress-track">
                   <div id="pool-gemini-bar" class="progress-fill fill-gemini" style="width: 0%"></div>
@@ -187,9 +206,12 @@
                 <div id="pool-gemini-meta" class="pool-meta-sub num">静态参考池</div>
               </div>
               <div class="pool-row">
-                <div class="progress-meta">
-                  <span class="pool-name"><span class="dot dot-claude"></span>Claude &amp; GPT 池</span>
-                  <span id="pool-claude-val" class="num">$0.00 / $0.00</span>
+                <div class="progress-meta pool-row-head">
+                  <div class="pool-name-group">
+                    <span class="pool-name"><span class="dot dot-claude"></span>Claude &amp; GPT 池</span>
+                    <span id="pool-claude-tags" class="pool-inline-tags"></span>
+                  </div>
+                  <span id="pool-claude-val" class="pool-val-primary num">$0.00 / $0.00</span>
                 </div>
                 <div class="progress-track">
                   <div id="pool-claude-bar" class="progress-fill fill-claude" style="width: 0%"></div>

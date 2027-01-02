@@ -961,11 +961,26 @@ button, input, select {
   flex-shrink: 0;
 }
 
+.aq-mini-pill.has-info {
+  gap: 3px;
+  cursor: help;
+}
+
+.aq-hero-reset-cd-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .aq-hero-cap-item {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 1px;
+  background: var(--aq-surface);
+  border: 1px solid var(--aq-border);
+  border-radius: 6px;
+  padding: 4px 8px;
 }
 
 .aq-hero-cap-label {
@@ -1006,21 +1021,103 @@ button, input, select {
 .aq-hero-meta-strip {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding-top: 5px;
-  border-top: 1px dashed var(--aq-border);
-  font-size: 10.5px;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--aq-border);
+  font-size: 11px;
   color: var(--aq-muted-fg);
-  font-family: var(--aq-mono);
-  line-height: 1.35;
+  font-family: var(--aq-font);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
   min-width: 0;
 }
 
-.aq-hero-meta-line {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.aq-pool-meta-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px 8px;
+  flex-wrap: wrap;
   min-width: 0;
+}
+
+.aq-pool-meta-line.is-sub {
+  font-size: 10.5px;
+  color: var(--aq-muted-fg);
+}
+
+.aq-pool-meta-left,
+.aq-pool-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.aq-pool-meta-right.is-solo {
+  margin-left: auto;
+}
+
+.aq-pool-meta-spent {
+  color: var(--aq-fg);
+  font-weight: 600;
+}
+
+.aq-pool-meta-sep {
+  color: var(--aq-muted-fg);
+}
+
+.aq-pool-meta-cap {
+  color: var(--aq-secondary-fg);
+}
+
+.aq-pool-meta-ref-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  line-height: 1.3;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--aq-surface);
+  border: 1px solid var(--aq-border);
+  color: var(--aq-secondary-fg);
+  white-space: nowrap;
+}
+
+.aq-micro-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.3;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--aq-surface);
+  border: 1px solid var(--aq-border);
+  color: var(--aq-secondary-fg);
+  white-space: nowrap;
+}
+
+.aq-pool-meta-icon {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.aq-pool-meta-reset-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.aq-subpool-cd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 100%;
+  font-size: 10.5px;
+  color: var(--aq-muted-fg);
 }
 
 /* Claude 独立紧凑副条 */

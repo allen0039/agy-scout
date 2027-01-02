@@ -180,14 +180,48 @@
     .bar-fill.warn { background: var(--aq-warn); }
     .bar-fill.err { background: var(--aq-err); }
     .meta {
-      font-family: var(--aq-mono);
+      font-family: inherit;
       font-size: 10.5px;
       color: var(--aq-muted);
       display: flex;
       justify-content: space-between;
-      gap: 6px;
+      align-items: center;
+      gap: 4px 6px;
       flex-wrap: wrap;
       font-variant-numeric: tabular-nums;
+    }
+    .meta-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .meta-ref-pill {
+      display: inline-flex;
+      align-items: center;
+      font-size: 9.5px;
+      line-height: 1.25;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: var(--aq-surface);
+      border: 1px solid var(--aq-border);
+      color: var(--aq-sec);
+      white-space: nowrap;
+    }
+    .meta-sub {
+      font-size: 10px;
+      color: var(--aq-muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 4px 6px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+    .meta-sub-right.is-solo {
+      margin-left: auto;
     }
     .actions {
       display: flex;
@@ -327,6 +361,28 @@
       return n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`;
     }
 
+    function fmtUsdPoolCap(v) {
+      const n = Number(v || 0);
+      if (!Number.isFinite(n) || n <= 0) return '$0.00';
+      if (n >= 100) return `$${String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`;
+      return fmtUsd(n);
+    }
+
+    function fmtUsdRefBadge(v) {
+      const n = Number(v || 0);
+      if (!Number.isFinite(n) || n <= 0) return '$0';
+      if (n >= 100) return `$${String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`;
+      return Math.abs(n - Math.round(n)) < 0.005 ? `$${Math.round(n)}` : `$${n.toFixed(2)}`;
+    }
+
+    function fmtResetShort(iso) {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '';
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
     function el(tag, props, children) {
       const node = document.createElement(tag);
       if (props) {
@@ -401,7 +457,22 @@
       const pctText = isRem
         ? `${t().remaining} ${rem.toFixed(1)}%`
         : `${t().used} ${used.toFixed(1)}%`;
-      const resetTxt = fmtCountdown(p.official_reset_at || p.reset_time || '');
+      const resetIso = p.official_reset_at || p.reset_time || '';
+      const resetTxt = fmtCountdown(resetIso);
+      const resetAbs = fmtResetShort(resetIso);
+      const lastResetAbs = fmtResetShort(p.cycle_reset_at || '');
+      const capVal = Number(p.effective_cap_usd ?? p.pool_cap_usd ?? 0);
+      const refCapVal = Number(p.reference_cap_usd ?? p.cap_usd ?? 0);
+      const hasDyn = p.cap_source === 'calibrated' || p.cap_source === 'estimated';
+      const refPillTxt = hasDyn && refCapVal > 0 && Math.abs(capVal - refCapVal) > 0.5
+        ? `${isZh() ? '参' : 'Ref'} ${fmtUsdRefBadge(refCapVal)}`
+        : '';
+      const lastResetTxt = lastResetAbs
+        ? `${isZh() ? '上次重置' : 'Last reset'} ${lastResetAbs}`
+        : '';
+      const nextResetTxt = resetAbs
+        ? `${isZh() ? '下次' : 'Next'} ${resetAbs}`
+        : '';
 
       return el('div', { className: 'card' }, [
         el('div', { className: 'pool-top' }, [
@@ -415,9 +486,20 @@
           el('div', { className: `bar-fill ${toneClass}`, style: { width: `${width}%` } }),
         ]),
         el('div', { className: 'meta' }, [
-          el('span', { text: `${fmtUsd(p.spent_usd ?? p.cost_usd)} / ${fmtUsd(p.effective_cap_usd ?? p.pool_cap_usd)}` }),
+          el('span', { className: 'meta-left' }, [
+            el('span', { text: `${fmtUsd(p.spent_usd ?? p.cost_usd)} / ${fmtUsdPoolCap(capVal)}` }),
+            refPillTxt ? el('span', { className: 'meta-ref-pill', text: refPillTxt }) : null,
+          ]),
           resetTxt ? el('span', { text: resetTxt }) : null,
         ]),
+        lastResetTxt || nextResetTxt
+          ? el('div', { className: 'meta-sub' }, [
+              lastResetTxt ? el('span', { text: lastResetTxt }) : null,
+              nextResetTxt
+                ? el('span', { className: lastResetTxt ? 'meta-sub-right' : 'meta-sub-right is-solo', text: nextResetTxt })
+                : null,
+            ])
+          : null,
       ]);
     }
 

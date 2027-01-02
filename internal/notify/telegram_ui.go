@@ -42,7 +42,9 @@ const (
 	kbLabelDigest  = "📊 今日简报"
 	kbLabelNotify  = "🔔 推送设置"
 	kbLabelMembers = "👥 成员状态"
+	kbLabelEnroll  = "🔑 生成授权码"
 	kbLabelHelp    = "📖 帮助/更多"
+	kbLabelHide    = "🙈 收起键盘"
 
 	callbackDebounceWindow = time.Second
 	callbackCacheMaxSize   = 256
@@ -67,6 +69,7 @@ func (n *Notifier) syncBotCommands(ctx context.Context, botToken string) {
 		{Command: "digest", Description: "获取今日汇总简报"},
 		{Command: "notify", Description: "管理个人推送开关与静音"},
 		{Command: "members", Description: "查看成员在线状态与设备数"},
+		{Command: "enroll", Description: "生成 15 分钟一次性设备授权码"},
 		{Command: "official", Description: "录入官方剩余百分比"},
 		{Command: "mute", Description: "管理员车队告警静音控制"},
 		{Command: "menu", Description: "显示或收起底部快捷键盘"},
@@ -185,13 +188,17 @@ func privateQuickReplyKeyboard() map[string]any {
 				{"text": kbLabelDigest},
 			},
 			{
+				{"text": kbLabelEnroll},
 				{"text": kbLabelNotify},
 				{"text": kbLabelMembers},
+			},
+			{
 				{"text": kbLabelHelp},
+				{"text": kbLabelHide},
 			},
 		},
 		"resize_keyboard": true,
-		"is_persistent":   true,
+		"is_persistent":   false,
 	}
 }
 
@@ -201,7 +208,7 @@ func removeReplyKeyboard() map[string]any {
 	}
 }
 
-// mapPrivateShortcutText 仅在私聊中将底部常驻快捷键盘文案精确映射为内部斜杠指令。
+// mapPrivateShortcutText 仅在私聊中将底部快捷键盘文案精确映射为内部斜杠指令。
 func mapPrivateShortcutText(chatType, rawText string) (string, bool) {
 	if !strings.EqualFold(strings.TrimSpace(chatType), "private") {
 		return "", false
@@ -217,13 +224,15 @@ func mapPrivateShortcutText(chatType, rawText string) (string, bool) {
 		return "/notify", true
 	case kbLabelMembers:
 		return "/members", true
+	case kbLabelEnroll:
+		return "/enroll", true
 	case kbLabelHelp, "📖 帮助":
 		return "/help", true
 	case "🔇 静音控制":
 		return "/mute", true
 	case "✏️ 录入余量":
 		return "/official", true
-	case "🙈 收起键盘":
+	case kbLabelHide:
 		return "/menu hide", true
 	default:
 		return "", false
@@ -500,7 +509,10 @@ func (n *Notifier) buildHelpMarkup(_ string, authorized []authorizedCarpool, cha
 			})
 			var row2 []tgInlineButton
 			if sel.member != nil && sel.member.Enabled {
-				row2 = append(row2, tgInlineButton{Text: "🔔 推送设置", CallbackData: fmt.Sprintf("cb_q:%d:notify", cpID)})
+				row2 = append(row2,
+					tgInlineButton{Text: kbLabelEnroll, CallbackData: fmt.Sprintf("cb_q:%d:enroll", cpID)},
+					tgInlineButton{Text: "🔔 推送设置", CallbackData: fmt.Sprintf("cb_q:%d:notify", cpID)},
+				)
 			}
 			if isAdminCaller(sel.cfg, sel.member, chatID, fromID) {
 				row2 = append(row2, tgInlineButton{Text: "🔇 静音控制", CallbackData: fmt.Sprintf("cb_q:%d:mute", cpID)})
@@ -511,6 +523,22 @@ func (n *Notifier) buildHelpMarkup(_ string, authorized []authorizedCarpool, cha
 				{Text: "🌊 实时水位", CallbackData: fmt.Sprintf("cb_q:%d:status", cpID)},
 				{Text: "📊 今日简报", CallbackData: fmt.Sprintf("cb_q:%d:digest", cpID)},
 				{Text: "👥 成员状态", CallbackData: fmt.Sprintf("cb_q:%d:members", cpID)},
+			})
+		}
+	} else if len(authorized) > 1 && isPrivate {
+		var enrollEligible []authorizedCarpool
+		for _, a := range authorized {
+			if a.member != nil && a.member.Enabled {
+				enrollEligible = append(enrollEligible, a)
+			}
+		}
+		if len(enrollEligible) == 1 {
+			rows = append(rows, []tgInlineButton{
+				{Text: kbLabelEnroll, CallbackData: fmt.Sprintf("cb_q:%d:enroll", enrollEligible[0].cp.ID)},
+			})
+		} else if len(enrollEligible) > 1 {
+			rows = append(rows, []tgInlineButton{
+				{Text: kbLabelEnroll, CallbackData: "cb_p:enroll"},
 			})
 		}
 	}
@@ -903,7 +931,7 @@ func (n *Notifier) handleKeyboardCallback(ctx context.Context, botToken string, 
 	case "show":
 		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "已显示底部快捷键盘")
 		_ = n.SendMessageWithMarkupContext(ctx, botToken, chatID,
-			"⌨️ <b>已显示私聊快捷键盘</b>\n<i>发送 /menu hide 可随时收起。</i>",
+			"⌨️ <b>已显示私聊快捷键盘</b>\n<i>点击「🙈 收起键盘」、输入框折叠图标或发送 /menu hide 可随时收起。</i>",
 			privateQuickReplyKeyboard())
 	case "hide":
 		_ = n.answerCallbackQuery(ctx, botToken, cb.ID, "已收起底部快捷键盘")

@@ -129,7 +129,9 @@ test('sandbox HTML/JS files follow CSP and security red lines', () => {
 
   const popover = readText('ui/popover.html');
   assert.ok(!popover.includes('importmap'), 'popover.html must not contain importmap');
+  assert.ok(!/\son[a-z]+\s*=/i.test(popover), 'ui/popover.html must not have inline event handlers');
   assert.ok(popover.includes("from '@modelcontextprotocol/ext-apps'"), 'popover.html must import host SDK');
+  assert.ok(popover.includes('fmtUsdPoolCap(capVal)'), 'ui/popover.html must format pool cap with fmtUsdPoolCap');
 
   const mainJs = readText('main.js');
   assert.ok(!mainJs.includes('require('), 'main.js must stay browser-sandbox pure');

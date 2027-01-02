@@ -172,24 +172,87 @@
     return "$" + n.toFixed(2);
   }
 
-  function buildPoolMetaStrip(p, isLedger, resetAbs) {
+  function fmtCommaInt(n) {
+    return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  }
+
+  function fmtUsdComma(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n <= 0) return "$0.00";
+    if (n < 0.01) return "$" + n.toFixed(4);
+    const parts = n.toFixed(2).split(".");
+    return "$" + parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",") + "." + parts[1];
+  }
+
+  function fmtUsdPoolCap(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n <= 0) return "$0.00";
+    if (n >= 100) return "$" + fmtCommaInt(n);
+    return U.fmtUSD(n);
+  }
+
+  function fmtUsdRefPill(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n <= 0) return "$0";
+    if (n >= 100) return "$" + fmtCommaInt(n);
+    if (Math.abs(n - Math.round(n)) < 0.005) return "$" + Math.round(n);
+    return "$" + n.toFixed(2);
+  }
+
+  function fmtResetCountdownLabel(iso) {
+    const raw = U.fmtCountdown(iso);
+    if (!raw || raw === "未知" || raw === "即将重置" || raw.endsWith("重置")) return raw;
+    return raw.endsWith("后") ? raw + "重置" : raw;
+  }
+
+  function makeSvgIcon(kind) {
+    if (typeof document === "undefined" || typeof document.createElementNS !== "function") return null;
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "pool-meta-icon");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.5");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const add = (tag, attrs) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      svg.appendChild(node);
+    };
+    if (kind === "clock") {
+      add("circle", { cx: "8", cy: "8", r: "6" });
+      add("path", { d: "M8 4.6V8l2.3 1.4" });
+    } else if (kind === "reset") {
+      add("path", { d: "M13.2 8a5.2 5.2 0 1 1-1.5-3.7" });
+      add("path", { d: "M13.2 2.8v2.7h-2.7" });
+    } else {
+      add("circle", { cx: "8", cy: "8", r: "6" });
+      add("path", { d: "M8 7.2v3.6" });
+      add("path", { d: "M8 5.1h.01" });
+    }
+    return svg;
+  }
+
+  function buildPoolDiagnosticTooltip(p, isLedger, resetAbs) {
+    const isToday = p.window_key === "today";
+    const is30d = p.window_key === "30d";
     const parts = [];
     if (isLedger) {
+      parts.push(isToday ? "今日自然日账单（不随周重置清零）" : is30d ? "30d 纯账单记录（不触发 Bot 告警）" : "账单统计");
       if (p.cycle_reset_at) {
         const cr = U.fmtResetShort(p.cycle_reset_at);
         if (cr) {
-          const resetVerb = p.cycle_reset_reason === "official_refill"
-            ? " 跟随重置"
-            : (p.cycle_reset_reason === "official_rollover" ? " 自然重置" : " 手动归零");
-          parts.push("已于 " + cr + resetVerb);
+          const verb = p.cycle_reset_reason === "official_refill"
+            ? "跟随重置"
+            : (p.cycle_reset_reason === "official_rollover" ? "自然重置" : "手动归零");
+          parts.push("已于 " + cr + " " + verb);
         }
       }
-      if (!parts.length) return null;
-      return U.el("div", { class: "pool-meta-strip" }, [
-        U.el("span", { class: "pool-meta-text", text: parts.join(" · ") }),
-      ]);
+      return parts.join(" · ");
     }
-
     const spent = Number(p.spent_usd || 0);
     const refCap = Number(p.reference_cap_usd || 0);
     const effCap = Number(p.effective_cap_usd || 0);
@@ -197,35 +260,140 @@
     const isEst = p.cap_source === "estimated";
     const confLabel = formatCapConfidenceLabel(p.cap_confidence);
     parts.push("已报 " + U.fmtUSD(spent));
-    if (Number.isFinite(refCap) && refCap > 0) {
-      parts.push("参考 " + fmtUsdRef(refCap));
-    }
+    if (Number.isFinite(refCap) && refCap > 0) parts.push("参考 " + fmtUsdRef(refCap));
     if ((isCal || isEst) && Number.isFinite(effCap) && effCap > 0) {
       const capVerb = isCal ? "实测" : (p.cap_confidence === "historical" ? "沿用" : "推算");
-      parts.push(capVerb + " ≈ " + fmtUsdRef(effCap) + (confLabel ? ("（" + confLabel + "）") : ""));
+      const samplePct = Number.isFinite(Number(p.calibrated_sample_pct)) && Number(p.calibrated_sample_pct) > 0
+        ? "样本 " + Number(p.calibrated_sample_pct).toFixed(1) + "%"
+        : "";
+      const detail = [confLabel, samplePct].filter(Boolean).join(" · ");
+      parts.push(capVerb + " ≈ " + fmtUsdRef(effCap) + (detail ? "（" + detail + "）" : ""));
     }
     if (p.cycle_start_is_override && p.effective_cycle_start) {
       const cs = U.fmtResetShort(p.effective_cycle_start);
       if (cs) parts.push("自 " + cs + " 起算");
     }
-    const srcLabel = formatOfficialSourceLabel(p.official_source);
-    const fullParts = parts.slice();
-    if (resetAbs) fullParts.push("重置 " + resetAbs);
-    if (srcLabel) {
-      parts.push(srcLabel);
-      fullParts.push(srcLabel);
+    if (p.cycle_reset_at) {
+      const cr = U.fmtResetShort(p.cycle_reset_at);
+      if (cr) {
+        const verb = p.cycle_reset_reason === "official_refill"
+          ? "跟随重置"
+          : (p.cycle_reset_reason === "official_rollover" ? "自然重置" : "手动归零");
+        parts.push("上次重置 " + cr + "（" + verb + "）");
+      }
     }
-    const mismatch = hasCapMismatch(p);
-    return U.el("div", { class: "pool-meta-strip" }, [
-      U.el("span", { class: "pool-meta-text", text: parts.join(" · "), title: fullParts.join(" · ") }),
-      mismatch
-        ? U.el("span", {
-            class: "pill warn pool-mismatch-pill",
-            text: "参考额偏差较大",
-            title: CAP_MISMATCH_TOOLTIP,
-          })
-        : null,
-    ]);
+    if (resetAbs) parts.push("重置 " + resetAbs);
+    const srcLabel = formatOfficialSourceLabel(p.official_source);
+    if (srcLabel) parts.push(srcLabel);
+    return parts.join(" · ");
+  }
+
+  function buildPoolMetaFooter(p, isLedger, resetAbs, fullTooltip) {
+    const isToday = p.window_key === "today";
+    const cycleResetAbs = p.cycle_reset_at ? U.fmtResetShort(p.cycle_reset_at) : "";
+    const cycleResetVerb = p.cycle_reset_reason === "official_refill"
+      ? "跟随重置"
+      : (p.cycle_reset_reason === "official_rollover" ? "自然重置" : "手动归零");
+    const cycleStartShort = p.cycle_start_is_override && p.effective_cycle_start
+      ? U.fmtResetShort(p.effective_cycle_start)
+      : "";
+
+    let line1;
+    let line2 = null;
+
+    if (isLedger) {
+      const effCap = Number(p.effective_cap_usd || 0);
+      const refPillText = effCap > 0
+        ? (isToday ? "参日均 " : "参月均 ") + fmtUsdRefPill(effCap)
+        : "";
+      line1 = U.el("div", { class: "pool-meta-line" }, [
+        U.el("span", { class: "pool-meta-left" }, [
+          U.el("span", { class: "pool-meta-cap", text: isToday ? "自然日账单" : "纯账单记录" }),
+          refPillText
+            ? U.el("span", { class: "pool-meta-ref-pill", text: refPillText, title: "仅供参考，不作为默认告警上限" })
+            : null,
+        ]),
+        U.el("span", {
+          class: "pool-meta-right",
+          text: isToday ? "不随周重置清零" : "不触发 Bot 告警",
+        }),
+      ]);
+      const l2Left = cycleResetAbs
+        ? "上次重置 " + cycleResetAbs + "（" + cycleResetVerb + "）"
+        : (p.window_start ? "统计起点 " + U.fmtResetShort(p.window_start) : "");
+      if (l2Left) {
+        line2 = U.el("div", { class: "pool-meta-line pool-meta-line2" }, [
+          U.el("span", { class: "pool-meta-left" }, [
+            makeSvgIcon("reset"),
+            U.el("span", { text: l2Left }),
+          ]),
+        ]);
+      }
+    } else {
+      const spent = Number(p.spent_usd || 0);
+      const refCap = Number(p.reference_cap_usd || 0);
+      const effCap = Number(p.effective_cap_usd || 0);
+      const isCal = p.cap_source === "calibrated";
+      const isEst = p.cap_source === "estimated";
+      const hasDynamicCap = isCal || isEst;
+      const displayCap = hasDynamicCap && effCap > 0 ? effCap : refCap;
+      const refPillText = hasDynamicCap && refCap > 0 && Math.abs(displayCap - refCap) > 0.5
+        ? "参 " + fmtUsdRefPill(refCap)
+        : (!hasDynamicCap && refCap > 0 ? "参考" : "");
+
+      let rightNode;
+      if (p.reset_time) {
+        rightNode = U.el("span", { class: "pool-meta-right", title: resetAbs ? "重置时间：" + resetAbs : "" }, [
+          makeSvgIcon("clock"),
+          U.el("span", {
+            text: fmtResetCountdownLabel(p.reset_time),
+            "data-reset-iso": p.reset_time,
+          }),
+        ]);
+      } else if (p.has_official_snapshot && !hasDynamicCap) {
+        rightNode = U.el("span", { class: "pool-meta-right", text: "待用量推算" });
+      } else if (p.has_official_snapshot) {
+        rightNode = U.el("span", { class: "pool-meta-right", text: "实时校准" });
+      } else {
+        rightNode = U.el("span", { class: "pool-meta-right", text: "待上传官方余量" });
+      }
+
+      line1 = U.el("div", { class: "pool-meta-line" }, [
+        U.el("span", { class: "pool-meta-left" }, [
+          U.el("span", { class: "pool-meta-spent", text: U.fmtUSD(spent) }),
+          U.el("span", { class: "pool-meta-sep", text: "/" }),
+          U.el("span", { class: "pool-meta-cap", text: fmtUsdPoolCap(displayCap) }),
+          refPillText
+            ? U.el("span", {
+                class: "pool-meta-ref-pill",
+                text: refPillText,
+                title: refCap > 0 ? "静态参考上限 " + U.fmtUSD(refCap) : "",
+              })
+            : null,
+        ]),
+        rightNode,
+      ]);
+
+      const l2Left = cycleResetAbs
+        ? "上次重置 " + cycleResetAbs + "（" + cycleResetVerb + "）"
+        : (cycleStartShort ? "自 " + cycleStartShort + " 起算" : "");
+      const l2Right = resetAbs ? "下次 " + resetAbs : "";
+      if (l2Left || l2Right) {
+        line2 = U.el("div", { class: "pool-meta-line pool-meta-line2" }, [
+          l2Left
+            ? U.el("span", { class: "pool-meta-left" }, [
+                makeSvgIcon("reset"),
+                U.el("span", { text: l2Left }),
+              ])
+            : null,
+          l2Right
+            ? U.el("span", { class: "pool-meta-right" + (l2Left ? "" : " is-solo"), text: l2Right })
+            : null,
+        ]);
+      }
+    }
+
+    return U.el("div", { class: "pool-meta-footer", title: fullTooltip }, [line1, line2]);
   }
 
   function fmtMemberShareVal(v) {
@@ -1171,36 +1339,26 @@
       const isCalibrated = p.cap_source === "calibrated";
       const isEstimated = p.cap_source === "estimated";
       const hasDynamicCap = isCalibrated || isEstimated;
-      const capNote = describeCapSource(p.cap_source, p.cap_confidence, p.calibrated_sample_pct);
-      const badgeCls = isLedger ? "pill" : (hasDynamicCap ? "pill ok" : "pill");
-      const badgeText = isLedger
-        ? "账单统计"
-        : isCalibrated
-          ? "官方校准"
-          : isEstimated
-            ? (p.cap_confidence === "historical" ? "沿用基线" : "用量推算")
-            : "参考容量";
+      const srcLabel = !isLedger ? formatOfficialSourceLabel(p.official_source) : "";
+      const resetAbs = p.reset_time ? U.fmtResetShort(p.reset_time) : "";
+      const fullTooltip = buildPoolDiagnosticTooltip(p, isLedger, resetAbs);
+      const mismatch = !isLedger && hasCapMismatch(p);
       const filledCells = Math.round((isLedger ? poolSharePct : displayPct) / 5);
       const cells = [];
       for (let i = 0; i < 20; i++) {
         cells.push(U.el("div", { class: "seg-cell" + (i < filledCells ? " is-filled " + fillTone : "") }));
       }
-      const subTextBase = is30dLedger
-        ? "纯账单记录 · 不触发 Bot 告警"
-        : isTodayLedger
-          ? "自然日账单 · 不随周重置清零"
-          : p.has_official_snapshot
-            ? ("官方剩 " + U.fmtPct(p.official_remaining_pct) + " · " + (p.official_source || "快照") + (isEstimated ? (" · " + capNote) : ""))
-            : "尚无官方快照";
-      const cycleResetAbs = p.cycle_reset_at ? U.fmtResetShort(p.cycle_reset_at) : "";
-      const cycleResetVerb = p.cycle_reset_reason === "official_refill"
-        ? "跟随官方重置"
-        : (p.cycle_reset_reason === "official_rollover" ? "自然重置" : "手动归零");
-      const subText = (p.cycle_reset_at && cycleResetAbs)
-        ? (subTextBase + " · 已于 " + cycleResetAbs + " " + cycleResetVerb)
-        : subTextBase;
-      const resetAbs = p.reset_time ? U.fmtResetShort(p.reset_time) : "";
-      const resetText = p.reset_time ? U.fmtCountdown(p.reset_time) : "无快照";
+      const remPct = Math.max(0, Math.min(100, Number(p.remaining_pct) || (100 - usedPct)));
+      const auxHeroText = isLedger
+        ? ("占全队 " + U.fmtPct(poolSharePct))
+        : (state.displayMode === "remaining" ? ("已用 " + U.fmtPct(usedPct)) : ("剩余 " + U.fmtPct(remPct)));
+      const calPillLabel = isLedger
+        ? "账单统计"
+        : isCalibrated
+          ? "实测"
+          : isEstimated
+            ? (p.cap_confidence === "historical" ? "沿用" : "推算")
+            : "参考";
       const isOwner = Boolean(state.auth && state.auth.is_owner);
       let cycleResetBtn = null;
       if (isOwner && (p.window_key === "5h" || p.window_key === "7d" || p.window_key === "30d")) {
@@ -1257,9 +1415,25 @@
             U.el("span", { class: "status-dot " + dotCls }),
             U.el("span", { class: "pool-title", text: U.poolLabel(p.pool) }),
             U.el("span", { class: "pool-window", text: p.window_key }),
+            srcLabel
+              ? U.el("span", { class: "pool-micro-pill", text: srcLabel, title: "官方来源：" + srcLabel })
+              : null,
+            U.el("span", {
+              class: "pool-micro-pill" + (!isLedger && hasDynamicCap ? " is-cal" : ""),
+              title: fullTooltip,
+            }, [
+              calPillLabel,
+              !isLedger && hasDynamicCap ? makeSvgIcon("info") : null,
+            ]),
+            mismatch
+              ? U.el("span", {
+                  class: "pool-micro-pill is-warn",
+                  text: "参考偏差",
+                  title: CAP_MISMATCH_TOOLTIP,
+                })
+              : null,
           ]),
           U.el("div", { class: "pool-head-right" }, [
-            U.el("span", { class: badgeCls, text: badgeText, title: subText }),
             cycleResetBtn,
           ]),
         ]),
@@ -1268,7 +1442,7 @@
             U.el("span", { class: "pool-hero-num", text: isLedger ? U.fmtUSD(p.spent_usd) : U.fmtPct(displayPct) }),
             U.el("span", { class: "pool-hero-label", text: isTodayLedger ? "今日累计消费" : is30dLedger ? "30d 累计消费" : (state.displayMode === "remaining" ? "剩余额度" : "已用比例") }),
           ]),
-          U.el("span", { class: "pool-hero-sub", text: subText }),
+          U.el("span", { class: "pool-hero-aux", text: auxHeroText }),
         ]),
         U.el("div", {
           class: "seg-meter",
@@ -1277,41 +1451,7 @@
             ? ("占 " + (isTodayLedger ? "今日" : "30d") + " 全队总消费 " + U.fmtPct(poolSharePct))
             : ((state.displayMode === "remaining" ? "剩余 " : "已用 ") + U.fmtPct(displayPct)),
         }, cells),
-        isLedger
-          ? U.el("div", { class: "pool-stats-3" }, [
-              U.el("div", { class: "pool-stat-item" }, [
-                U.el("span", { class: "pool-stat-label", text: "占总消费" }),
-                U.el("span", { class: "pool-stat-val", text: U.fmtPct(poolSharePct) }),
-              ]),
-              U.el("div", { class: "pool-stat-item", title: "仅供参考，不作为默认告警上限" }, [
-                U.el("span", { class: "pool-stat-label", text: isTodayLedger ? "参考日均" : "参考月均" }),
-                U.el("span", { class: "pool-stat-val", text: U.fmtUSD(p.effective_cap_usd) }),
-              ]),
-              U.el("div", { class: "pool-stat-item" }, [
-                U.el("span", { class: "pool-stat-label", text: "统计起点" }),
-                U.el("span", { class: "pool-stat-val", text: p.window_start ? U.fmtResetShort(p.window_start) : (isTodayLedger ? "今日 00:00" : "近 30 天") }),
-              ]),
-            ])
-          : U.el("div", { class: "pool-stats-3" }, [
-              U.el("div", { class: "pool-stat-item" }, [
-                U.el("span", { class: "pool-stat-label", text: "已用" }),
-                U.el("span", { class: "pool-stat-val", text: U.fmtUSD(p.spent_usd) }),
-              ]),
-              U.el("div", { class: "pool-stat-item", title: "参考容量 " + U.fmtUSD(p.reference_cap_usd) }, [
-                U.el("span", { class: "pool-stat-label", text: "有效池" }),
-                U.el("span", { class: "pool-stat-val", text: U.fmtUSD(p.effective_cap_usd) }),
-              ]),
-              U.el("div", { class: "pool-stat-item", title: resetAbs ? ("重置时间：" + resetAbs) : "" }, [
-                U.el("span", { class: "pool-stat-label", text: "重置" }),
-                U.el("span", {
-                  class: "pool-stat-val",
-                  text: resetText,
-                  "data-reset-iso": p.reset_time ? p.reset_time : null,
-                }),
-                resetAbs ? U.el("span", { class: "pool-stat-sub", text: resetAbs }) : null,
-              ]),
-            ]),
-        buildPoolMetaStrip(p, isLedger, resetAbs),
+        buildPoolMetaFooter(p, isLedger, resetAbs, fullTooltip),
       ]));
     }
 
@@ -1320,27 +1460,38 @@
       ? (critRules + " 项触限")
       : (warnRules > 0 ? (warnRules + " 项预警") : "全部正常");
     const windowTitleMap = { "5h": "近 5h", "7d": "近 7d", "30d": "近 30d", today: "今日" };
+    const overviewMemberDivisor = Math.max(1, enabledMembers || members.length || 1);
     poolBox.appendChild(U.el("div", { class: "card overview-card" }, [
       U.el("div", { class: "card-head" }, [
         U.el("span", { class: "pool-title", text: "全队总览 & 护栏" }),
         U.el("span", { class: guardChipCls, text: guardChipText }),
       ]),
       U.el("div", { class: "overview-spend-row" }, [
-        U.el("span", { class: "overview-spend-num", text: U.fmtUSD(totalTeamSpend) }),
+        U.el("span", { class: "overview-spend-num", text: fmtUsdComma(totalTeamSpend) }),
         U.el("span", { class: "pool-window", text: windowTitleMap[state.windowKey] || state.windowKey }),
       ]),
-      U.el("div", { class: "overview-kv-list" }, [
-        U.el("div", { class: "overview-kv" }, [
-          U.el("span", { class: "overview-kv-label", text: "在线成员" }),
-          U.el("span", { class: "overview-kv-val", text: onlineMembers + " / " + enabledMembers }),
+      U.el("div", { class: "overview-stat-grid" }, [
+        U.el("div", { class: "overview-stat-tile" }, [
+          U.el("span", { class: "overview-stat-label", text: "人均消耗" }),
+          U.el("div", { class: "overview-stat-val-row" }, [
+            U.el("span", { class: "overview-stat-val", text: fmtUsdComma(totalTeamSpend / overviewMemberDivisor) }),
+            U.el("span", { class: "overview-stat-sub", text: enabledMembers + " 人均摊" }),
+          ]),
         ]),
-        U.el("div", { class: "overview-kv" }, [
-          U.el("span", { class: "overview-kv-label", text: "活跃设备" }),
-          U.el("span", { class: "overview-kv-val", text: totalDevices + " 台" }),
+        U.el("div", { class: "overview-stat-tile" }, [
+          U.el("span", { class: "overview-stat-label", text: "在线成员" }),
+          U.el("div", { class: "overview-stat-val-row" }, [
+            U.el("span", { class: "overview-stat-val", text: onlineMembers + " / " + enabledMembers }),
+            U.el("span", { class: "overview-stat-sub", text: totalDevices + " 台设备" }),
+          ]),
         ]),
-        U.el("div", { class: "overview-kv" }, [
-          U.el("span", { class: "overview-kv-label", text: "调用与缓存" }),
-          U.el("span", { class: "overview-kv-val", text: totalEvents + " 次 · " + U.fmtPct(totalCacheHit) }),
+        U.el("div", { class: "overview-stat-tile" }, [
+          U.el("span", { class: "overview-stat-label", text: "调用次数" }),
+          U.el("span", { class: "overview-stat-val", text: totalEvents + " 次" }),
+        ]),
+        U.el("div", { class: "overview-stat-tile" }, [
+          U.el("span", { class: "overview-stat-label", text: "缓存命中率" }),
+          U.el("span", { class: "overview-stat-val", text: U.fmtPct(totalCacheHit) }),
         ]),
       ]),
     ]));
@@ -3222,7 +3373,7 @@
     if (document.hidden) return;
     document.querySelectorAll("[data-reset-iso]").forEach((el) => {
       const iso = el.dataset && el.dataset.resetIso;
-      if (iso) el.textContent = U.fmtCountdown(iso);
+      if (iso) el.textContent = fmtResetCountdownLabel(iso);
     });
   }
   function stopCountdownTimer() {

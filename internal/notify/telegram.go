@@ -1340,7 +1340,7 @@ func (n *Notifier) handleCommandWithMarkup(ctx context.Context, botToken, chatID
 			if len(args) >= 1 && (strings.EqualFold(args[0], "hide") || strings.EqualFold(args[0], "off")) {
 				return "已收起底部快捷键盘。发送 /menu 可随时重新显示。", removeReplyKeyboard()
 			}
-			return "⌨️ <b>已开启私聊快捷交互栏</b>\n<blockquote>点击输入框下方按钮即可快速查询额度、水位、简报与推送设置。\n发送 <code>/menu hide</code> 可随时收起键盘。</blockquote>", privateQuickReplyKeyboard()
+			return "⌨️ <b>已开启私聊快捷交互栏</b>\n<blockquote>点击输入框下方按钮即可快速查询额度、水位、简报、推送设置或生成一次性设备授权码。\n点击「🙈 收起键盘」、输入框折叠图标或发送 <code>/menu hide</code> 可随时收起。</blockquote>", privateQuickReplyKeyboard()
 		}
 		cp, cfg, member, multi, errMsg, picker := n.resolveAuthorizedCarpoolWithPicker(ctx, botToken, chatID, chatType, fromID, strings.Join(args, " "), "status")
 		if errMsg != "" {

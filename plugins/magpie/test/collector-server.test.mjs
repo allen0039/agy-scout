@@ -3662,3 +3662,191 @@ test('Magpie Collector 真实 _requestMemberJson 走 fetchImpl 覆盖 Telegram �
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Magpie 方案 A1 双池结构化元信息、左侧摘要瓷贴与响应式样式契约', () => {
+  const pageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../page');
+  const html = fs.readFileSync(path.join(pageDir, 'dashboard.html'), 'utf8');
+  const css = fs.readFileSync(path.join(pageDir, 'style.css'), 'utf8');
+  const appSource = fs.readFileSync(path.join(pageDir, 'app.js'), 'utf8');
+
+  for (const id of ['team-stat-1-val', 'team-stat-2-val', 'pool-gemini-tags', 'pool-claude-tags']) {
+    assert.ok(html.includes(`id="${id}"`), `dashboard.html 必须包含 #${id}`);
+  }
+  assert.ok(css.includes('minmax(0, 1.02fr) minmax(0, 1.43fr) minmax(0, 0.9fr)'));
+  assert.ok(css.includes('@media (max-width: 920px)'));
+  assert.ok(css.includes('@container (max-width: 310px)'));
+  assert.match(css, /\.kpi-card-pools\s*\{[^}]*container-type:\s*inline-size;/s);
+  const poolMetaRule = css.match(/\.pool-meta-sub\s*\{[^}]+\}/);
+  assert.ok(poolMetaRule && poolMetaRule[0].includes('white-space: normal') && !poolMetaRule[0].includes('text-overflow: ellipsis'));
+
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Buffer,
+    TextDecoder,
+    globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyScoutMagpiePage;
+  const nowMs = Date.parse('2027-01-02T11:00:00Z');
+
+  const gem = helpers.buildPoolMetaModel(
+    {
+      cost_usd: 251.2,
+      reference_cap_usd: 2400,
+      effective_cap_usd: 1957.86,
+      implied_pool_usd: 1957.86,
+      cap_source: 'calibrated',
+      cap_confidence: 'blended',
+      calibrated_sample_pct: 12,
+      official_available: true,
+      official_remaining_pct: 88,
+      official_used_pct: 12,
+      official_source: 'cli',
+      official_reset_at: '2027-01-07T02:38:00Z',
+      cycle_reset_at: '2027-01-01T23:57:00Z',
+      cycle_reset_reason: 'official_refill',
+    },
+    nowMs,
+  );
+  assert.deepEqual(
+    Array.from(gem.tags, (t) => t.label),
+    ['CLI', '实测'],
+  );
+  assert.equal(gem.line1.spentText, '$251.20');
+  assert.equal(gem.line1.capText, '$1,958');
+  assert.equal(gem.line1.refPillText, '参 $2,400');
+  assert.equal(gem.line1.hasClockIcon, true);
+  assert.equal(gem.line1.resetIso, '2027-01-07T02:38:00Z');
+  assert.match(gem.line1.rightText, /4天 15小时后重置/);
+  assert.ok(gem.line2 && gem.line2.hasResetIcon);
+  assert.match(gem.line2.leftText, /^上次重置 \d{2}\/\d{2} \d{2}:\d{2}（跟随重置）$/);
+  assert.match(gem.line2.rightText, /^下次 \d{2}\/\d{2} \d{2}:\d{2}$/);
+
+  const idleClaude = helpers.buildPoolMetaModel(
+    {
+      cost_usd: 0,
+      reference_cap_usd: 50,
+      effective_cap_usd: 50,
+      cap_source: 'reference',
+      official_available: true,
+      official_remaining_pct: 100,
+      official_used_pct: 0,
+      official_source: 'cli',
+    },
+    nowMs,
+  );
+  assert.equal(idleClaude.line1.capText, '$50.00');
+  assert.equal(idleClaude.line1.refPillText, '参考');
+  assert.equal(idleClaude.line1.rightText, '待用量推算');
+  assert.equal(idleClaude.line2, null, '闲置池无重置时间时不得渲染空白第二行');
+
+  const overrideOnly = helpers.buildPoolMetaModel(
+    {
+      cost_usd: 10,
+      reference_cap_usd: 200,
+      effective_cap_usd: 700,
+      cap_source: 'calibrated',
+      cap_confidence: 'live',
+      official_available: true,
+      official_remaining_pct: 90,
+      cycle_start_is_override: true,
+      effective_cycle_start: '2027-01-01T00:00:00Z',
+    },
+    nowMs,
+  );
+  assert.ok(overrideOnly.tags.some((t) => t.label === '参考偏差'));
+  assert.match(overrideOnly.line2.leftText, /^自 \d{2}\/\d{2} \d{2}:\d{2} 起算$/);
+  assert.equal(overrideOnly.line2.rightText, '');
+
+  const todayLedger = helpers.buildPoolMetaModel(
+    {
+      window: 'today',
+      cost_usd: 12.5,
+      effective_cap_usd: 46.67,
+      official_available: false,
+    },
+    nowMs,
+  );
+  assert.equal(todayLedger.line1.ledgerLabel, '自然日账单');
+  assert.equal(todayLedger.line1.spentText, '');
+  assert.equal(todayLedger.line1.rightText, '不随周重置清零');
+  assert.equal(todayLedger.line2, null);
+
+  const monthLedger = helpers.buildPoolMetaModel(
+    {
+      window: '30d',
+      cost_usd: 1234.5,
+      effective_cap_usd: 9600,
+      official_available: false,
+    },
+    nowMs,
+  );
+  assert.equal(monthLedger.line1.ledgerLabel, '纯账单记录');
+  assert.equal(monthLedger.line1.spentText, '');
+  assert.equal(monthLedger.line1.refPillText, '参月均 $9,600');
+  assert.equal(monthLedger.line1.rightText, '不触发 Bot 告警');
+
+  // refreshSinglePoolCountdown: 无倒计时池不得写入 innerHTML / title / tags
+  let writes = 0;
+  const makeTrackedEl = () => {
+    let html = 'original';
+    let title = 'original-title';
+    return {
+      get innerHTML() { return html; },
+      set innerHTML(v) { writes += 1; html = v; },
+      get title() { return title; },
+      set title(v) { writes += 1; title = v; },
+      querySelector: () => null,
+    };
+  };
+  const idleMetaEl = makeTrackedEl();
+  const idleTagsEl = makeTrackedEl();
+  assert.equal(
+    helpers.refreshSinglePoolCountdown(idleMetaEl, { official_available: false, cost_usd: 0, reference_cap_usd: 50 }, idleTagsEl, nowMs),
+    false,
+  );
+  assert.equal(writes, 0, '无倒计时池调用 refreshSinglePoolCountdown 时不得发生任何 DOM 写入');
+
+  // 有倒计时且存在 [data-reset-iso] 时只更新文本与 title，不得重写 innerHTML
+  let cdWrites = 0;
+  let innerWrites = 0;
+  let titleWrites = 0;
+  const fakeCdEl = {
+    textContent: 'old',
+    dataset: { resetIso: '2027-01-07T02:38:00Z' },
+  };
+  const activeMetaEl = {
+    get innerHTML() { return 'kept'; },
+    set innerHTML(_) { innerWrites += 1; },
+    get title() { return 'old-title'; },
+    set title(_) { titleWrites += 1; },
+    querySelector: (sel) => (sel === '[data-reset-iso]' ? fakeCdEl : null),
+  };
+  assert.equal(
+    helpers.refreshSinglePoolCountdown(
+      activeMetaEl,
+      {
+        official_available: true,
+        official_remaining_pct: 88,
+        official_reset_at: '2027-01-07T02:38:00Z',
+        cost_usd: 251.2,
+        reference_cap_usd: 2400,
+      },
+      null,
+      nowMs,
+    ),
+    true,
+  );
+  cdWrites = fakeCdEl.textContent !== 'old' ? 1 : 0;
+  assert.equal(innerWrites, 0, '存在倒计时节点时不得重建 innerHTML');
+  assert.equal(cdWrites, 1);
+  assert.equal(titleWrites, 1);
+  assert.match(fakeCdEl.textContent, /4天 15小时后重置/);
+});
