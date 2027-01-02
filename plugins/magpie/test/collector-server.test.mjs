@@ -3681,6 +3681,16 @@ test('Magpie 方案 A1 双池结构化元信息、左侧摘要瓷贴与响应式
   assert.match(css, /\.kpi-card-pools\s*\{[^}]*container-type:\s*inline-size;/s);
   const poolMetaRule = css.match(/\.pool-meta-sub\s*\{[^}]+\}/);
   assert.ok(poolMetaRule && poolMetaRule[0].includes('white-space: normal') && !poolMetaRule[0].includes('text-overflow: ellipsis'));
+  const kpiCardRule = css.match(/\.kpi-card\s*\{[^}]+\}/);
+  assert.ok(kpiCardRule && kpiCardRule[0].includes('justify-content: flex-start') && !kpiCardRule[0].includes('justify-content: space-between'));
+  assert.match(css, /\.kpi-summary-grid\s*\{[^}]*margin-top:\s*auto;/s);
+  assert.match(css, /\.pool-rows\s*\{[^}]*flex:\s*1;[^}]*justify-content:\s*space-between;/s);
+  const magpie780Idx = css.indexOf('@media (max-width: 780px)');
+  const magpieDesktopCss = css.slice(0, magpie780Idx);
+  const magpie780Block = css.slice(magpie780Idx, css.indexOf('@media (max-width: 600px)'));
+  assert.match(magpieDesktopCss, /\.kpi-card-metrics\s+\.kpi-mini-grid\s*\{[^}]*flex:\s*1;[^}]*grid-auto-rows:\s*1fr;/s);
+  assert.match(magpieDesktopCss, /\.kpi-card-metrics\s+\.kpi-mini-item\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*justify-content:\s*center;/s);
+  assert.match(magpie780Block, /\.kpi-card-metrics\s+\.kpi-mini-grid\s*\{[^}]*flex:\s*0\s+0\s+auto;[^}]*grid-auto-rows:\s*auto;/s);
 
   const webCss = fs.readFileSync(path.resolve(pageDir, '../../../web/static/css/style.css'), 'utf8');
   const web840Idx = webCss.indexOf('@media (max-width: 840px)');
