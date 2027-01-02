@@ -1,6 +1,6 @@
 {
   "name": "agy-scout",
-  "version": "0.1.39",
+  "version": "0.1.40",
   "description": "AGY Scout: multi-carpool Antigravity quota monitoring, risk guard rules, and official quota calibration plugin for Magpie.",
   "author": "allen0039",
   "homepage": "https://github.com/allen0039/agy-scout#readme",
